@@ -27,6 +27,7 @@ use compiler::grants::of_macros;
 use compiler::hir::Body;
 use compiler::hir::literal;
 use compiler::mono::instances;
+use compiler::load::Behind;
 use compiler::load::Module;
 use compiler::load::Modules;
 use compiler::load::imported_first;
@@ -108,20 +109,35 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
 
 /// The same for another machine.
 fn compile_for(string source, string -> Option<string> find, Target target) -> Program {
-    return compile_in(source, find, no_macros(target));
+    return compile_behind(source, find, target, Option::None);
+}
+
+/// The same with what `behind` makes behind the text of the program.
+fn compile_behind(
+    string source,
+    string -> Option<string> find,
+    Target target,
+    Option<Behind> behind,
+) -> Program {
+    return compile_in(source, find, no_macros(target), behind);
 }
 
 /// The same for a program that may be one that runs the macros of another. `macros`
 /// is what they know.
-fn compile_in(string source, string -> Option<string> find, Macros macros) -> Program {
-    let loader = read(source, find, macros.target);
+fn compile_in(
+    string source,
+    string -> Option<string> find,
+    Macros macros,
+    Option<Behind> behind,
+) -> Program {
+    let loader = read(source, find, macros.target, behind);
     let grants = macros.target.grants;
     let cyclic = loader.cycles();
     if loader.is_open() && !cyclic && !any_error(mistakes(loader.modules)) {
         expand(
             loader,
             find,
-            fn (string text) use (find, macros) => compile_in(text, find, macros),
+            fn (string text) use (find, macros) => compile_in(text, find, macros, Option::None),
             macros,
         );
         loader.cycles();

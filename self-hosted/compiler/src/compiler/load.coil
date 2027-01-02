@@ -14,6 +14,7 @@ use compiler::grants::Permits;
 use compiler::macros::Macro;
 use compiler::macros::lowered;
 use compiler::stage::Edit;
+use compiler::stage::Part;
 use compiler::stage::Stage;
 use compiler::target::Target;
 use compiler::target::TargetName;
@@ -23,6 +24,7 @@ use io::file::read_text;
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
 use syntax::ast::File;
+use syntax::ast::Item;
 use syntax::ast::ItemKind;
 use syntax::diagnostic::Diagnostic;
 use syntax::parser::parse_at;
@@ -179,8 +181,13 @@ const DONE: int = 2;
 
 /// Reads `source` and what it needs. `find` gives the text of the module at a
 /// path like `a/b`, if there is one.
-fn read(string source, string -> Option<string> find, Target target) -> Loader {
-    let l = new Loader(Vec::new(), 0, HashMap::new(), 0, target);
+fn read(
+    string source,
+    string -> Option<string> find,
+    Target target,
+    Option<Behind> behind,
+) -> Loader {
+    let l = new Loader(Vec::new(), 0, HashMap::new(), 0, target, behind);
     l.add("", source, false);
     l.link_new(find);
     // `string::format` is known without a `use`.
@@ -277,6 +284,10 @@ fn cycle(Vec<Module> modules, Vec<int> path, int first) -> Diagnostic {
     return d;
 }
 
+/// Makes what comes behind the program's own text once its macros are done, out of its items
+/// and of what gives the text between two places: each text with the place of what it is for.
+type Behind = fn(Vec<Item>, fn(int, int) -> string) -> Vec<(string, int, int)>;
+
 class Loader {
     pub modules: Vec<Module>,
     pub next_id: int,
@@ -285,6 +296,7 @@ class Loader {
     /// How many of the modules have their imports.
     pub linked: int,
     pub target: Target,
+    pub behind: Option<Behind>,
 }
 
 impl Loader {
@@ -418,6 +430,9 @@ impl Loader {
             }
             self.edit(at, edits);
         }
+        if self.modules[at].path == "" {
+            self.add_behind(at);
+        }
         let m = self.modules[at];
         let whole = m.stage.whole;
         let end = whole.len();
@@ -441,6 +456,39 @@ impl Loader {
         };
         self.modules[at].derived = more.parts;
         self.modules[at].open = false;
+    }
+
+    /// Adds what comes behind the program's text (`Behind`).
+    fn add_behind(int at) {
+        let make = match self.behind {
+            Option::Some(make) => make,
+            Option::None => {
+                return;
+            },
+        };
+        if self.modules[at].diagnostics.len() > 0 {
+            return;
+        }
+        let stage = self.modules[at].stage;
+        for (text, from, to) in make(
+            self.modules[at].tree.items,
+            fn (int start, int end) use (stage) => stage.said(start, end),
+        ) {
+            let start = self.modules[at].stage.whole.len();
+            let parsed = parse_at(text, start, self.next_id);
+            self.next_id = parsed.next_id;
+            self.modules[at].stage.whole += text + "\n";
+            self.modules[at]
+                .stage
+                .parts
+                .push(new Part(start, start + text.len(), from, to, "", -1, []));
+            for item in parsed.tree.items {
+                self.modules[at].tree.items.push(item);
+            }
+            for d in parsed.diagnostics {
+                self.modules[at].diagnostics.push(d);
+            }
+        }
     }
 
     /// Finds the imports of the modules that have none yet, and those they name.

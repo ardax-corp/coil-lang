@@ -123,6 +123,25 @@ impl Stage {
         self.whole = added.join("");
         self.tokens = new Tokens(kinds, spans);
     }
+
+    /// The text from `start` to `end`, with what macros wrote where it belongs. Without
+    /// tokens there are no macros.
+    pub fn said(int start, int end) -> string {
+        let n = self.tokens.len();
+        let first = 0;
+        while first < n && self.tokens.start(first) != start {
+            first += 1;
+        }
+        let last = first;
+        while last < n && self.tokens.end(last) != end {
+            last += 1;
+        }
+        return if last < n {
+            excerpt(self, first, last + 1).text
+        } else {
+            self.whole.slice(start, end).unwrap_or("")
+        };
+    }
 }
 
 /// The tokens `first..last` of a stage as text of their own.

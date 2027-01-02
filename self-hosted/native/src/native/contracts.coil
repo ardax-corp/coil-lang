@@ -1,6 +1,7 @@
 // The tests that `coil test` makes of the contracts in a file: each calls a function with
 // values made up for it, those its `requires` allow, and fails when the function panics, as
-// it does where an `ensures` is not so.
+// it does where an `ensures` is not so. They are made once the macros of the file are done
+// (`compiler::load::Behind`), as a macro may have written the function.
 use syntax::ast::AttrValue;
 use syntax::ast::ContractKind;
 use syntax::ast::Function;
@@ -10,7 +11,7 @@ use syntax::ast::ItemKind;
 use syntax::ast::Type;
 use syntax::ast::TypeKind;
 use syntax::parser::parse;
-use string::{slice_bytes, to_bytes};
+use string::to_bytes;
 use text::{Joined, Searchable, Text};
 
 /// What the names of the tests begin with.
@@ -77,12 +78,9 @@ fn learn(Vec<Item> items, Kinds kinds) {
     }
 }
 
-/// The same for `source` and the modules it uses, which `find` has by their paths.
-fn learn_all(string source, string -> Option<string> find, Kinds kinds, Vec<string> seen) {
-    if !source.contains("Arbitrary") && !source.contains("Show") && !source.contains("use ") {
-        return;
-    }
-    let items = parse(source).tree.items;
+/// The same for a file with these items and the modules it uses, which `find` has by their
+/// paths.
+fn learn_all(Vec<Item> items, string -> Option<string> find, Kinds kinds, Vec<string> seen) {
     learn(items, kinds);
     for item in items {
         if let ItemKind::Use(u) = item.kind {
@@ -107,7 +105,9 @@ fn learn_all(string source, string -> Option<string> find, Kinds kinds, Vec<stri
                 }
                 seen.push(path);
                 if let Option::Some(text) = find(path) {
-                    learn_all(text, find, kinds, seen);
+                    if text.contains("Arbitrary") || text.contains("Show") || text.contains("use ") {
+                        learn_all(parse(text).tree.items, find, kinds, seen);
+                    }
                 }
             }
         }
@@ -181,15 +181,16 @@ fn seed_of(string name) -> int {
     };
 }
 
-/// The test of `f`, which is called as `path`, or "" where there is none.
-fn test_of(Function f, string path, string source, Kinds kinds, int runs) -> string {
+/// The test of `f`, which is called as `path`, or "" where there is none. `said` gives the
+/// text between two places.
+fn test_of(Function f, string path, fn(int, int) -> string said, Kinds kinds, int runs) -> string {
     let needs: Vec<string> = [];
     let any = false;
     for c in f.contracts {
         match c.kind {
             ContractKind::Requires => {
                 any = true;
-                needs.push(slice_bytes(source, c.expr.start, c.expr.end).unwrap_or(""));
+                needs.push(said(c.expr.start, c.expr.end));
             },
             ContractKind::Ensures => {
                 any = true;
@@ -217,7 +218,7 @@ fn test_of(Function f, string path, string source, Kinds kinds, int runs) -> str
             return "";
         }
         let name = p.name.map(fn (Ident n) => n.text).unwrap_or("");
-        let ty = slice_bytes(source, t.start, t.end).unwrap_or("");
+        let ty = said(t.start, t.end);
         names.push(name);
         body += "        let " + name + ": " + ty + " = __prop_any(__prop_g);\n";
         let text = kinds.text(t, name);
@@ -265,35 +266,22 @@ fn test_of(Function f, string path, string source, Kinds kinds, int runs) -> str
 ";
 }
 
-/// The tests of the contracts of `source`, to be put behind it, or "" for none: those of
-/// functions and of functions of a type that everyone may call without an object.
-fn contract_tests(string source, string -> Option<string> find, int runs) -> string {
-    if runs == 0 || !has_contracts(source) {
-        return "";
-    }
-    let items = parse(source).tree.items;
-    for item in items {
-        if let ItemKind::Function(f) = item.kind {
-            if f.name.text == "main" {
-                return "";
-            }
-        }
-    }
-    let kinds = new Kinds([], []);
-    learn_all(source, find, kinds, []);
-    let out = "";
+/// The functions of a file that can have a test, with what each is called: its own and those
+/// of a type that everyone may call without an object.
+fn callable(Vec<Item> items, fn(int, int) -> string said) -> Vec<(Function, string)> {
+    let out: Vec<(Function, string)> = [];
     for item in items {
         match item.kind {
             ItemKind::Function(f) => {
-                out += test_of(f, f.name.text, source, kinds, runs);
+                out.push((f, f.name.text));
             },
             ItemKind::Impl(x) => {
                 if x.of.is_none() && x.type_params.len() == 0 {
-                    let of = slice_bytes(source, x.target.start, x.target.end).unwrap_or("");
+                    let of = said(x.target.start, x.target.end);
                     for m in x.members {
                         if let ItemKind::Function(f) = m.kind {
                             if m.public && f.is_static {
-                                out += test_of(f, of + "::" + f.name.text, source, kinds, runs);
+                                out.push((f, of + "::" + f.name.text));
                             }
                         }
                     }
@@ -302,9 +290,39 @@ fn contract_tests(string source, string -> Option<string> find, int runs) -> str
             default => {},
         }
     }
-    return if out == "" {
-        ""
-    } else {
-        "\n" + NEEDS + out
-    };
+    return out;
+}
+
+/// The tests of the contracts of a file with these items, to be put behind it, each with the
+/// place of its function.
+fn contract_tests(
+    Vec<Item> items,
+    fn(int, int) -> string said,
+    string -> Option<string> find,
+    int runs,
+) -> Vec<(string, int, int)> {
+    let out: Vec<(string, int, int)> = [];
+    let functions = callable(items, said);
+    let any = false;
+    for (f, path) in functions {
+        if path == "main" {
+            return out;
+        }
+        any = any || f.contracts.len() > 0;
+    }
+    if runs == 0 || !any {
+        return out;
+    }
+    let kinds = new Kinds([], []);
+    learn_all(items, find, kinds, []);
+    for (f, path) in functions {
+        let text = test_of(f, path, said, kinds, runs);
+        if text != "" {
+            if out.len() == 0 {
+                text = NEEDS + text;
+            }
+            out.push((text, f.name.start, f.name.end));
+        }
+    }
+    return out;
 }

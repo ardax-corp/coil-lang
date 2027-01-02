@@ -1,6 +1,8 @@
 // Makes the whole program of a file: reads its modules, compiles them, links them with the
 // runtime's, and makes it faster where that is asked for.
+use compiler::compile::compile_behind;
 use compiler::compile::compile_for;
+use compiler::load::Behind;
 use compiler::load::is_builtin;
 use compiler::outside::slashed;
 use compiler::program::Program;
@@ -51,6 +53,8 @@ class Builder {
     counted: Option<string -> bool>,
     /// The paths of a file that has another text than on the disk, and that text.
     pub changed: Option<(Vec<string>, string)>,
+    /// What comes behind the text of the programs, if anything does.
+    pub behind: Option<Behind>,
 }
 
 impl Builder {
@@ -95,6 +99,7 @@ impl Builder {
             [Option::None, Option::None, Option::None, Option::None],
             Option::None,
             Option::None,
+            Option::None,
         );
     }
 
@@ -102,6 +107,11 @@ impl Builder {
     pub fn count(string -> bool counted) {
         self.counted = Option::Some(counted);
         self.flags.push("--coverage");
+    }
+
+    /// Whether nothing asks for another memory strategy, or for counts of lines.
+    pub fn is_plain() -> bool {
+        return self.memory == "" && self.counted.is_none();
     }
 
     pub fn count_nothing() {
@@ -184,13 +194,14 @@ impl Builder {
         )?;
         let changed = chosen.modules;
         let (plain, exports) = exported(chosen.source);
-        let program = compile_for(
+        let program = compile_behind(
             plain,
             fn (string path) use (find, changed) => match changed.get(path) {
                 Option::Some(text) => Option::Some(text),
                 Option::None => find(path),
             },
             machine,
+            self.behind,
         );
         if program.functions.len() == 0 {
             return Result::Err(program.errors(file));
