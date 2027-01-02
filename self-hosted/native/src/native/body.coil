@@ -20,6 +20,7 @@ use mir::inst::Term;
 use mir::inst::defines;
 use mir::inst::Ty;
 use mir::inst::UnaryOp;
+use native::buffers::{BUFFER_GET, BUFFER_SET, cell_read, cell_write};
 use native::calls::Caller;
 use native::calls::extern_call;
 use native::calls::ffi_op;
@@ -51,7 +52,7 @@ use native::values::entrance;
 use native::values::entrance_graph;
 use native::values::taking;
 use native::vectors::vector_op;
-use native::ranges::Ranges;
+use native::ranges::{LONGEST, Ranges};
 use native::stops::AT_OPERATION;
 use native::stops::HOOK;
 use native::stops::LEAVES;
@@ -63,8 +64,11 @@ use native::whole::counted_homes;
 use native::whole::makes_objects;
 use native::whole::may_release;
 use native::whole::pad_name;
+use native::constants::table_symbol;
 use native::cold::COLD;
 use native::names::BARE;
+use native::names::TABLE;
+use native::names::TABLE_LOAD;
 use native::names::VIEW;
 use native::names::VIEW_LOAD;
 use native::names::VIEW_STORE;
@@ -83,6 +87,8 @@ const TRAP_DIV_ZERO: int = 2;
 const TRAP_NEGATIVE: int = 3;
 
 const TRAP_SHIFT: int = 4;
+
+const TRAP_RANGE: int = 5;
 
 const TRAP_STACK: int = 6;
 
@@ -138,9 +144,16 @@ const KEEPS_WORDS: int = 0;
 
 const KEEPS_BYTES: int = 1;
 
+const KEEPS_LANES: int = 2;
+
 const ELEMENTS_AT: int = 16;
 
 const ELEMENTS_LEN: int = 24;
+
+const ELEMENTS_ROOM: int = 32;
+
+/// How many words each of them has, where they are side by side.
+const ELEMENTS_EACH: int = 57;
 
 /// `string_byte_at` and `map_put`.
 const BYTE_AT: int = 139;
@@ -190,6 +203,20 @@ class Other {
     pub len: int,
     pub value: int,
     pub bail: int,
+}
+
+/// The words of an element.
+fn all_words(int lo, int hi, Vec<int> more) -> Vec<int> {
+    let all: Vec<int> = [lo, hi];
+    for v in more {
+        all.push(v);
+    }
+    return all;
+}
+
+/// Whether no word of an element with this shape names an object.
+fn only_numbers(LaneShape shape) -> bool {
+    return shape.tag_mask == 0;
 }
 
 /// The code of body `index` of the program, `f`; with `pad`, of what it does as a panic
@@ -1425,18 +1452,7 @@ impl Maker {
                 more,
                 shape,
             } => {
-                if more.len() > 0 {
-                    let k = self.wide([lo, hi], more, shape);
-                    let done = self.run(
-                        "coil_native_lane_store_wide",
-                        [m.word(array), m.word(index), self.spot(self.room), k],
-                    );
-                    self.stop_if(c.with(Binary::Eq, done, 0), TRAP_HELPER);
-                    self.leave();
-                } else {
-                    let given: Vec<int> = [m.word(array), m.word(index), m.word(lo), m.word(hi)];
-                    let _ = self.checked("coil_native_lane_store", self.with_shape(given, shape));
-                }
+                self.lane_store(array, index, all_words(lo, hi, more), shape);
                 m.fix(x.dest, 1);
             },
             Op::LanePush {
@@ -1446,17 +1462,7 @@ impl Maker {
                 more,
                 shape,
             } => {
-                let r = if more.len() > 0 {
-                    let k = self.wide([lo, hi], more, shape);
-                    self.checked(
-                        "coil_native_lane_push_wide",
-                        [m.word(array), self.spot(self.room), k],
-                    )
-                } else {
-                    let given: Vec<int> = [m.word(array), m.word(lo), m.word(hi)];
-                    self.checked("coil_native_lane_push", self.with_shape(given, shape))
-                };
-                self.put(x.dest, r);
+                self.put(x.dest, self.lane_push(array, all_words(lo, hi, more), shape));
             },
             Op::LanesToWords { array, shape } => {
                 let given = self.with_shape([m.word(array)], shape);
@@ -1685,7 +1691,7 @@ impl Maker {
             },
             default => {
                 let count = n.unwrap_or(-1);
-                if count < 0 || count > 63 {
+                if (count < 0 || count > 63) && !self.ranges.is_below(rhs, 64, self.block_now) {
                     self.stop_if(c.with(Binary::GeU, b, 64), TRAP_SHIFT);
                 }
                 return c.op(
@@ -1816,9 +1822,49 @@ impl Maker {
             self.look(dest, hi.unwrap_or(-1), args[0]);
             return Result::Ok(());
         }
-        if id >= VIEW_LOAD {
+        if id == VIEW_LOAD || id == VIEW_STORE {
             self.element(dest, args);
             return Result::Ok(());
+        }
+        if id == TABLE && layout > 0 {
+            self.put(dest, c.push(Node::Address(table_symbol(layout - 1))));
+            return Result::Ok(());
+        }
+        if id == TABLE {
+            let words: Vec<int> = [];
+            for v in args {
+                if let Option::Some(n) = m.number(v) {
+                    words.push(n);
+                } else {
+                    raise self.m.f.name + ": a table of what is not known";
+                }
+            }
+            self.put(dest, c.push(Node::Address(self.w.lanes(words))));
+            return Result::Ok(());
+        }
+        if id == TABLE_LOAD {
+            let at = m.word(args[1]);
+            if !self.ranges.is_below(args[1], layout, self.block_now) {
+                let fits = c.label();
+                c.branch(c.with(Binary::LtU, at, layout), fits, self.way(TRAP_RANGE));
+                m.at(fits);
+            }
+            let place = c.op(Binary::Add, m.word(args[0]), c.with(Binary::Mul, at, 8));
+            self.put(dest, c.load(place, 0));
+            return Result::Ok(());
+        }
+        if id == BUFFER_GET {
+            if let Option::Some(kind) = m.number(args[2]) {
+                self.put(dest, cell_read(c, m.word(args[0]), m.word(args[1]), kind));
+                return Result::Ok(());
+            }
+        }
+        if id == BUFFER_SET {
+            if let Option::Some(kind) = m.number(args[3]) {
+                cell_write(c, m.word(args[0]), m.word(args[1]), kind, m.word(args[2]));
+                m.fix(dest, 0);
+                return Result::Ok(());
+            }
         }
         if self.w.in_place[id] {
             let words: Vec<int> = [];
@@ -2197,7 +2243,6 @@ impl Maker {
                 c.jump(end, [r]);
             }
             m.at(other);
-            c.run(COLD, Vec::new());
         }
         let at = self.words(args, Vec::new());
         let r = self.run(
@@ -2550,31 +2595,161 @@ impl Maker {
             );
     }
 
+    /// Goes to `other` unless `array` has the `k` words of each element side by side. An array
+    /// that took its first elements where nobody knew what they are has an object for each.
+    fn lanes_or(int array, int k, int other) {
+        let c = self.m.c;
+        let next = c.label();
+        c.branch(c.with(Binary::Eq, c.load8(array, ARRAY_KEEPS), KEEPS_LANES), next, other);
+        self.m.at(next);
+        let fits = c.label();
+        c.branch(c.with(Binary::Eq, c.load8(array, ELEMENTS_EACH), k), fits, other);
+        self.m.at(fits);
+    }
+
+    /// The address of element `index` of `array`, whose elements have `k` words, or else a way
+    /// to `other`.
+    fn lane_place(int array, int index, int k, int other) -> int {
+        let c = self.m.c;
+        let o = self.m.word(array);
+        let at = self.m.word(index);
+        self.lanes_or(o, k, other);
+        let len = c.load(o, ELEMENTS_LEN);
+        let word = c.with(Binary::Mul, at, k);
+        // The product of a large one may be small again.
+        if !self.ranges.is_below(index, LONGEST, self.block_now) {
+            let next = c.label();
+            c.branch(c.with(Binary::LtU, at, LONGEST), next, other);
+            self.m.at(next);
+        }
+        let fits = c.label();
+        c.branch(c.op(Binary::LtU, word, len), fits, other);
+        self.m.at(fits);
+        return c.op(Binary::Add, c.load(o, ELEMENTS_AT), c.with(Binary::Mul, word, 8));
+    }
+
+    /// The end of what has a short and a long way, with the `n` words both give.
+    fn joined(int end, int n) -> int {
+        let widths: Vec<Width> = [];
+        for _ in 0..n {
+            widths.push(Width::I64);
+        }
+        self.m.block += 1;
+        return self.m.c.start(end, widths);
+    }
+
     fn lane_index(int dest, int hi, Vec<int> more, int array, int index, LaneShape shape) {
         let m = self.m;
         let c = m.c;
-        if more.len() == 0 {
-            let r = self.checked("coil_native_lane_index", [m.word(array), m.word(index)]);
-            self.put(dest, r);
-            self.put(hi, c.load(0, CTX_RET_HI));
-            return;
+        let n = 2 + more.len();
+        let other = c.label();
+        let end = c.label();
+        let place = self.lane_place(array, index, n, other);
+        let near: Vec<int> = [];
+        for i in 0..n {
+            near.push(c.load(place, 8 * i));
         }
-        // The shape goes first in the words that come back.
-        let shaped = self.wide(Vec::new(), Vec::new(), shape);
-        let k = c.op(Binary::Add, shaped, c.int(2 + more.len()));
-        let ok = self.run(
-            "coil_native_lane_index_wide",
-            [m.word(array), m.word(index), k, self.spot(self.room)],
-        );
-        self.leave();
-        self.stop_if(c.with(Binary::Eq, ok, 0), TRAP_HELPER);
-        self.put(dest, c.load(self.spot(self.room), 0));
-        self.put(hi, c.load(self.spot(self.room), 8));
+        c.jump(end, near);
+        m.at(other);
+        let far: Vec<int> = [];
+        if more.len() == 0 {
+            far.push(self.checked("coil_native_lane_index", [m.word(array), m.word(index)]));
+            far.push(c.load(0, CTX_RET_HI));
+        } else {
+            // The shape goes first in the words that come back.
+            let shaped = self.wide(Vec::new(), Vec::new(), shape);
+            let k = c.op(Binary::Add, shaped, c.int(n));
+            let ok = self.run(
+                "coil_native_lane_index_wide",
+                [m.word(array), m.word(index), k, self.spot(self.room)],
+            );
+            self.leave();
+            self.stop_if(c.with(Binary::Eq, ok, 0), TRAP_HELPER);
+            for i in 0..n {
+                far.push(c.load(self.spot(self.room), 8 * i));
+            }
+        }
+        c.jump(end, far);
+        let first = self.joined(end, n);
+        self.put(dest, first);
+        self.put(hi, first + 1);
         let i = 2;
         for v in more {
-            self.put(v, c.load(self.spot(self.room), 8 * i));
+            self.put(v, first + i);
             i += 1;
         }
+    }
+
+    /// Puts the words `of` into element `index` of `array`.
+    fn lane_store(int array, int index, Vec<int> of, LaneShape shape) {
+        let m = self.m;
+        let c = m.c;
+        let n = of.len();
+        let end = c.label();
+        let short = only_numbers(shape);
+        if short {
+            let other = c.label();
+            let place = self.lane_place(array, index, n, other);
+            for i in 0..n {
+                c.store(place, 8 * i, m.word(of[i]));
+            }
+            c.jump(end, Vec::new());
+            m.at(other);
+        }
+        if n > 2 {
+            let k = self.wide(of, Vec::new(), shape);
+            let done = self.run(
+                "coil_native_lane_store_wide",
+                [m.word(array), m.word(index), self.spot(self.room), k],
+            );
+            self.stop_if(c.with(Binary::Eq, done, 0), TRAP_HELPER);
+            self.leave();
+        } else {
+            let given: Vec<int> = [m.word(array), m.word(index), m.word(of[0]), m.word(of[1])];
+            let _ = self.checked("coil_native_lane_store", self.with_shape(given, shape));
+        }
+        if short {
+            c.jump(end, Vec::new());
+            m.at(end);
+        }
+    }
+
+    /// Puts the words `of` at the end of `array`, and gives the array.
+    fn lane_push(int array, Vec<int> of, LaneShape shape) -> int {
+        let m = self.m;
+        let c = m.c;
+        let n = of.len();
+        let end = c.label();
+        let short = only_numbers(shape);
+        if short {
+            let other = c.label();
+            let fits = c.label();
+            let o = m.word(array);
+            self.lanes_or(o, n, other);
+            let len = c.load(o, ELEMENTS_LEN);
+            let then = c.with(Binary::Add, len, n);
+            c.branch(c.op(Binary::LeS, then, c.load(o, ELEMENTS_ROOM)), fits, other);
+            m.at(fits);
+            let place = c.op(Binary::Add, c.load(o, ELEMENTS_AT), c.with(Binary::Mul, len, 8));
+            for i in 0..n {
+                c.store(place, 8 * i, m.word(of[i]));
+            }
+            c.store(o, ELEMENTS_LEN, then);
+            c.jump(end, [o]);
+            m.at(other);
+        }
+        let r = if n > 2 {
+            let k = self.wide(of, Vec::new(), shape);
+            self.checked("coil_native_lane_push_wide", [m.word(array), self.spot(self.room), k])
+        } else {
+            let given: Vec<int> = [m.word(array), m.word(of[0]), m.word(of[1])];
+            self.checked("coil_native_lane_push", self.with_shape(given, shape))
+        };
+        if short {
+            c.jump(end, [r]);
+            return self.joined(end, 1);
+        }
+        return r;
     }
 
     /// Looks for a byte in a function of its own.

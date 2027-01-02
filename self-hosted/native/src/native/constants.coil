@@ -1,0 +1,426 @@
+// An array of numbers that are all known, and that nothing writes to, need not be an object
+// where it is only read: its words are in the program, and how many they are is known too.
+// There are two kinds of such tables: an array that a function makes and keeps to itself, and
+// one that a static holds from the start of the program to its end. A function is looked at as
+// `opt` left it, so a table may be of a function that was put in place here.
+use collections::map::HashMap;
+use mir::func::Body;
+use mir::func::Func;
+use mir::inst::AllocKind;
+use mir::inst::CastKind;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Ty;
+use mir::inst::add_reads;
+use mir::inst::reads;
+use native::names::{TABLE, TABLE_LOAD};
+use native::out::Module;
+use native::tables::Data;
+use opt::effects::OBJECT_WORDS;
+use opt::effects::World;
+
+/// What the words of an array are (`WORD_*` in `rt.coil`): numbers, or those of a `Vec<byte>`.
+const NUMBER: int = 1;
+
+const BYTE: int = 3;
+
+/// The tables of a program.
+shared class Constants {
+    /// The words of each static that is one, by its slot.
+    slots: HashMap<int, Vec<int>>,
+    /// Those whose words the code reads.
+    used: HashMap<int, bool>,
+}
+
+/// The values of one function that are tables or may be.
+class Found {
+    /// How many words each has, and the static it is in, or -1.
+    pub sizes: HashMap<int, int>,
+    pub slot_of: HashMap<int, int>,
+    /// The table that a second name is of.
+    pub names: HashMap<int, int>,
+    /// The words that a frame keeps of one for the clean-up.
+    pub words: HashMap<int, int>,
+}
+
+impl Constants {
+    /// Those of the program with these functions, none where it is not known what its calls
+    /// change.
+    pub static fn of(Vec<Body> bodies, Option<World> known) -> Constants {
+        let c = new Constants(HashMap::new(), HashMap::new());
+        let world = match known {
+            Option::Some(w) => w,
+            Option::None => {
+                return c;
+            },
+        };
+        let written: HashMap<int, bool> = HashMap::new();
+        for b in bodies {
+            for x in b.func.blocks {
+                for i in x.insts {
+                    if let Op::StoreStatic { slot, value } = i.op {
+                        if !written.contains(slot) {
+                            c.slots.insert(slot, made_of(b.func, value));
+                        } else {
+                            c.slots.insert(slot, Vec::new());
+                        }
+                        written.insert(slot, true);
+                    }
+                }
+            }
+        }
+        for slot in c.slots.keys() {
+            if c.words(slot).len() == 0 {
+                let _ = c.slots.remove(slot);
+            }
+        }
+        if c.slots.len() > 0 {
+            for b in bodies {
+                c.settle(b.func, world);
+            }
+        }
+        return c;
+    }
+
+    fn words(int slot) -> Vec<int> {
+        return self.slots.get(slot).unwrap_or(Vec::new());
+    }
+
+    /// Takes the statics out that `f` may write to.
+    fn settle(Func f, World world) {
+        let found = self.found(f, true);
+        if found.sizes.len() == 0 {
+            return;
+        }
+        for b in f.blocks {
+            for x in b.insts {
+                if let Op::Call {
+                    hi: _,
+                    more: _,
+                    target: _,
+                    args: _,
+                } = x.op {
+                    if world.changed_by(x.op) & OBJECT_WORDS == 0 {
+                        continue;
+                    }
+                }
+                for v in others(x.op, found) {
+                    self.open(found, v);
+                }
+            }
+            if let Option::Some(t) = b.term {
+                for v in t.uses() {
+                    self.open(found, v);
+                }
+            }
+        }
+    }
+
+    /// Something has `v` that may write to it. A second name is one that it copies then.
+    fn open(Found found, int v) {
+        if let Option::Some(slot) = found.slot_of.get(found.words.get(v).unwrap_or(v)) {
+            let _ = self.slots.remove(slot);
+        }
+    }
+
+    /// The arrays of `f` that may be tables; `statics` for only those in a static.
+    fn found(Func f, bool statics) -> Found {
+        let out = new Found(HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+        let made: Vec<Inst> = [];
+        for b in f.blocks {
+            for x in b.insts {
+                if let Op::Alloc { kind: AllocKind::Array, elems, kinds } = x.op {
+                    if !statics && elems.len() > 0 && (kinds == NUMBER || kinds == BYTE) {
+                        made.push(x);
+                    }
+                } else if let Op::LoadStatic { slot } = x.op {
+                    if let Option::Some(words) = self.slots.get(slot) {
+                        out.sizes.insert(x.dest, words.len());
+                        out.slot_of.insert(x.dest, slot);
+                    }
+                }
+            }
+        }
+        if made.len() > 0 {
+            let numbers = known_numbers(f);
+            for x in made {
+                if let Op::Alloc { kind: _, elems, kinds: _ } = x.op {
+                    let known = true;
+                    for v in elems {
+                        known = known && numbers.contains(v);
+                    }
+                    if known {
+                        out.sizes.insert(x.dest, elems.len());
+                    }
+                }
+            }
+        }
+        if out.sizes.len() == 0 {
+            return out;
+        }
+        for b in f.blocks {
+            for x in b.insts {
+                if let Op::Cow { src, unique, field: _ } = x.op {
+                    if !unique && out.size(src) > 0 {
+                        out.names.insert(x.dest, out.table(src));
+                    }
+                } else if let Op::Cast { kind: CastKind::Word, to: _, src } = x.op {
+                    if out.size(src) > 0 {
+                        out.words.insert(x.dest, out.table(src));
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /// `f` with its tables as words of the program.
+    pub fn without(Func f) -> Func {
+        let found = self.found(f, false);
+        if found.sizes.len() == 0 {
+            return f;
+        }
+        for b in f.blocks {
+            for x in b.insts {
+                for v in others(x.op, found) {
+                    found.drop_(v);
+                }
+            }
+            if let Option::Some(t) = b.term {
+                for v in t.uses() {
+                    found.drop_(v);
+                }
+            }
+        }
+        if found.sizes.len() == 0 {
+            return f;
+        }
+        let types = f.types;
+        let blocks = f.blocks;
+        for b in 0..blocks.len() {
+            for k in 0..blocks[b].insts.len() {
+                let x = blocks[b].insts[k];
+                if let Option::Some(op) = self.instead(x, found) {
+                    blocks[b].insts[k] = new Inst(x.dest, op);
+                    if found.size(x.dest) > 0 || found.words.contains(x.dest) {
+                        types[x.dest] = Ty::I64;
+                    }
+                }
+            }
+        }
+        let out = f;
+        out.types = types;
+        out.blocks = blocks;
+        return out;
+    }
+
+    /// What `x` does instead where it makes or reads a table.
+    fn instead(Inst x, Found found) -> Option<Op> {
+        let none: Option<Op> = Option::None;
+        return match x.op {
+            Op::Alloc { kind: _, elems, kinds: _ } => if found.size(x.dest) > 0 {
+                native(TABLE, 0, elems)
+            } else {
+                none
+            },
+            Op::LoadStatic { slot } => if found.size(x.dest) > 0 {
+                self.used.insert(slot, true);
+                native(TABLE, slot + 1, Vec::new())
+            } else {
+                none
+            },
+            Op::Index { array, index, unchecked: _ } => if found.size(array) > 0 {
+                native(TABLE_LOAD, found.size(array), [found.table(array), index])
+            } else {
+                none
+            },
+            Op::ArrayLen { array } => if found.size(array) > 0 {
+                Option::Some(Op::Const { value: Const::I64(found.size(array)) })
+            } else {
+                none
+            },
+            // It has no owners, and a panic has nothing to let go of.
+            Op::RcInc { src, guard: _ } => if found.size(src) > 0 {
+                Option::Some(Op::Const { value: Const::Bool(false) })
+            } else {
+                none
+            },
+            Op::RcDec { src, guard: _ } => if found.size(src) > 0 {
+                Option::Some(Op::Const { value: Const::Bool(false) })
+            } else {
+                none
+            },
+            Op::Cow { src, unique: _, field: _ } => if found.size(src) > 0 {
+                Option::Some(Op::Const { value: Const::I64(0) })
+            } else {
+                none
+            },
+            Op::Cast { kind: _, to: _, src } => if found.size(src) > 0 {
+                Option::Some(Op::Const { value: Const::I64(0) })
+            } else {
+                none
+            },
+            default => none,
+        };
+    }
+
+    /// Puts the words of the statics in `m` that the code reads.
+    pub fn put(Module m) -> Result<unit, string> {
+        for slot in self.used.keys() {
+            let d = Data::new();
+            for n in self.words(slot) {
+                d.word(n);
+            }
+            d.define(m, table_symbol(slot), 8)?;
+        }
+        return Result::Ok(());
+    }
+}
+
+impl Found {
+    /// The table that `v` is.
+    pub fn table(int v) -> int {
+        return self.names.get(v).unwrap_or(v);
+    }
+
+    /// How many words the table `v` has, 0 for what is none.
+    pub fn size(int v) -> int {
+        return self.sizes.get(self.table(v)).unwrap_or(0);
+    }
+
+    /// `v` has to be an object.
+    pub fn drop_(int v) {
+        let _ = self.sizes.remove(self.table(self.words.get(v).unwrap_or(v)));
+    }
+}
+
+/// The symbol of the words of the static in `slot`.
+fn table_symbol(int slot) -> string {
+    return "coil_table_" + slot.show();
+}
+
+fn native(int id, int layout, Vec<int> args) -> Option<Op> {
+    return Option::Some(Op::HostInvoke { hi: Option::None, id: id, layout: layout, args: args });
+}
+
+/// What `op` reads in a way that needs an object, should it be an array.
+fn others(Op op, Found found) -> Vec<int> {
+    let out: Vec<int> = [];
+    match op {
+        Op::Index { array: _, index, unchecked: _ } => {
+            out.push(index);
+        },
+        Op::ArrayLen { array: _ } => {},
+        Op::RcInc { src: _, guard: _ } => {},
+        Op::RcDec { src: _, guard: _ } => {},
+        Op::Cast { kind, to: _, src } => {
+            // What is made of such a word may be the object again.
+            if found.size(src) == 0 || kind != CastKind::Word {
+                out.push(src);
+            }
+            ();
+        },
+        Op::Cow { src, unique, field: _ } => {
+            if unique {
+                out.push(src);
+            }
+            ();
+        },
+        Op::HomeStore { home: _, value } => {
+            if !found.words.contains(value) {
+                out.push(value);
+            }
+            ();
+        },
+        default => {
+            add_reads(op, out);
+        },
+    }
+    return out;
+}
+
+/// The words of the values of `f` that are known numbers.
+fn known_numbers(Func f) -> HashMap<int, int> {
+    let out: HashMap<int, int> = HashMap::new();
+    for b in f.blocks {
+        for x in b.insts {
+            if let Op::Const { value } = x.op {
+                out.insert(
+                    x.dest,
+                    match value {
+                        Const::I64(n) => n,
+                        Const::F64(bits) => bits,
+                        Const::Bool(yes) => if yes {
+                            1
+                        } else {
+                            0
+                        },
+                    },
+                );
+            }
+        }
+    }
+    return out;
+}
+
+/// The words of the array `value` of `f`, if they are known numbers and `f` does no more with
+/// it than to keep it.
+fn made_of(Func f, int value) -> Vec<int> {
+    let out: Vec<int> = [];
+    let names: HashMap<int, bool> = HashMap::new();
+    names.insert(value, true);
+    let elems: Vec<int> = [];
+    // What a value is made of comes before it.
+    let b = f.blocks.len() - 1;
+    while b >= 0 {
+        let k = f.blocks[b].insts.len() - 1;
+        while k >= 0 {
+            let x = f.blocks[b].insts[k];
+            if names.contains(x.dest) {
+                if let Op::Cow { src, unique, field: _ } = x.op {
+                    if !unique {
+                        names.insert(src, true);
+                    }
+                } else if let Op::Alloc { kind: AllocKind::Array, elems: of, kinds } = x.op {
+                    if kinds == NUMBER || kinds == BYTE {
+                        elems = of;
+                    }
+                }
+            }
+            k -= 1;
+        }
+        b -= 1;
+    }
+    if elems.len() == 0 {
+        return Vec::new();
+    }
+    for b in f.blocks {
+        for x in b.insts {
+            let keeps = match x.op {
+                Op::StoreStatic { slot: _, value: _ } => true,
+                Op::RcInc { src: _, guard: _ } => true,
+                Op::RcDec { src: _, guard: _ } => true,
+                Op::Cow { src: _, unique, field: _ } => !unique,
+                Op::Cast { kind: _, to: _, src: _ } => true,
+                default => false,
+            };
+            if !keeps {
+                for v in reads(x.op) {
+                    if names.contains(v) {
+                        return Vec::new();
+                    }
+                }
+            }
+        }
+    }
+    let numbers = known_numbers(f);
+    for v in elems {
+        if let Option::Some(n) = numbers.get(v) {
+            out.push(n);
+        } else {
+            return Vec::new();
+        }
+    }
+    return out;
+}

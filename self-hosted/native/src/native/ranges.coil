@@ -218,8 +218,14 @@ impl Ranges {
                         rhs,
                     },
                 ) = self.maker(a.value) {
-                    let step = self.of[rhs];
-                    if lhs == dest && (op == BinOp::Add || op == BinOp::Sub) {
+                    // The optimizer may have put the step first.
+                    let flipped = op == BinOp::Add && rhs == dest && lhs != dest;
+                    let step = self.of[if flipped {
+                        lhs
+                    } else {
+                        rhs
+                    }];
+                    if flipped || lhs == dest && (op == BinOp::Add || op == BinOp::Sub) {
                         let grows = if op == BinOp::Add {
                             step.low >= 0
                         } else {
@@ -347,6 +353,12 @@ impl Ranges {
     /// Whether the result of `op` of `a` and `b`, in block `at`, is a 64-bit integer.
     pub fn fits(BinOp op, int a, int b, int at) -> bool {
         return holds(op, self.at(a, at), self.at(b, at));
+    }
+
+    /// Whether `v`, in block `at`, is a place in something of `n` elements.
+    pub fn is_below(int v, int n, int at) -> bool {
+        let r = self.at(v, at);
+        return r.low >= 0 && r.high < n;
     }
 
     /// Whether `v` is never negative, or never positive.

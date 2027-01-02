@@ -107,6 +107,12 @@ const VIEW_LOAD: int = 100001;
 
 const VIEW_STORE: int = 100002;
 
+/// What `native::constants` puts in place of an array of known numbers: where its words are,
+/// and one of them. The layout of that is how many there are.
+const TABLE: int = 100003;
+
+const TABLE_LOAD: int = 100004;
+
 /// Nothing, the context, or the context and how the result is laid out.
 const BARE: int = 0;
 
