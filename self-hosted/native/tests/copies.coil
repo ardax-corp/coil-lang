@@ -1,5 +1,6 @@
 // What `coil run --cow-report` tells: how often a write copied an object, line by line.
 use clock::wall_nanos;
+use env::exit;
 use io::file::read_text;
 use io::file::write_bytes;
 use io::fs::remove_file;
@@ -10,6 +11,7 @@ use native::children::started;
 use native::copies::COPIES_START;
 use native::copies::Copies;
 use native::copies::report;
+use native::jit::Loaded;
 use native::jit::loaded;
 use native::machine::Machine;
 use native::runtimes::Runtimes;
@@ -70,8 +72,8 @@ fn main() {
 }
 ";
 
-/// Runs a program that counts what it copies, and gives what there is to say of it.
-fn told(string text, Vec<string> flags) -> Result<string, string> {
+/// A program that counts what it copies, and the counts.
+fn made(string text, Vec<string> flags) -> Result<(Loaded, Copies), string> {
     let argv: Vec<string> = ["-A", "--cow-report", "--prelude", "../../compiler/src/prelude"];
     for f in flags {
         argv.push(f);
@@ -81,11 +83,26 @@ fn told(string text, Vec<string> flags) -> Result<string, string> {
     let copies = Copies::new();
     let runtimes = Runtimes::asked(argv, Machine::here()?)?;
     let program = loaded(runtimes.counted(l, make.faster, page_size(), copies)?)?;
+    return Result::Ok((program, copies));
+}
+
+/// Runs one, and gives what there is to say of it.
+fn told(string text, Vec<string> flags) -> Result<string, string> {
+    let (program, copies) = made(text, flags)?;
     copies.start(program.at(COPIES_START)?);
     if !program.run(["prog.coil"])? {
         raise "the program stopped";
     }
     return Result::Ok(copies.text());
+}
+
+/// Ends this process `n` calls deeper.
+#[inline(never)]
+fn leave(int n) -> int {
+    if n == 0 {
+        exit(7);
+    }
+    return leave(n - 1) + 1;
 }
 
 fn is_right(string text) -> bool {
@@ -135,4 +152,38 @@ test("a program that ends the process tells it too") {
     assert!(end.status == 3, "another status");
     assert!(text.starts_with("cow-report: 5 copies for "), text);
     assert!(text.ends_with("prog.coil:7\n"), text);
+}
+
+test("a process that goes on after the program ends wherever it likes") {
+    let (program, copies) = made("fn main() {}", [])?;
+    let base = format("/tmp/coil-copies-%i", wall_nanos());
+    for n in 0..60 {
+        let work = new Work(
+            fn () use (program, copies, n) {
+                let ran = match program.at(COPIES_START) {
+                    Result::Ok(at) => {
+                        copies.start(at);
+                        program.run(["prog.coil"]).unwrap_or(false)
+                    },
+                    Result::Err(_) => false,
+                };
+                let _ = copies.text();
+                return if ran {
+                    leave(n)
+                } else {
+                    1
+                };
+            },
+            // Windows has no copies of a process, and nothing else runs a program so.
+            fn () => Result::Ok(["--version"]),
+        );
+        let id = started(base + ".out", base + ".err", 0, work)?;
+        let end = ended(id)?;
+        let text = read_text(base + ".err")?;
+        for x in [base + ".out", base + ".err"] {
+            let _ = remove_file(x);
+        }
+        assert!(end.signal == 0, "it crashed " + n.show() + " calls deep");
+        assert!(text == "", text);
+    }
 }
