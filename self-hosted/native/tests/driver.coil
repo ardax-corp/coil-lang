@@ -2,7 +2,7 @@ use clock::wall_nanos;
 use command::front::read;
 use command::table::coil;
 use io::fs::{create_dir_all, remove_dir_all};
-use native::driver::{Package, asked, linker, with_folders};
+use native::driver::{Package, asked, with_folders};
 use string::format;
 use tests::assert;
 use text::{Joined, Searchable};
@@ -78,22 +78,6 @@ test("a profile is a level of contracts and of code") {
     assert!(why(["--release", "--profile", "dev", "a.coil"]).contains("cannot be used with"));
     assert!(why(["--strip-debug", "-g1", "a.coil"]).contains("cannot be used with '-g <LEVEL>'"));
     assert!(why(["--profile", "fast", "a.coil"]).contains("(dev, release, size)"));
-}
-
-test("each machine has its own C compiler") {
-    let (cc, _) = linker("x86_64", "linux", true, "")?;
-    assert!(cc == "cc");
-    let (cc, _) = linker("aarch64", "linux", false, "")?;
-    assert!(cc == "aarch64-linux-gnu-gcc");
-    let (cc, libraries) = linker("x86_64", "windows", false, "")?;
-    assert!(cc == "x86_64-w64-mingw32-gcc" && libraries[0] == "-lws2_32");
-    let (cc, _) = linker("aarch64", "macos", false, "mine")?;
-    assert!(cc == "mine");
-    let none = match linker("aarch64", "macos", false, "") {
-        Result::Ok(_) => "",
-        Result::Err(why) => why,
-    };
-    assert!(none.contains("set CC"));
 }
 
 test("test takes files, folders and flags") {

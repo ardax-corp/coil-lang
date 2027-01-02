@@ -12,6 +12,43 @@ static let LAYOUT_VALUES: Vec<int> = [
     112,
 ];
 
+/// What a host calls of a library (`docs/internals/embedding.md`): the C function, the body
+/// it calls and how many words that takes. `coil_runtime_new` is in `native::start`.
+static let HOST_CALLS: Vec<(string, string, int)> = [
+    ("coil_runtime_free", "coil_rt::em_free_runtime", 1),
+    ("coil_runtime_panicked", "coil_rt::em_panicked", 1),
+    ("coil_runtime_clear_panic", "coil_rt::em_clear_panic", 1),
+    ("coil_runtime_set_heap_limit", "coil_rt::em_set_heap_limit", 2),
+    ("coil_runtime_stats", "coil_rt::em_stats", 2),
+    ("coil_runtime_collect", "coil_rt::em_collect", 1),
+    ("coil_runtime_set_auto_collect", "coil_rt::em_set_auto_collect", 2),
+    ("coil_runtime_lookup", "coil_rt::em_runtime_lookup", 2),
+    ("coil_export_lookup", "coil_rt::em_lookup", 1),
+    ("coil_thread_attach", "coil_rt::em_attach", 1),
+    ("coil_thread_detach", "coil_rt::em_detach", 0),
+    ("coil_last_error", "coil_rt::em_last_error", 0),
+    ("coil_handle_release", "coil_rt::em_handle_release", 1),
+    ("coil_set_buffer_allocator", "coil_rt::em_set_buffer_allocator", 4),
+    ("coil_set_chunk_allocator", "coil_rt::em_set_chunk_allocator", 3),
+    ("coil_set_thread_starter", "coil_rt::em_set_thread_starter", 2),
+    ("coil_set_worker_threads", "coil_rt::em_set_worker_threads", 1),
+    ("coil_signal_forward", "coil_rt::em_signal_forward", 1),
+    ("coil_signal_deliver", "coil_rt::em_signal_deliver", 1),
+    ("coil_signal_stop_status", "coil_rt::em_signal_stop_status", 0),
+];
+
+/// The body that `coil_runtime_new` calls.
+const NEW_RUNTIME: string = "coil_rt::em_new";
+
+/// The bodies that a library calls of its runtime besides those of every program.
+fn for_hosts() -> Vec<string> {
+    let out: Vec<string> = [NEW_RUNTIME];
+    for (_, body, _) in HOST_CALLS {
+        out.push(body);
+    }
+    return out;
+}
+
 /// The functions native code calls by a C name, and the bodies they are.
 static let ENTRIES: Vec<(string, string)> = [
     ("coil_native_unwind", "coil_rt::unwind"),

@@ -57,9 +57,11 @@ in a project with dependencies.
 
 ### B. `package`
 
-`--emit obj|lib|shared`, `--link-static`, `--link-arg`, `--ffi-native`, `--check-native`,
-`natives`, `--target-cpu`, `--strip-symbols`, the link kits with lld and `targets`, and the cache.
-Android and iOS are kits and a few rules of their own.
+1. (Done.) The C libraries of a program: `--link-static`, `--link-arg`, `--ffi-native`, `natives`.
+2. (Done.) `--emit obj|lib|shared` for a program in C, with the header. `--target-cpu`, the link
+   kits with lld, `targets`, a machine that a file describes, Android and iOS.
+3. The cache of compile-time results (`--comptime-cache`, `--comptime-offline`,
+   `--comptime-refresh`).
 
 Done when what `tests/package_cli.rs` and `tests/cross_target_cli.rs` check passes.
 
@@ -67,8 +69,7 @@ Done when what `tests/package_cli.rs` and `tests/cross_target_cli.rs` check pass
 
 `compile`, `run X.ccoil`, and the library that loads a module into a host (`coil-load`), which
 spool's `kind = "module"` and wire's `coil.ccoil` need. An archive gets a format of our own:
-today's is that of a Rust library. `--no-aot`, a package without a linker, becomes an executable
-that `native` writes itself, or goes.
+today's is that of a Rust library.
 
 ### D. Other systems
 
@@ -117,4 +118,8 @@ fuzzer compares `-O0` with the optimized program.
   checks) and the unit tests of passes that no longer exist.
 - `dissect --spills` and `--boxes`: the first counts for Cranelift, and the compiler here makes no
   boxes for lack of a layout.
-- `coil-embed`, if C finds no use for it.
+- `--no-aot` and `--runner`, and with them `coil-embed`: a package that carries a compiler, for
+  programs that had no native code. All have it now.
+- `--check-native`: `--ffi-native` always looks for the file it names, and for its digest where
+  one is pinned.
+- `--include-tests`: `coil test` makes the programs of tests itself.

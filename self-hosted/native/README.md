@@ -32,6 +32,10 @@ the tests.
 - `native::runtimes` and `native::kept` keep the optimized runtime and its machine code in a folder.
 - `native::machine` is what the program is made for, `native::stubs` the machine code no graph can
   say, for each processor, and `native::conventions` how C functions get their arguments.
+- `native::processor` is what the processor of `--target-cpu` can do beyond the plainest one.
+- `native::linker` makes the command that links a program, with the C compiler of this machine or
+  lld and a kit (`native::kits`). `native::host` makes what a program in C links or loads
+  (`--emit obj|lib|shared`), with its header, and `native::natives` looks for C libraries.
 - `native::out` is what they all write to: an object file, or an image of a program for memory.
 - `native::debug` tells Armature's DWARF writer what the code came from. `native::trail` keeps
   the place in the source of each operation while `native::code` writes a graph, `native::places`
@@ -159,6 +163,17 @@ the line where that begins or the one above, stays as it is with `// coil:no-mut
 
 It does not have `// @spills`, and contract tests of a function that an attribute macro wrote.
 
+## For a program in C
+
+`--emit obj`, `lib` or `shared` makes an object, a static library or a shared one of the
+`extern fn`s of a program, and a header for C (`docs/internals/embedding.md`). Only those functions
+can be seen from outside, and `coil_start` and `coil_stop`. The machine code is that of the
+program otherwise, and the runtime is inside.
+
+`--target-cpu NAME` makes a program for that processor and later ones. Without it a program for
+x86-64 runs on those of `x86-64-v3`, as before, and one for another machine everywhere.
+`coil run`, `test` and `debug` use what this processor can do.
+
 ## Other machines
 
 `--target TRIPLE` of both tools makes a program for another machine, on any that runs them:
@@ -176,6 +191,9 @@ It does not have `// @spills`, and contract tests of a function that an attribut
 with the same programs for this machine. `tests/host/process_unix.coil` and
 `process_spawn.coil` fail now and then under qemu, whose `posix_spawn` does not say that there is
 no such program.
+
+`coil targets` lists the machines and the kits that are there. `--target FILE` takes a machine
+that a file describes.
 
 What is missing:
 

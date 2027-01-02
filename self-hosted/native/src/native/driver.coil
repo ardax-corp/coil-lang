@@ -7,6 +7,7 @@ use command::parse::Parsed;
 use io::fs::is_dir;
 use collections::vec::VecEq;
 use compiler::packages::Packages;
+use native::host::default_name;
 use native::libraries::Libraries;
 use text::{Joined, Searchable};
 
@@ -43,7 +44,7 @@ fn with_folders(Vec<string> argv, string own) -> Vec<string> {
 /// backtrace is to tell nothing. The folder `src` here is the first that modules are in.
 fn settled(string name, Parsed p, Vec<string> flags) -> Vec<string> {
     let level = p.get("opt-level").unwrap_or("");
-    let plain = level == "none" || level == "basic" || level == "0" || level == "1";
+    let plain = level == "none" || level == "basic" || level == "0" || level == "1" || level == "g";
     let profile = if p.has("release") {
         "release"
     } else {
@@ -126,6 +127,8 @@ class Package {
     pub dap: bool,
     /// Whether to print what the compiler makes of it.
     pub dissect: bool,
+    /// What `package` makes: "exe", or "obj", "lib" or "shared" for a host (`native::host`).
+    pub emit: string,
     pub file: string,
     pub out: string,
     /// What the program gets, for `run`.
@@ -153,6 +156,7 @@ fn asked(Command root, Parsed p) -> Result<Package, string> {
         p.has("batch"),
         p.has("dap"),
         name == "dissect",
+        p.get("emit").unwrap_or("exe"),
         "",
         "",
         p.rest,
@@ -181,7 +185,7 @@ fn asked(Command root, Parsed p) -> Result<Package, string> {
     if out.file == "" {
         raise "error: missing input file (pass a .coil file or `--entry`; see `coil --help`)";
     }
-    out.out = p.get("output").unwrap_or(without_end(out.file));
+    out.out = p.get("output").unwrap_or(default_name(without_end(out.file), out.emit));
     return Result::Ok(out);
 }
 
@@ -199,35 +203,4 @@ fn without_end(string file) -> string {
         to -= 5;
     }
     return string::slice_bytes(file, from, to).unwrap_or(file);
-}
-
-/// The C compiler that links programs for `arch` and `os`, and the libraries they need.
-/// `given` is what the variable CC says, or "", and `here` whether this machine is one.
-fn linker(
-    string arch,
-    string os,
-    bool here,
-    string given,
-) -> Result<(string, Vec<string>), string> {
-    let libraries: Vec<string> = if os == "windows" {
-        ["-lws2_32", "-ladvapi32"]
-    } else if os == "linux" {
-        ["-lm"]
-    } else {
-        []
-    };
-    if given != "" {
-        return Result::Ok((given, libraries));
-    }
-    if here {
-        return Result::Ok(("cc", libraries));
-    }
-    if os == "linux" {
-        return Result::Ok((arch + "-linux-gnu-gcc", libraries));
-    }
-    if os == "windows" {
-        return Result::Ok((arch + "-w64-mingw32-gcc", libraries));
-    }
-    raise "nothing here links programs for " + os + ": set CC to a C compiler for " + arch + " " +
-          os;
 }

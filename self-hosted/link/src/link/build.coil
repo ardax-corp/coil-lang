@@ -13,7 +13,6 @@ use compiler::target::Target;
 use compiler::target::machine_of;
 use compiler::target::target_of;
 use io::file::read_text;
-use link::exports::exported;
 use link::link::Linked;
 use link::link::Piece;
 use link::link::link;
@@ -336,9 +335,8 @@ impl Builder {
     pub fn program(string file) -> Result<Program, string> {
         let source = load(file)?;
         let chosen = self.chosen(file, source)?;
-        let (plain, _) = exported(chosen.source);
         let program = compile_for(
-            plain,
+            chosen.source,
             with_changed(self.finder(file), chosen.modules),
             self.target_for(file, source),
         );
@@ -377,8 +375,7 @@ impl Builder {
         let machine = self.target_for(file, source);
         let find = self.finder(file);
         let chosen = self.chosen(file, source)?;
-        let (plain, exports) = exported(chosen.source);
-        let program = compile_for(plain, with_changed(find, chosen.modules), machine);
+        let program = compile_for(chosen.source, with_changed(find, chosen.modules), machine);
         self.look_at(program, file);
         let said = told(self.form, self.reports);
         if program.functions.len() == 0 || self.deny && self.is_refused() {
@@ -389,30 +386,12 @@ impl Builder {
         for r in self.reports {
             files.push(r.file);
         }
-        pieces.push(new Piece(program, "", files, false, exports));
+        pieces.push(new Piece(program, "", files, false, []));
         let linked = match self.counted {
             Option::Some(counted) => link_counted(pieces, self.cases, chosen.memory, counted),
             Option::None => link(pieces, self.cases, chosen.memory),
         };
-        let l = match linked {
-            Result::Ok(l) => l,
-            Result::Err(why) => {
-                // What is wrong with a function for C is told at its place, which only
-                // the text with its `extern` says.
-                let own = compile_for(chosen.source, find, machine);
-                self.reports = Vec::new();
-                if exports.len() > 0 && own.functions.len() == 0 {
-                    self.look_at(own, file);
-                }
-                return Result::Err(
-                    if self.is_refused() {
-                        told(self.form, self.reports)
-                    } else {
-                        why
-                    },
-                );
-            },
-        };
+        let l = linked?;
         if self.faster {
             optimize_program(l.section, l.roots());
         }

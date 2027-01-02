@@ -184,7 +184,7 @@ fn levels() -> Vec<Flag> {
             "opt-level",
             "O",
             "LEVEL",
-            "values:none,basic,standard,aggressive,size,0,1,2,3,s",
+            "values:none,basic,standard,aggressive,size,0,1,2,3,s,g",
             "How much to optimize, in place of a profile",
         )
             .unseen(),
@@ -459,7 +459,21 @@ fn package_command() -> Command {
                 "",
                 "TRIPLE",
                 "",
-                "The machine to make it for, or `host` (default). The C compiler that CC names links it, or else the usual one for that machine",
+                "The machine to make it for (`coil targets` lists them), `host` (default) or a `target.toml` that describes one. lld links it with the kit of that machine, or the C compiler that CC names",
+            ),
+            valued(
+                "target-cpu",
+                "",
+                "CPU",
+                "",
+                "The processors to make it for: `baseline` (default), x86-64-v3 (Haswell and later) or Armv8.0, `native`, this one, or a CPU, a level such as `x86-64-v2` or features such as `popcnt,bmi1`: those and later ones",
+            ),
+            valued(
+                "emit",
+                "",
+                "WHAT",
+                "values:exe,obj,lib,shared",
+                "What to make: `exe` (default) an executable, or for a host in C, with a header beside it, `obj` an object, `lib` a static library, `shared` a shared library (Linux and Android) with the `extern fn`s of the program. You link the first two",
             ),
             ffi_native(),
             valued(
@@ -545,6 +559,15 @@ fn natives_command() -> Command {
     return c;
 }
 
+fn targets_command() -> Command {
+    let c = Command::new("targets", "The machines of `package --target`, and what links for them");
+    c.flags = [
+        switch("json", "", "As JSON, for other programs"),
+        switch("build-id", "", "Print what the `coil_build_id` of a kit has to be"),
+    ];
+    return c;
+}
+
 fn completions_command() -> Command {
     let c = Command::new(
         "completions",
@@ -601,6 +624,7 @@ fn coil() -> Command {
         package_command(),
         debug_command(),
         dissect_command(),
+        targets_command(),
         natives_command(),
         completions_command(),
         Command::new(

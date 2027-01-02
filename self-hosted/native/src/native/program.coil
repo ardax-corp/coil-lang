@@ -72,8 +72,9 @@ static let FLAGS: Vec<(string, string)> = [
     ("cycle_walk", "HOOK_WALK"),
 ];
 
-/// The constants of the runtime that hold for a program with this memory.
-fn runtime_flags(Memory memory) -> Vec<string> {
+/// The constants of the runtime that hold for a program with this memory, or for a `library`
+/// with it, whose heap may be memory of the host.
+fn runtime_flags(Memory memory, bool library) -> Vec<string> {
     let out: Vec<string> = [];
     let own = false;
     for (hook, flag) in FLAGS {
@@ -91,12 +92,15 @@ fn runtime_flags(Memory memory) -> Vec<string> {
             out.push("JOB_HEAPS");
         }
     }
+    if library {
+        out.push("HOST_CHUNKS");
+    }
     return out;
 }
 
-/// The text of the runtime for programs with this memory. `source` is that of `rt.coil`.
-fn runtime_text(Memory memory, string source) -> Result<string, string> {
-    return runtime_source(source, runtime_flags(memory));
+/// The text of the runtime for those. `source` is that of `rt.coil`.
+fn runtime_text(Memory memory, bool library, string source) -> Result<string, string> {
+    return runtime_source(source, runtime_flags(memory, library));
 }
 
 /// The object file of `l`, which `put_program` fills.
@@ -188,14 +192,14 @@ fn put_program(
     let facts = facts_of(l);
     let outside = Outside::of(l, m.machine);
     // C may call back on a thread of its own.
-    facts.threads = facts.threads || outside.calls_back;
+    facts.threads = facts.threads || outside.calls_back || l.is_library();
     let kit = new Kit(
         HashMap::new(),
         facts.threads,
         facts.cycles && facts.born == 0,
         if l.memory.strategy == Strategy::MarkSweep {
             "gc_"
-        } else if l.memory.has("alloc_bytes") {
+        } else if l.is_library() || l.memory.has("alloc_bytes") {
             "em_"
         } else {
             ""

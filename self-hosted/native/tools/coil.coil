@@ -32,9 +32,7 @@ use command::parse::Parsed;
 use command::table::VERSION;
 use command::table::coil;
 use env::{args, exit, var};
-use io::file::write_bytes;
 use io::fs::read_link;
-use io::fs::remove_file;
 use io::sync::eprintln;
 use io::sync::print;
 use io::sync::println;
@@ -45,11 +43,15 @@ use native::docs::builtin_docs;
 use native::debugger::debug_command;
 use native::driver::Package;
 use native::driver::asked;
-use native::driver::linker;
 use native::driver::with_folders;
+use native::host::refused;
+use native::host::write_for_host;
 use native::jit::loaded;
 use native::jit::open_libraries;
+use native::kits::build_id;
+use native::kits::targets_told;
 use native::libraries::Libraries;
+use native::linker::Linker;
 use native::jit::page_size;
 use native::machine::Machine;
 use native::natives::natives_told;
@@ -57,7 +59,6 @@ use native::mutate::mutate;
 use native::mutate::options_of;
 use native::runtimes::Runtimes;
 use native::suite::Suite;
-use process::{ProcessError, exec};
 use syntax::report::{Form, message_told, quoted};
 use text::{Searchable, Text};
 
@@ -103,6 +104,17 @@ fn run(Vec<string> given) -> Result<unit, string> {
         };
         let all = (Libraries::of(parsed.flag_words(root))?).natives;
         let _ = print(natives_told(path, all, parsed.has("tsv"))?);
+        return Result::Ok(());
+    }
+    if parsed.path.len() > 0 && parsed.path[0] == "targets" {
+        let build = build_id(Runtimes::prelude(with_folders(Vec::new(), own)));
+        let _ = print(
+            if parsed.has("build-id") {
+                build + "\n"
+            } else {
+                targets_told(build, parsed.has("json"))?
+            },
+        );
         return Result::Ok(());
     }
     let what = asked(root, parsed)?;
@@ -162,13 +174,13 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
         }
         return Result::Ok(());
     }
-    let machine = Machine::asked(argv)?;
-    let here = machine.name() == (Machine::here()?).name();
-    let (cc, libraries) = linker(
-        machine.facts.arch,
-        machine.facts.os,
-        here,
-        var("CC").unwrap_or(""),
+    let machine = Machine::asked(
+        argv,
+        if what.run || what.test {
+            "native"
+        } else {
+            "baseline"
+        },
     )?;
     let from = Libraries::of(argv)?;
     if what.test {
@@ -220,27 +232,39 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
             1
         });
     }
-    let more = from.to_link(l, machine.facts.os, machine.facts.arch)?;
+    let t = machine.facts;
+    let why = refused(what.emit, t, parsed.all("link-arg").len() > 0);
+    if why != "" {
+        raise why;
+    }
+    let for_host = what.emit != "exe";
+    if for_host {
+        // Who links it chooses what to leave out.
+        runtimes.debug = machine.spec.linux_abi().is_some();
+    } else if l.is_library() {
+        raise "`" + what.file +
+              "` has no `main`, which an executable starts with; `--emit lib` makes a library";
+    }
+    let more = from.to_link(l, t.os, t.arch)?;
     let code = runtimes.object(l, make.faster)?;
+    let prelude = Runtimes::prelude(argv);
+    let linker = Linker::of(
+        t,
+        machine.is_here(),
+        var("CC").unwrap_or(""),
+        build_id(prelude),
+        parsed.get("strip-symbols").unwrap_or("debug"),
+    );
+    if for_host {
+        let how = write_for_host(what.emit, what.out, l, t, code, linker, more, prelude)?;
+        let _ = eprintln("wrote `" + what.out + "` for " + t.triple);
+        if how != "" {
+            let _ = eprintln(how);
+        }
+        return Result::Ok(());
+    }
     if machine.is_windows() && !what.out.ends_with(".exe") {
         what.out = what.out + ".exe";
     }
-    let object = what.out + ".o";
-    if write_bytes(object, code).is_err() {
-        raise "cannot write " + object;
-    }
-    let line: Vec<string> = ["-o", what.out, object];
-    for x in more {
-        line.push(x);
-    }
-    for x in libraries {
-        line.push(x);
-    }
-    let status = exec(cc, line);
-    let _ = remove_file(object);
-    return match status {
-        Result::Ok(0) => Result::Ok(()),
-        Result::Ok(n) => Result::Err("`" + cc + "` ended with " + n.show()),
-        Result::Err(_) => Result::Err("cannot run `" + cc + "`, which links the program"),
-    };
+    return linker.link(code, what.out, more, Option::None);
 }

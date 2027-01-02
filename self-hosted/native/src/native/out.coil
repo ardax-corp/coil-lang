@@ -49,15 +49,12 @@ impl Module {
     /// An object file that says how to unwind its functions, for `finish_told`. It has the
     /// names that `name` gives for the symbols.
     pub static fn debugged(Machine machine, string -> string name) -> Result<Module, string> {
-        let elf = if machine.spec.riscv_v {
-            Elf::rvv_unwind()
-        } else {
-            match machine.spec.linux_abi() {
-                Option::Some(cpu) => Elf::unwind(cpu),
-                Option::None => {
-                    raise "no debug information for " + machine.facts.os;
-                },
-            }
+        let spec = machine.spec;
+        let elf = match spec.linux_abi() {
+            Option::Some(cpu) => Elf::tuned_unwind(cpu, spec.riscv_v, spec.features),
+            Option::None => {
+                raise "no debug information for " + machine.facts.os;
+            },
         };
         let s = new Session(elf);
         return Result::Ok(
@@ -73,13 +70,10 @@ impl Module {
 
     /// An image for the memory of a process.
     pub static fn image(Machine machine) -> Result<Module, string> {
-        let cpu = match machine.spec.linux_abi() {
-            Option::Some(cpu) => cpu,
-            Option::None => {
-                raise "no JIT for " + machine.facts.os;
-            },
-        };
-        let s = new Session(Image::new(cpu));
+        if machine.spec.linux_abi().is_none() {
+            raise "no JIT for " + machine.facts.os;
+        }
+        let s = new Session(Image::for_target(machine.spec, false)?);
         return Result::Ok(
             new Module(
                 machine,

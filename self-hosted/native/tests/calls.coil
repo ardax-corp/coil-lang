@@ -11,7 +11,6 @@ use compiler::grants::anything;
 use compiler::target::this_target;
 use env::var;
 use io::file::{read_text, write_bytes};
-use link::exports::exported;
 use link::link::Linked;
 use link::link::Piece;
 use link::link::link;
@@ -223,12 +222,11 @@ fn linked(string source) -> Result<Linked, string> {
     let machine = this_target();
     machine.may = anything();
     machine.may.libraries = ["our", "gone"];
-    let (plain, names) = exported(source);
-    let program = compile_for(plain, fn (string path) => Option::None, machine);
+    let program = compile_for(source, fn (string path) => Option::None, machine);
     if program.functions.len() == 0 {
         raise program.errors("a.coil");
     }
-    return link([new Piece(program, "", ["a.coil"], false, names)], false, Memory::counting());
+    return link([new Piece(program, "", ["a.coil"], false, [])], false, Memory::counting());
 }
 
 fn of_env(string name, string other) -> string {
@@ -236,14 +234,18 @@ fn of_env(string name, string other) -> string {
 }
 
 fn object() -> Result<Vec<byte>, string> {
-    let m = Module::object(Machine::asked(["--target", of_env("COIL_CALLS_TARGET", "host"), ""])?)?;
+    let m = Module::object(
+        Machine::asked(["--target", of_env("COIL_CALLS_TARGET", "host"), ""], "")?,
+    )?;
     if !m.machine.is_system_v() {
         put_stubs(m)?;
     }
     let l = linked(PROGRAM)?;
     l.libraries = ["our"];
     let o = Outside::of(l, m.machine);
-    assert!(o.looks_up && !o.calls_back);
+    // It has `extern fn`s, which C may call. Most calls are made here as if it had none.
+    assert!(o.looks_up && o.calls_back);
+    o.calls_back = false;
     let sized: Vec<int> = [5, 6, 7, 8, 9, 10, BOOL, 5, 10];
     let calls: Vec<(string, ExternSig)> = [
         ("t_words", sig(times(8, INT), INT)),
@@ -303,7 +305,7 @@ fn object() -> Result<Vec<byte>, string> {
     o.calls_back = true;
     put_call(m, o, "t_each", sig([CALLBACK, CALLBACK, INT], INT))?;
     let types = new CTypes([FLOAT, BOOL, FLOAT32, PTR], FLOAT32);
-    let _ = put(m.graph("t_callback", entry_graph(types, "coil_native_callback", 9, 9)?))?;
+    let _ = put(m.graph("t_callback", entry_graph(types, "coil_native_callback", 9, 9, [])?))?;
     // `fn(int) -> int`, for the one function of that kind that is a value.
     o.open = [7];
     let tables = put_ffi_tables(m, l, o)?;

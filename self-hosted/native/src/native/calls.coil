@@ -49,6 +49,9 @@ const STRING: int = 2;
 
 const VOID: int = 3;
 
+/// A struct in the signature of an `extern fn`.
+const STRUCT_CODE: int = 7;
+
 const BOOL: int = 4;
 
 const INT8: int = 5;
@@ -496,7 +499,8 @@ impl Outside {
     }
 
     pub static fn of(Linked l, Machine machine) -> Outside {
-        let back = false;
+        // A host may call the program from any C function that the program calls.
+        let back = l.exports.len() > 0;
         let looks = false;
         for b in l.section.bodies {
             for block in b.func.blocks {
@@ -1144,20 +1148,22 @@ fn callback_types(int aux) -> Option<CTypes> {
     return Option::Some(new CTypes(params, ret));
 }
 
-/// The types of an `extern fn` (`ExportSig` in `common/src/ffi.rs`).
+/// The types of an `extern fn` (`ExportSig` in `common/src/ffi.rs`). A struct is a pointer
+/// to one, and that it gives goes where the last one of these says.
 fn export_types(int sig) -> Option<CTypes> {
-    // Nothing, `int`, `float`, `bool`, a pointer, a string and a handle.
-    let tags: Vec<int> = [VOID, INT, FLOAT, BOOL, PTR, PTR, PTR];
+    // Nothing, `int`, `float`, `bool`, a pointer, a string, a handle and a struct.
+    let tags: Vec<int> = [VOID, INT, FLOAT, BOOL, PTR, PTR, PTR, PTR];
     let params: Vec<int> = [];
     for i in 0..(sig >> 3 & 31) {
         let code = sig >> 8 + 3 * i & 7;
-        if code == 0 || code >= tags.len() {
+        if code == 0 {
             return Option::None;
         }
         params.push(tags[code]);
     }
-    if sig & 7 >= tags.len() {
-        return Option::None;
+    if sig & 7 == STRUCT_CODE {
+        params.push(PTR);
+        return Option::Some(new CTypes(params, VOID));
     }
     return Option::Some(new CTypes(params, tags[sig & 7]));
 }
@@ -1180,10 +1186,13 @@ fn widths_of(CTypes t) -> Vec<Width> {
 }
 
 /// The code of a C function of types `t` that calls `to` on the number `body`, the word
-/// `sig`, its arguments as words and their count.
-fn entry_graph(CTypes t, string to, int body, int sig) -> Result<Graph, string> {
+/// `sig`, its arguments as words with the numbers `more` behind them, and their count.
+fn entry_graph(CTypes t, string to, int body, int sig, Vec<int> more) -> Result<Graph, string> {
     let c = Code::new(widths_of(t));
-    let slot = c.push(Node::StackSlot(8 * t.params.len() + 8));
+    let slot = c.push(Node::StackSlot(8 * (t.params.len() + more.len()) + 8));
+    for i in 0..more.len() {
+        c.store(slot, 8 * (t.params.len() + i), c.int(more[i]));
+    }
     for i in 0..t.params.len() {
         let w = match t.params[i] {
             FLOAT => c.bits(i),
@@ -1222,7 +1231,7 @@ fn put_ffi_tables(Module m, Linked l, Outside outside) -> Result<FfiTables, stri
     let rows = open_callbacks(l, outside);
     for k in outside.callbacks {
         if let Option::Some(t) = callback_types(k.aux) {
-            let g = entry_graph(t, "coil_native_callback", k.body, k.aux)?;
+            let g = entry_graph(t, "coil_native_callback", k.body, k.aux, [])?;
             let _ = put(m.graph(outside.callback(k.body, k.aux), g))?;
         } else {
             raise "a callback of signature " + k.aux.show();
@@ -1454,10 +1463,10 @@ fn put_exports(Module m, Linked l) -> Result<unit, string> {
             if !m.declare(x.symbol, widths_of(t), c_width(t.ret)).unwrap_or(false) {
                 raise taken;
             }
-            let g = entry_graph(t, "coil_native_export", l.exported[i], x.sig)?;
+            let g = entry_graph(t, "coil_native_export", x.body, x.sig, x.structs)?;
             let _ = put(m.graph(x.symbol, g))?;
         } else {
-            raise "`extern fn " + x.symbol + "` takes or gives a struct";
+            raise "`extern fn " + x.symbol + "` has a type that C has not";
         }
         let name = "coil_aot_export_name_" + i.show();
         let bytes = to_bytes(x.symbol);

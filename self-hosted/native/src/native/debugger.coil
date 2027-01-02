@@ -31,8 +31,8 @@ fn debug_command(Vec<string> argv, Package what) -> Result<int, string> {
 
 /// The program in `file`, made with the flags `argv`.
 fn session(string file, Vec<string> argv) -> Result<Session, string> {
-    let machine = Machine::asked(argv)?;
-    if machine.name() != (Machine::here()?).name() {
+    let machine = Machine::asked(argv, "native")?;
+    if !machine.is_here() {
         raise "`coil debug` runs programs on this machine, not on " + machine.name();
     }
     // Then the compiler tells the place of each operation.

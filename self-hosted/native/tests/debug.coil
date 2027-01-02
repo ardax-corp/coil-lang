@@ -157,7 +157,7 @@ fn pair(Trail t) -> Graph {
 
 test("the code with places is the code without") {
     for name in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
-        let machine = Machine::asked(["--target", name])?;
+        let machine = Machine::asked(["--target", name], "")?;
         for k in 0..2 {
             let t = Trail::new();
             let g = if k == 0 {
@@ -243,7 +243,7 @@ fn has(Vec<byte> bytes, string text) -> bool {
 }
 
 test("an object with names of its own") {
-    let machine = Machine::asked(["--target", "aarch64-unknown-linux-gnu"])?;
+    let machine = Machine::asked(["--target", "aarch64-unknown-linux-gnu"], "")?;
     let name = fn (string symbol) => if symbol == "coil_aot_0" {
         "coil::two"
     } else {
@@ -257,7 +257,7 @@ test("an object with names of its own") {
         assert!(has(bytes, part));
     }
     assert!(!has(bytes, "coil_aot_0"));
-    let windows = Machine::asked(["--target", "x86_64-pc-windows-gnu"])?;
+    let windows = Machine::asked(["--target", "x86_64-pc-windows-gnu"], "")?;
     assert!(Module::debugged(windows, name).is_err());
 }
 

@@ -13,7 +13,6 @@ use link::archive::Place;
 use link::archive::Row;
 use link::archive::Symbol;
 use link::exports::Export;
-use link::exports::signature;
 use link::locals::Locals;
 use link::locals::named;
 use link::memory::Memory;
@@ -49,8 +48,8 @@ class Piece {
     pub files: Vec<string>,
     /// Whether they are the functions native code puts in place, which nothing calls.
     pub hooks: bool,
-    /// The names of its functions for C.
-    pub exports: Vec<string>,
+    /// The names of functions that something else than the program calls, besides those for C.
+    pub called: Vec<string>,
 }
 
 /// A program whose functions call each other by their labels, and all that its
@@ -76,9 +75,9 @@ class Linked {
     pub memory: Memory,
     /// The numbers of the types with a `drop`.
     pub dropped: Vec<int>,
+    /// What C calls, and the bodies of all that something outside the program calls.
     pub exports: Vec<Export>,
-    /// The bodies of those.
-    pub exported: Vec<int>,
+    pub called: Vec<int>,
     /// What a debugger calls the values of each function.
     pub locals: Vec<Locals>,
     pub externs: Externs,
@@ -271,13 +270,17 @@ impl Linker {
         let outside: Vec<int> = [];
         let i = 0;
         for f in self.parts[last].program.functions {
-            for name in self.parts[last].exports {
+            for name in self.parts[last].called {
                 if f.module == 0 && f.name == name {
                     outside.push(i);
                     self.take(self.firsts[last] + i);
                 }
             }
             i += 1;
+        }
+        for x in self.parts[last].program.exports {
+            outside.push(x.function);
+            self.take(self.firsts[last] + x.function);
         }
         let at = 0;
         while at < self.taken.len() {
@@ -403,14 +406,13 @@ impl Linker {
             statics.push(self.kind_of(p, slot));
         }
         let exports: Vec<Export> = [];
-        let exported: Vec<int> = [];
+        for x in self.parts[last].program.exports {
+            let place = self.places[self.firsts[last] + x.function];
+            exports.push(new Export(x.symbol, bodies[place].name, place, x.sig, x.structs));
+        }
+        let called: Vec<int> = [];
         for i in outside {
-            let f = self.parts[last].program.functions[i];
-            if let Result::Ok(code) = f.code {
-                let place = self.places[self.firsts[last] + i];
-                exports.push(new Export(f.name, bodies[place].name, signature(code.hir)?));
-                exported.push(place);
-            }
+            called.push(self.places[self.firsts[last] + i]);
         }
         let starts: Vec<int> = [];
         for f in each {
@@ -436,7 +438,7 @@ impl Linker {
                 self.memory,
                 dropped,
                 exports,
-                exported,
+                called,
                 locals,
                 self.parts[last].program.externs,
                 [],
@@ -1158,6 +1160,11 @@ fn one_case(string name, int f, int strings) -> Func {
 }
 
 impl Linked {
+    /// Whether it has no `main`: a host starts it and calls its `extern fn`s.
+    pub fn is_library() -> bool {
+        return self.main.is_none();
+    }
+
     /// The labels of the functions the runtime or a host calls.
     pub fn roots() -> Vec<int> {
         let out = self.startup;
@@ -1167,7 +1174,7 @@ impl Linked {
         for label in self.cases {
             out.push(label);
         }
-        for label in self.exported {
+        for label in self.called {
             out.push(label);
         }
         return out;
