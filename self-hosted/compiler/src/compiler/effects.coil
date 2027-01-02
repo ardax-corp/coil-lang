@@ -375,6 +375,52 @@ fn is_const(Checked checked, Signature sig) -> bool {
     };
 }
 
+/// What function `at` does, for a reader: `pure`, `pure apart from its parameters: calls
+/// parameter `f``, or `uses {read}: reads static `HITS``. None for one without a body.
+/// `trees`, `made` and `natives` are of `compile::look_inside`.
+fn effects_of(
+    Checked checked,
+    Vec<Option<Body>> trees,
+    Instances made,
+    Vec<string> natives,
+    int at,
+) -> Option<string> {
+    let changing: Vec<bool> = [];
+    let named: HashMap<string, bool> = HashMap::new();
+    for c in checked.constants {
+        let free = match c.decl.kind {
+            BindingKind::StaticLet => true,
+            default => false,
+        };
+        if c.made_by < 0 && free {
+            named.insert(short(c.name), true);
+        }
+        changing.push(free);
+    }
+    let bodies = if checked.functions[at].type_params.len() > 0 {
+        trees
+    } else {
+        made.bodies
+    };
+    let body = bodies[at]?;
+    let f = new Finder(
+        bodies,
+        natives,
+        changing,
+        named,
+        checked.functions,
+        made,
+        [],
+        [],
+        [],
+        [],
+        false,
+        nothing(),
+    );
+    f.solve([at]);
+    return Option::Some(f.described(at, body));
+}
+
 fn nothing() -> Sum {
     return new Sum(0, 0, 0, []);
 }
@@ -1061,6 +1107,50 @@ impl Finder {
     /// Whether function `i` only reads, or changes what it is given.
     pub fn is_calm(int i) -> bool {
         return self.seen(i) & ~(READ | MUTATE) == 0 && self.sums[i].latent == 0;
+    }
+
+    /// What function `i` with the body `b` does, and why.
+    pub fn described(int i, Body b) -> string {
+        let s = self.sums[i];
+        let parts: Vec<string> = [];
+        for c in self.explain(i) {
+            let own = c.bits & s.bits;
+            let text = c.what + " (" + names_of(own) + ")";
+            let known = own == 0 || c.through;
+            for p in parts {
+                known = known || p == text;
+            }
+            if !known {
+                parts.push(text);
+            }
+        }
+        for p in 0..b.params {
+            if has(s.latent, p) {
+                parts.push("calls parameter `" + b.locals[p].name + "`");
+            }
+        }
+        for x in s.open {
+            if x != 0 {
+                parts.push("calls functions of its type parameters (" + names_of(x) + ")");
+            }
+        }
+        for p in 0..b.params {
+            if has(s.writes, p) {
+                parts.push("changes `" + b.locals[p].name + "`");
+            }
+        }
+        let head = if s.bits == 0 {
+            "pure"
+        } else {
+            "uses {" + names_of(s.bits) + "}"
+        };
+        return if parts.len() == 0 {
+            head
+        } else if s.bits == 0 {
+            head + " apart from its parameters: " + parts.join("; ")
+        } else {
+            head + ": " + parts.join("; ")
+        };
     }
 
     fn breaks(int i, Effects says, string head, int start, int end) -> Option<Diagnostic> {

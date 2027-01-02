@@ -6,6 +6,7 @@ use compiler::format::Piece;
 use compiler::format::pieces;
 use compiler::assigned::unassigned;
 use compiler::check::calls_refused;
+use compiler::check::Checked;
 use compiler::check::check;
 use compiler::contracts::inherit;
 use compiler::keys::keyed_values;
@@ -26,6 +27,7 @@ use compiler::types::Known;
 use compiler::grants::of_macros;
 use compiler::hir::Body;
 use compiler::hir::literal;
+use compiler::mono::Instances;
 use compiler::mono::instances;
 use compiler::load::Behind;
 use compiler::load::Module;
@@ -41,6 +43,7 @@ use compiler::target::this_target;
 use compiler::lower::OUTSIDE;
 use compiler::derive::in_file;
 use compiler::effects::effect_mistakes;
+use compiler::outside::Grant;
 use compiler::effects::pure_among;
 use compiler::fold::fold;
 use compiler::outside::for_module;
@@ -130,289 +133,33 @@ fn compile_in(
     Macros macros,
     Option<Behind> behind,
 ) -> Program {
-    let loader = read(source, find, macros.target, behind);
     let grants = macros.target.grants;
-    let cyclic = loader.cycles();
-    if loader.is_open() && !cyclic && !any_error(mistakes(loader.modules)) {
-        expand(
-            loader,
-            find,
-            fn (string text) use (find, macros) => compile_in(text, find, macros, Option::None),
-            macros,
-        );
-        loader.cycles();
-    }
-    let program = new Modules(
-        loader.modules,
-        loader.next_id,
-        if macros.open.len() > 0 {
-            of_macros(macros.target.may)
-        } else {
-            macros.target.may
+    let examined = examine_behind(source, find, macros, false, behind);
+    let program = examined.modules;
+    let found = examined.found;
+    let checked = match examined.checked {
+        Option::Some(c) => c,
+        Option::None => {
+            return nothing_of(found, Vec::new(), grants);
         },
-    );
-    let found = mistakes(program.modules);
+    };
     if any_error(found) {
-        return new Program(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            found,
-            Vec::new(),
-            grants,
-            Vec::new(),
-            no_externs(),
-            Vec::new(),
-            Vec::new(),
-        );
+        return nothing_of(found, checked.skipped, grants);
     }
-    let options = choose(program.modules, program.may);
-    program.next_id = inherit(program.modules, program.next_id);
-    found = mistakes(program.modules);
-    let checked = check(program);
-    let m = 0;
-    for list in checked.diagnostics {
-        for d in list {
-            if !is_told(found[m].diagnostics, d) {
-                found[m].diagnostics.push(d);
-            }
-        }
-        found[m].diagnostics = in_place(found[m].diagnostics, program.modules[m]);
-        m += 1;
-    }
-    if any_error(found) {
-        return new Program(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            checked.skipped,
-            found,
-            Vec::new(),
-            grants,
-            Vec::new(),
-            no_externs(),
-            Vec::new(),
-            Vec::new(),
-        );
-    }
-    let labels: Vec<int> = [];
-    let bodies: Vec<Option<Body>> = [];
-    let natives: Vec<string> = [];
+    let inside = match look_inside(checked, program, found, grants) {
+        Option::Some(x) => x,
+        Option::None => {
+            return nothing_of(found, checked.skipped, grants);
+        },
+    };
+    let options = examined.options;
+    let trees = inside.trees;
+    let made = inside.made;
+    let bodies = made.bodies;
+    let labels = inside.labels;
+    let natives = inside.natives;
+    let known = inside.known;
     let i = 0;
-    while i < checked.functions.len() {
-        labels.push(i);
-        natives.push(checked.functions[i].native);
-        bodies
-            .push(
-                if checked.refusals[i].is_some() || natives[i] != "" {
-                    Option::None
-                } else {
-                    Option::Some(build(checked, i))
-                },
-            );
-        i += 1;
-    }
-    i = 0;
-    for b in bodies {
-        if let Option::Some(body) = b {
-            for d in unassigned(body) {
-                let at = checked.functions[i].module;
-                found[at].diagnostics.push(placed(d, program.modules[at]));
-            }
-        }
-        i += 1;
-    }
-    if any_error(found) {
-        return new Program(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            checked.skipped,
-            found,
-            Vec::new(),
-            grants,
-            Vec::new(),
-            no_externs(),
-            Vec::new(),
-            Vec::new(),
-        );
-    }
-    let trees = bodies;
-    for (f, x) in keyed_values(trees) {
-        let m = checked.functions[f].module;
-        found[m].diagnostics.push(placed(x, program.modules[m]));
-    }
-    let made = instances(checked, bodies);
-    for (f, start, end, text) in made.grown {
-        let m = checked.functions[f].module;
-        let d = Diagnostic::error("E0804", text, start, end);
-        d.help = Option::Some(
-            "the compiler makes a function for each type: give the recursive call a value of the same type",
-        );
-        d = placed(d, program.modules[m]);
-        if !is_told(found[m].diagnostics, d) {
-            found[m].diagnostics.push(d);
-        }
-    }
-    bodies = made.bodies;
-    i = labels.len();
-    while i < bodies.len() {
-        labels.push(i);
-        natives.push("");
-        i += 1;
-    }
-    let known = effects(bodies, natives, made.open);
-    let homes: Vec<int> = [];
-    let own_names: Vec<string> = [];
-    for j in 0..bodies.len() {
-        let sig = checked.functions[made.from[j]];
-        homes.push(sig.module);
-        let path = program.modules[sig.module].path;
-        own_names
-            .push(
-                if made.names.contains(j) {
-                    ""
-                } else if path != "" && sig.name.starts_with(path + "::") {
-                    sig.name.slice(path.len() + 2, sig.name.len()).unwrap_or("")
-                } else {
-                    sig.name
-                },
-            );
-    }
-    let of_module = new Homes(homes, own_names, made.open);
-    let warned: Vec<(int, Diagnostic)> = [];
-    i = 0;
-    for b in bodies {
-        if let Option::Some(body) = b {
-            let mistakes = into_tuples(i, body, bodies, known, of_module);
-            for d in into_readonly(i, body, bodies, known, of_module) {
-                mistakes.push(d);
-            }
-            // A generic function that knows of no view has none of its own.
-            let knows = match trees[made.from[i]] {
-                Option::Some(tree) => has_borrows(tree),
-                Option::None => false,
-            };
-            if knows {
-                for d in view_mistakes(body, known) {
-                    mistakes.push(d);
-                }
-            }
-            if !program.modules[checked.functions[made.from[i]].module].native {
-                let open: Vec<bool> = [];
-                for l in 0..body.locals.len() {
-                    open.push(
-                        made.types[i] != "" &&
-                        match trees[made.from[i]] {
-                            Option::Some(tree) => l >= tree.locals.len() ||
-                                                  is_param(tree.locals[l].ty),
-                            Option::None => true,
-                        },
-                    );
-                }
-                for d in lost_writes(body, known, natives, open) {
-                    warned.push((checked.functions[made.from[i]].module, d));
-                }
-            }
-            for x in mistakes {
-                let m = checked.functions[made.from[i]].module;
-                let d = placed(x, program.modules[m]);
-                // Each function made of a generic one has its mistakes.
-                if !is_told(found[m].diagnostics, d) {
-                    found[m].diagnostics.push(d);
-                }
-            }
-        }
-        i += 1;
-    }
-    for (m, d) in warned {
-        for x in without([d], allows(roots(program.modules[m].tree))) {
-            let shown = placed(x, program.modules[m]);
-            if !is_told(found[m].diagnostics, shown) {
-                found[m].diagnostics.push(shown);
-            }
-        }
-    }
-    for (f, of, start, end) in checked.members {
-        let seals = checked.functions[of].seals;
-        // `Show` says it of the value.
-        if program.modules[checked.functions[of].module].native &&
-           last_two(checked.functions[of].name) == "Show::show" {
-            seals = 1;
-        }
-        if seals == 0 {
-            continue;
-        }
-        for j in 0..bodies.len() {
-            if made.from[j] != f || made.names.contains(j) || bodies[j].is_none() {
-                continue;
-            }
-            let own = last_two(checked.functions[of].name);
-            if let Option::Some(x) = against_trait(
-                j,
-                own,
-                seals,
-                start,
-                end,
-                bodies,
-                known,
-                of_module,
-            ) {
-                let d = placed(x, program.modules[homes[j]]);
-                if !is_told(found[homes[j]].diagnostics, d) {
-                    found[homes[j]].diagnostics.push(d);
-                }
-            }
-        }
-    }
-    let granted: Vec<bool> = [];
-    for m in program.modules {
-        granted.push(for_module(grants, m.path).len() > 0);
-    }
-    let calm: Vec<string> = [];
-    let told = effect_mistakes(checked, trees, made, natives, granted, calm);
-    for x in escape_mistakes(checked, made) {
-        told.push(x);
-    }
-    for (m, x) in told {
-        let d = placed(x, program.modules[m]);
-        if !is_told(found[m].diagnostics, d) {
-            found[m].diagnostics.push(d);
-        }
-    }
-    if !any_error(found) {
-        let ours: Vec<bool> = [];
-        for m in program.modules {
-            ours.push(m.native);
-        }
-        for (m, x) in reached(checked, made, natives, ours, program.may) {
-            found[m].diagnostics.push(placed(x, program.modules[m]));
-        }
-    }
-    if any_error(found) {
-        return new Program(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            checked.skipped,
-            found,
-            Vec::new(),
-            grants,
-            Vec::new(),
-            no_externs(),
-            Vec::new(),
-            Vec::new(),
-        );
-    }
     let slots: Vec<int> = [];
     let makers: Vec<int> = [];
     let statics: Vec<Static> = [];
@@ -662,21 +409,7 @@ fn compile_in(
         }
     }
     if any_error(found) {
-        return new Program(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            checked.skipped,
-            found,
-            Vec::new(),
-            grants,
-            Vec::new(),
-            no_externs(),
-            Vec::new(),
-            Vec::new(),
-        );
+        return nothing_of(found, checked.skipped, grants);
     }
     let classes: Vec<Vec<int>> = [];
     for c in made.classes {
@@ -709,7 +442,7 @@ fn compile_in(
         options,
         externs,
         checked.exports,
-        calm,
+        inside.calm,
     );
     // What runs a macro makes the constants it reads.
     if macros.open.len() == 0 {
@@ -755,6 +488,306 @@ fn compile_in(
         }
     }
     return whole;
+}
+
+/// A program as far as the checker has it.
+class Examined {
+    pub modules: Modules,
+    /// Those of its memory, as `choose` gives them.
+    pub options: Vec<int>,
+    /// By module, what is wrong with it.
+    pub found: Vec<Found>,
+    /// None where a module cannot be read.
+    pub checked: Option<Checked>,
+}
+
+/// What its functions are, where the checker finds nothing wrong.
+class Inside {
+    /// The typed tree of each, and the same after those made for types.
+    pub trees: Vec<Option<Body>>,
+    pub made: Instances,
+    pub labels: Vec<int>,
+    pub natives: Vec<string>,
+    pub known: Vec<Effect>,
+    /// The functions with a contract that do no more than read and change what they are
+    /// given.
+    pub calm: Vec<string>,
+}
+
+/// Reads `source` and what it names, and checks it. With `anyway` what could be read is
+/// checked where other text could not, as an editor wants it: `found` has only what is
+/// wrong with the text then.
+fn examine(string source, string -> Option<string> find, Macros macros, bool anyway) -> Examined {
+    return examine_behind(source, find, macros, anyway, Option::None);
+}
+
+/// The same with what `behind` makes behind the text of the program.
+fn examine_behind(
+    string source,
+    string -> Option<string> find,
+    Macros macros,
+    bool anyway,
+    Option<Behind> behind,
+) -> Examined {
+    let loader = read(source, find, macros.target, behind);
+    let cyclic = loader.cycles();
+    if loader.is_open() && !cyclic && !any_error(mistakes(loader.modules)) {
+        expand(
+            loader,
+            find,
+            fn (string text) use (find, macros) => compile_in(text, find, macros, Option::None),
+            macros,
+        );
+        loader.cycles();
+    }
+    let program = new Modules(
+        loader.modules,
+        loader.next_id,
+        if macros.open.len() > 0 {
+            of_macros(macros.target.may)
+        } else {
+            macros.target.may
+        },
+    );
+    let found = mistakes(program.modules);
+    let broken = any_error(found);
+    if broken && !anyway {
+        return new Examined(program, Vec::new(), found, Option::None);
+    }
+    let options = choose(program.modules, program.may);
+    program.next_id = inherit(program.modules, program.next_id);
+    let inherited = mistakes(program.modules);
+    let checked = check(program);
+    if broken {
+        return new Examined(program, options, found, Option::Some(checked));
+    }
+    found = inherited;
+    let m = 0;
+    for list in checked.diagnostics {
+        for d in list {
+            if !is_told(found[m].diagnostics, d) {
+                found[m].diagnostics.push(d);
+            }
+        }
+        found[m].diagnostics = in_place(found[m].diagnostics, program.modules[m]);
+        m += 1;
+    }
+    return new Examined(program, options, found, Option::Some(checked));
+}
+
+/// Looks into the bodies of a program without mistakes and adds what is wrong there to
+/// `found`. None where that is an error.
+fn look_inside(
+    Checked checked,
+    Modules program,
+    Vec<Found> found,
+    Vec<Grant> grants,
+) -> Option<Inside> {
+    let labels: Vec<int> = [];
+    let bodies: Vec<Option<Body>> = [];
+    let natives: Vec<string> = [];
+    let i = 0;
+    while i < checked.functions.len() {
+        labels.push(i);
+        natives.push(checked.functions[i].native);
+        bodies
+            .push(
+                if checked.refusals[i].is_some() || natives[i] != "" {
+                    Option::None
+                } else {
+                    Option::Some(build(checked, i))
+                },
+            );
+        i += 1;
+    }
+    i = 0;
+    for b in bodies {
+        if let Option::Some(body) = b {
+            for d in unassigned(body) {
+                let at = checked.functions[i].module;
+                found[at].diagnostics.push(placed(d, program.modules[at]));
+            }
+        }
+        i += 1;
+    }
+    if any_error(found) {
+        return Option::None;
+    }
+    let trees = bodies;
+    for (f, x) in keyed_values(trees) {
+        let m = checked.functions[f].module;
+        found[m].diagnostics.push(placed(x, program.modules[m]));
+    }
+    let made = instances(checked, bodies);
+    for (f, start, end, text) in made.grown {
+        let m = checked.functions[f].module;
+        let d = Diagnostic::error("E0804", text, start, end);
+        d.help = Option::Some(
+            "the compiler makes a function for each type: give the recursive call a value of the same type",
+        );
+        d = placed(d, program.modules[m]);
+        if !is_told(found[m].diagnostics, d) {
+            found[m].diagnostics.push(d);
+        }
+    }
+    bodies = made.bodies;
+    i = labels.len();
+    while i < bodies.len() {
+        labels.push(i);
+        natives.push("");
+        i += 1;
+    }
+    let known = effects(bodies, natives, made.open);
+    let homes: Vec<int> = [];
+    let own_names: Vec<string> = [];
+    for j in 0..bodies.len() {
+        let sig = checked.functions[made.from[j]];
+        homes.push(sig.module);
+        let path = program.modules[sig.module].path;
+        own_names
+            .push(
+                if made.names.contains(j) {
+                    ""
+                } else if path != "" && sig.name.starts_with(path + "::") {
+                    sig.name.slice(path.len() + 2, sig.name.len()).unwrap_or("")
+                } else {
+                    sig.name
+                },
+            );
+    }
+    let of_module = new Homes(homes, own_names, made.open);
+    let warned: Vec<(int, Diagnostic)> = [];
+    i = 0;
+    for b in bodies {
+        if let Option::Some(body) = b {
+            let mistakes = into_tuples(i, body, bodies, known, of_module);
+            for d in into_readonly(i, body, bodies, known, of_module) {
+                mistakes.push(d);
+            }
+            // A generic function that knows of no view has none of its own.
+            let knows = match trees[made.from[i]] {
+                Option::Some(tree) => has_borrows(tree),
+                Option::None => false,
+            };
+            if knows {
+                for d in view_mistakes(body, known) {
+                    mistakes.push(d);
+                }
+            }
+            if !program.modules[checked.functions[made.from[i]].module].native {
+                let open: Vec<bool> = [];
+                for l in 0..body.locals.len() {
+                    open.push(
+                        made.types[i] != "" &&
+                        match trees[made.from[i]] {
+                            Option::Some(tree) => l >= tree.locals.len() ||
+                                                  is_param(tree.locals[l].ty),
+                            Option::None => true,
+                        },
+                    );
+                }
+                for d in lost_writes(body, known, natives, open) {
+                    warned.push((checked.functions[made.from[i]].module, d));
+                }
+            }
+            for x in mistakes {
+                let m = checked.functions[made.from[i]].module;
+                let d = placed(x, program.modules[m]);
+                // Each function made of a generic one has its mistakes.
+                if !is_told(found[m].diagnostics, d) {
+                    found[m].diagnostics.push(d);
+                }
+            }
+        }
+        i += 1;
+    }
+    for (m, d) in warned {
+        for x in without([d], allows(roots(program.modules[m].tree))) {
+            let shown = placed(x, program.modules[m]);
+            if !is_told(found[m].diagnostics, shown) {
+                found[m].diagnostics.push(shown);
+            }
+        }
+    }
+    for (f, of, start, end) in checked.members {
+        let seals = checked.functions[of].seals;
+        // `Show` says it of the value.
+        if program.modules[checked.functions[of].module].native &&
+           last_two(checked.functions[of].name) == "Show::show" {
+            seals = 1;
+        }
+        if seals == 0 {
+            continue;
+        }
+        for j in 0..bodies.len() {
+            if made.from[j] != f || made.names.contains(j) || bodies[j].is_none() {
+                continue;
+            }
+            let own = last_two(checked.functions[of].name);
+            if let Option::Some(x) = against_trait(
+                j,
+                own,
+                seals,
+                start,
+                end,
+                bodies,
+                known,
+                of_module,
+            ) {
+                let d = placed(x, program.modules[homes[j]]);
+                if !is_told(found[homes[j]].diagnostics, d) {
+                    found[homes[j]].diagnostics.push(d);
+                }
+            }
+        }
+    }
+    let granted: Vec<bool> = [];
+    for m in program.modules {
+        granted.push(for_module(grants, m.path).len() > 0);
+    }
+    let calm: Vec<string> = [];
+    let told = effect_mistakes(checked, trees, made, natives, granted, calm);
+    for x in escape_mistakes(checked, made) {
+        told.push(x);
+    }
+    for (m, x) in told {
+        let d = placed(x, program.modules[m]);
+        if !is_told(found[m].diagnostics, d) {
+            found[m].diagnostics.push(d);
+        }
+    }
+    if !any_error(found) {
+        let ours: Vec<bool> = [];
+        for m in program.modules {
+            ours.push(m.native);
+        }
+        for (m, x) in reached(checked, made, natives, ours, program.may) {
+            found[m].diagnostics.push(placed(x, program.modules[m]));
+        }
+    }
+    if any_error(found) {
+        return Option::None;
+    }
+    return Option::Some(new Inside(trees, made, labels, natives, known, calm));
+}
+
+/// A program that is not made, as something is wrong with it.
+fn nothing_of(Vec<Found> found, Vec<string> skipped, Vec<Grant> grants) -> Program {
+    return new Program(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        skipped,
+        found,
+        Vec::new(),
+        grants,
+        Vec::new(),
+        no_externs(),
+        Vec::new(),
+        Vec::new(),
+    );
 }
 
 /// What `attrs` say of copying a function into who calls it.
@@ -826,23 +859,22 @@ fn compute(
     let wrong = false;
     let told: Vec<string> = [];
     let m = machine_for(program, target);
-    let i = 0;
+    // By the function that makes it, which constant it is. `program.made` has those of
+    // imported modules first, as they are made, and not in the order of `constants`.
+    let numbers: HashMap<int, int> = HashMap::new();
+    for i in 0..constants.len() {
+        numbers.insert(constants[i].made_by, i);
+    }
     // The objects that are constants, and whether the program writes into one.
     let known: HashMap<int, int> = HashMap::new();
     let changes = false;
-    let number = -1;
-    for c in constants {
-        number += 1;
-        // Those before are of C functions.
-        while i < program.made.len() &&
-              program.functions[program.made[i].made_by].name.starts_with("__module_setup_part") {
-            i += 1;
-        }
-        if i == program.made.len() || program.made[i].made_by != c.made_by {
+    for at in 0..program.made.len() {
+        // Some are what the runtime knows of C functions.
+        let number = numbers.get(program.made[at].made_by) ?? -1;
+        if number < 0 {
             continue;
         }
-        let at = i;
-        i += 1;
+        let c = constants[number];
         if !program.made[at].constant || program.functions[c.made_by].code.is_err() {
             continue;
         }
