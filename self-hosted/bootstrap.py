@@ -51,7 +51,7 @@ PRELUDE = REPO / "compiler/src/prelude"
 GRANTS = ("-A", "--allow-libc", "--allow-memory")
 
 # The revisions that this tree is made and tested with.
-ARMATURE = "74bcd2509b89150452b8ed8e12ce0d0595f8f0ad"
+ARMATURE = "c42aeb47224867ed3d6f30520248594dd0a80abb"
 STDLIB = "0181c4aae53defaa0413aa197f5f6ce87e059b40"
 
 EDGE = "https://github.com/ardax-corp/coil-lang/releases/download/edge"
