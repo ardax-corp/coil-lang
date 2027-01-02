@@ -134,7 +134,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             return nothing_of(found, checked.skipped, grants);
         },
     };
-    let options = choose(program.modules, program.may);
+    let options = examined.options;
     let trees = inside.trees;
     let made = inside.made;
     let bodies = made.bodies;
@@ -456,6 +456,8 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
 /// A program as far as the checker has it.
 class Examined {
     pub modules: Modules,
+    /// Those of its memory, as `choose` gives them.
+    pub options: Vec<int>,
     /// By module, what is wrong with it.
     pub found: Vec<Found>,
     /// None where a module cannot be read.
@@ -502,13 +504,14 @@ fn examine(string source, string -> Option<string> find, Macros macros, bool any
     let found = mistakes(program.modules);
     let broken = any_error(found);
     if broken && !anyway {
-        return new Examined(program, found, Option::None);
+        return new Examined(program, Vec::new(), found, Option::None);
     }
+    let options = choose(program.modules, program.may);
     program.next_id = inherit(program.modules, program.next_id);
     let inherited = mistakes(program.modules);
     let checked = check(program);
     if broken {
-        return new Examined(program, found, Option::Some(checked));
+        return new Examined(program, options, found, Option::Some(checked));
     }
     found = inherited;
     let m = 0;
@@ -521,7 +524,7 @@ fn examine(string source, string -> Option<string> find, Macros macros, bool any
         found[m].diagnostics = in_place(found[m].diagnostics, program.modules[m]);
         m += 1;
     }
-    return new Examined(program, found, Option::Some(checked));
+    return new Examined(program, options, found, Option::Some(checked));
 }
 
 /// Looks into the bodies of a program without mistakes and adds what is wrong there to

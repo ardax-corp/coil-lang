@@ -47,6 +47,10 @@ test("what cannot be read ends it, unless it is to go on") {
     assert!(types.join(", ") == "n: int");
 }
 
+test("what is wrong with the memory of the program is found too") {
+    assert!(codes("#[allocator] fn main() { }", false) == ":E0416");
+}
+
 test("what is wrong with the types is left out where the text is") {
     let text = codes(BROKEN, false);
     assert!(text != "" && !text.contains("E0200"));
