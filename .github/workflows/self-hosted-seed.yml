@@ -37,7 +37,9 @@ jobs:
             echo "::error::there is a $name already"; exit 1
           fi
           echo "NAME=$name" >> "$GITHUB_ENV"
-      - run: self-hosted/bootstrap.py --fresh --check
+      - run: self-hosted/bootstrap.py --fresh --provenance --check
+        env:
+          GH_TOKEN: ${{ github.token }}
       - run: self-hosted/check.py
       - run: self-hosted/pack_seed.py seed | tee packed.txt
       - name: It makes the same compiler

@@ -1,0 +1,10 @@
+{
+  "release": "bootstrap-v1",
+  "branch": "feature/self-hosted",
+  "seeds": {
+    "x86_64-linux": {
+      "file": "coil-seed-x86_64-linux.tar.xz",
+      "sha256": "ec4e7946f7c664c58c6884c54ea6b64c44103f7f923d61e049f9dbb591793640"
+    }
+  }
+}

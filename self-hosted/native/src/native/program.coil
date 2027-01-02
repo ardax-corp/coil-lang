@@ -1,10 +1,8 @@
 // The object of a whole program: the code of its functions, the functions of the runtime
 // it needs, and their data.
-use armature::Artifact;
 use armature::compiled::Body as Code;
 use armature::graph::Graph;
 use armature::image::Plan;
-use armature::ir::Error;
 use collections::map::HashMap;
 use link::link::Linked;
 use link::memory::Memory;
@@ -353,13 +351,12 @@ fn put_program(
             around.born,
         ),
     );
-    let found = new Found(HashMap::new(), HashMap::new());
+    let found = new Found(HashMap::new());
     crew = Crew::new(
         how,
         fn (string symbol, Code code) use (found, kept) {
-            kept.put(symbol, code.artifact());
-            found.codes.insert(symbol, code.artifact());
-            found.bodies.insert(symbol, code);
+            kept.put(symbol, code);
+            found.codes.insert(symbol, code);
             return Result::Ok(0);
         },
     );
@@ -398,15 +395,10 @@ fn put_program(
         }
         for symbol in round {
             if let Option::Some(code) = found.codes.get(symbol) {
-                for r in code.relocations {
+                for r in code.artifact().relocations {
                     parts.want(r.symbol);
                 }
-                let ok = if debug.is_some() {
-                    found.define(m, symbol)
-                } else {
-                    m.define_artifact(symbol, code)
-                };
-                if let Result::Err(why) = ok {
+                if let Result::Err(why) = m.define_compiled(symbol, code) {
                     raise symbol + ": " + said(why);
                 }
             }
@@ -433,18 +425,7 @@ impl Parts {
 
 /// The code of the runtime's functions for one program.
 shared class Found {
-    pub codes: HashMap<string, Artifact>,
-    /// The same with how to unwind it, of those made now.
-    pub bodies: HashMap<string, Code>,
-}
-
-impl Found {
-    pub fn define(Module m, string symbol) -> Result<int, Error> {
-        return match self.bodies.get(symbol) {
-            Option::Some(body) => m.define_compiled(symbol, body),
-            Option::None => Result::Err(Error::BadSymbol),
-        };
-    }
+    pub codes: HashMap<string, Code>,
 }
 
 /// Hands on the code of body `i`, `f`, with the places of its operations or the stops of a

@@ -10,9 +10,13 @@ the runtime, and `runtime`, where it keeps the code of that. It has `package`,
 `run`, `test`, `debug` and `mutate`.
 
 An earlier compiler makes the new one. That is the one of the last run, if
-there is one, and otherwise the toolkit of the `edge` release, which is
-downloaded as it is and then makes only the one that makes the result.
-`--fresh` begins with the download again, and `--seed COIL` with another one.
+there is one, and otherwise the seed that `bootstrap.lock` names: a release of
+this compiler, which is downloaded once, has to have the checksum that is
+written there, and makes only the one that makes the result. `--fresh` begins
+with the seed again, and `--provenance` also asks GitHub, with `gh`, whether
+`self-hosted-seed.yml` made it. `--seed COIL` begins with another compiler, and
+`--edge` with the toolkit of the `edge` release, which the Rust compiler made:
+the way out if the seed cannot be had.
 
 `--check` lets the result make itself once more, and fails unless what comes
 out is the same byte for byte.
@@ -33,6 +37,7 @@ For x86-64 Linux. Needs git, curl and a C compiler, which links.
 import argparse
 import filecmp
 import hashlib
+import json
 import os
 import platform
 import shutil
@@ -52,10 +57,14 @@ DOCS = REPO / "compiler/src/builtin_docs"
 GRANTS = ("-A", "--allow-libc", "--allow-memory")
 
 # The revisions that this tree is made and tested with.
-ARMATURE = "2f7cb586cc193835398333395b4c0fd040b685f2"
+ARMATURE = "c42aeb47224867ed3d6f30520248594dd0a80abb"
 STDLIB = "0181c4aae53defaa0413aa197f5f6ce87e059b40"
 
-EDGE = "https://github.com/ardax-corp/coil-lang/releases/download/edge"
+LOCK = HERE / "bootstrap.lock"
+RELEASES = "https://github.com/ardax-corp/coil-lang/releases/download"
+GET = ("curl", "-fsSL", "--retry", "3", "--proto", "=https", "--proto-redir", "=https")
+
+EDGE = f"{RELEASES}/edge"
 TOOLKIT = "coil-x86_64-unknown-linux-gnu.tar.gz"
 
 # The file that says a folder is one that this script makes.
@@ -93,20 +102,61 @@ def checkout(name, revision):
     return there
 
 
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def locked():
+    """What `bootstrap.lock` has for this system: the release, its file, the checksum of that, and
+    the branch it was made on."""
+    lock = json.loads(LOCK.read_text())
+    host = f"{platform.machine()}-{platform.system().lower()}"
+    if host not in lock["seeds"]:
+        sys.exit(f"{LOCK.name} has no seed for {host}: name a compiler with --seed")
+    return {"release": lock["release"], **lock["seeds"][host], "branch": lock["branch"]}
+
+
+def pinned(work, provenance):
+    """The `coil` of `bootstrap.lock`, unpacked in `work` from a file that is checked each time."""
+    lock = locked()
+    release, name, want = lock["release"], lock["file"], lock["sha256"]
+    packed = DEPS / "seed" / release / name
+    if not packed.exists():
+        say(f"downloading {RELEASES}/{release}/{name}")
+        packed.parent.mkdir(parents=True, exist_ok=True)
+        new = work / name
+        run(*GET, "-o", new, f"{RELEASES}/{release}/{name}")
+        have = sha256(new)
+        if have != want:
+            sys.exit(f"{release}/{name}: its checksum is {have}, and {want} in {LOCK.name}")
+        os.replace(new, packed)
+    have = sha256(packed)
+    if have != want:
+        sys.exit(f"{packed}: its checksum is {have}, and {want} in {LOCK.name}. Delete it to download it again")
+    if provenance:
+        run("gh", "attestation", "verify", packed, "--repo", "ardax-corp/coil-lang",
+            "--signer-workflow", "ardax-corp/coil-lang/.github/workflows/self-hosted-seed.yml",
+            "--source-ref", f"refs/heads/{lock['branch']}")
+        say(f"self-hosted-seed.yml made {release} on {lock['branch']}")
+    there = work / "seed"
+    with tarfile.open(packed) as tar:
+        tar.extractall(there, filter="data")
+    return there / name.removesuffix(".tar.xz") / "coil"
+
+
 def toolkit():
     """The `coil` of the `edge` release."""
     home = DEPS / "edge"
     home.mkdir(parents=True, exist_ok=True)
-    get = ("curl", "-fsSL", "--retry", "3", "--proto", "=https", "--proto-redir", "=https")
-    sums = run(*get, f"{EDGE}/SHA256SUMS")
+    sums = run(*GET, f"{EDGE}/SHA256SUMS")
     want = next((line.split()[0] for line in sums.splitlines() if line.split()[1:] == [TOOLKIT]), None)
     if want is None:
         sys.exit(f"the edge release has no {TOOLKIT}")
     packed, mark = home / TOOLKIT, home / "sha256"
     if not mark.exists() or mark.read_text() != want:
         say("downloading the edge toolkit")
-        run(*get, "-o", packed, f"{EDGE}/{TOOLKIT}")
-        have = hashlib.sha256(packed.read_bytes()).hexdigest()
+        run(*GET, "-o", packed, f"{EDGE}/{TOOLKIT}")
+        have = sha256(packed)
         if have != want:
             sys.exit(f"{TOOLKIT}: its checksum is {have}, not {want}")
         unpacked = home / "toolkit"
@@ -153,8 +203,9 @@ def claim(out):
     mark.write_text("self-hosted/bootstrap.py replaces what is in this folder.\n")
 
 
-def build(seed, work, out, roots, stdlib, args):
-    """Makes the compiler in `work`, and puts it in `out` once it runs."""
+def build(seed, old, work, out, roots, stdlib, args):
+    """Makes the compiler in `work`, and puts it in `out` once it runs. If `seed` is an `old` one,
+    the one that it makes does that, so that the code of the result is that of this tree."""
     # Beside each compiler that is made here, as they are in the end.
     shutil.copytree(PRELUDE, work / "prelude")
 
@@ -170,8 +221,7 @@ def build(seed, work, out, roots, stdlib, args):
         return made
 
     coil = make(seed, "first")
-    # That of another backend is there to make one of Armature's.
-    if args.check or is_rust(seed):
+    if args.check or old or is_rust(seed):
         coil = make(coil, "second")
     if args.check:
         if not filecmp.cmp(coil, make(coil, "third"), shallow=False):
@@ -192,7 +242,9 @@ def build(seed, work, out, roots, stdlib, args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--seed", type=Path, metavar="COIL", help="the compiler to begin with")
-    ap.add_argument("--fresh", action="store_true", help="begin with the edge toolkit, not with the last result")
+    ap.add_argument("--fresh", action="store_true", help="begin with the seed of bootstrap.lock, not with the last result")
+    ap.add_argument("--provenance", action="store_true", help="check with gh where that seed was made")
+    ap.add_argument("--edge", action="store_true", help="begin with the toolkit of the edge release, made by the Rust compiler")
     ap.add_argument("--check", action="store_true", help="check that the result makes itself")
     ap.add_argument("--cache", action="store_true", help="keep the code of functions for the next time")
     ap.add_argument("--armature", type=Path, metavar="DIR", help="a checkout of Armature")
@@ -201,6 +253,8 @@ def main():
     args = ap.parse_args()
     if args.check and args.cache:
         ap.error("--check makes all code itself: leave out --cache")
+    if args.seed and (args.fresh or args.edge) or args.fresh and args.edge:
+        ap.error("one of --seed, --fresh and --edge")
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         sys.exit("only on x86-64 Linux so far")
     out = args.out.resolve()
@@ -212,12 +266,15 @@ def main():
             sys.exit(f"{root} is not there")
 
     last = out / "coil"
-    seed = args.seed or (last if last.exists() and not args.fresh else toolkit())
+    fresh = args.fresh or not (args.seed or args.edge or last.exists())
+    if args.provenance and not fresh:
+        ap.error("--provenance is for the seed of bootstrap.lock: add --fresh")
     claim(out)
     # A folder of its own, which goes whatever happens. Beside the result, to be renamed into it.
     work = Path(tempfile.mkdtemp(prefix="work-", dir=out))
     try:
-        build(seed.resolve(), work, out, roots, stdlib, args)
+        seed = pinned(work, args.provenance) if fresh else args.seed or (toolkit() if args.edge else last)
+        build(seed.resolve(), fresh, work, out, roots, stdlib, args)
     except Differ as e:
         sys.exit(f"{e}: both are in {work}")
     except BaseException:

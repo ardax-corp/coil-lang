@@ -1,7 +1,9 @@
 // The machine code of the runtime's functions, which is the same in most programs, in a
 // folder. A file has the functions that some program used so far, so each program adds
 // what is new in it. The folder belongs to one build of the compiler and one runtime.
-use armature::{Artifact, RelocKind, Relocation};
+use armature::cache_codec::decode;
+use armature::cache_codec::encode;
+use armature::compiled::Body;
 use clock::wall_nanos;
 use collections::map::HashMap;
 use io::file::read_bytes;
@@ -10,7 +12,7 @@ use io::fs::rename;
 use string::{format, from_bytes, to_bytes};
 
 /// What a file begins with.
-const MARK: string = "coil code 2\n";
+const MARK: string = "coil code 3\n";
 
 /// Writes the file at `path`, which others that read it see whole or not at all. One that
 /// cannot be written is made again some time.
@@ -47,25 +49,15 @@ impl Kept {
         return new Kept(path, to_bytes(MARK), HashMap::new(), Vec::new());
     }
 
-    pub fn code(string symbol) -> Option<Artifact> {
-        return match self.places.get(symbol) {
-            Option::Some(at) => decoded(self.old, at),
-            Option::None => Option::None,
-        };
+    pub fn code(string symbol) -> Option<Body> {
+        return decode(text_at(self.old, self.places.get(symbol)?)?);
     }
 
-    pub fn put(string symbol, Artifact code) {
-        if self.path == "" {
-            return;
+    pub fn put(string symbol, Body code) {
+        if self.path != "" {
+            put_text(self.more, to_bytes(symbol));
+            put_text(self.more, encode(code));
         }
-        for r in code.relocations {
-            if number(r.kind) < 0 {
-                return;
-            }
-        }
-        let body = encoded(code);
-        put_text(self.more, to_bytes(symbol));
-        put_text(self.more, body);
     }
 
     /// Writes the file if there is more now. Another program may do the same, so the file
@@ -82,19 +74,6 @@ impl Kept {
     }
 }
 
-fn number(RelocKind kind) -> int {
-    return match kind {
-        RelocKind::X86Call32 => 0,
-        RelocKind::X86Got32 => 1,
-        RelocKind::X86Address32 => 2,
-        RelocKind::ArmCall26 => 3,
-        RelocKind::ArmGotPair => 4,
-        RelocKind::RvCallPair => 5,
-        RelocKind::RvGotPair => 6,
-        default => -1,
-    };
-}
-
 fn put_int(Vec<byte> out, int n) {
     for k in 0..8 {
         out.push((n >> 8 * k & 255) as byte);
@@ -106,19 +85,6 @@ fn put_text(Vec<byte> out, Vec<byte> text) {
     for b in text {
         out.push(b);
     }
-}
-
-fn encoded(Artifact code) -> Vec<byte> {
-    let out: Vec<byte> = [];
-    put_text(out, code.bytes);
-    put_int(out, code.relocations.len());
-    for r in code.relocations {
-        put_int(out, r.offset);
-        put_int(out, number(r.kind));
-        put_int(out, r.addend);
-        put_text(out, to_bytes(r.symbol));
-    }
-    return out;
 }
 
 /// The number at `at`, or -1 past the end.
@@ -171,43 +137,8 @@ fn places_in(Vec<byte> bytes) -> Option<HashMap<string, int>> {
         if n < 0 || n > bytes.len() - at - 8 {
             return Option::None;
         }
-        out.insert(from_bytes(name).unwrap_or(""), at + 8);
+        out.insert(from_bytes(name).unwrap_or(""), at);
         at += 8 + n;
     }
     return Option::Some(out);
-}
-
-fn decoded(Vec<byte> bytes, int at) -> Option<Artifact> {
-    let kinds: Vec<RelocKind> = [
-        RelocKind::X86Call32,
-        RelocKind::X86Got32,
-        RelocKind::X86Address32,
-        RelocKind::ArmCall26,
-        RelocKind::ArmGotPair,
-        RelocKind::RvCallPair,
-        RelocKind::RvGotPair,
-    ];
-    let code = text_at(bytes, at)?;
-    let next = at + 8 + code.len();
-    let relocations: Vec<Relocation> = [];
-    let count = int_at(bytes, next);
-    next += 8;
-    for _ in 0..count {
-        let kind = int_at(bytes, next + 8);
-        let to = text_at(bytes, next + 24)?;
-        if kind < 0 || kind >= kinds.len() {
-            return Option::None;
-        }
-        relocations
-            .push(
-                new Relocation(
-                    int_at(bytes, next),
-                    kinds[kind],
-                    from_bytes(to).unwrap_or(""),
-                    int_at(bytes, next + 16),
-                ),
-            );
-        next += 32 + to.len();
-    }
-    return Option::Some(new Artifact(code, relocations));
 }

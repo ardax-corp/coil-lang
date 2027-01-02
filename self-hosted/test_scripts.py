@@ -2,16 +2,20 @@
 """Tests of `bootstrap.py`, `across.py`, `check.py` and what `measure.py` reads, with programs in
 place of the compiler that only say what it would. They take a second."""
 
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+import bootstrap
 import measure
 
 HERE = Path(__file__).resolve().parent
@@ -126,6 +130,112 @@ rm "$out.o"
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual((self.out / "coil").read_text(), f"-o {self.out / 'coil'} {made / 'coil.o'} -lfar -laway\n")
         self.assertTrue((self.out / "prelude/rt.coil").exists() and (self.out / "runtime").is_dir())
+
+
+class Seed(unittest.TestCase):
+    """What `bootstrap.py` does with `bootstrap.lock`, in a repository of its own, with a `curl`
+    that has one file to give and writes down what it was asked for."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = Path(folder.name)
+        self.repo = self.tmp / "repo"
+        for part in bootstrap.PARTS:
+            (self.repo / "self-hosted" / part / "src").mkdir(parents=True)
+        (self.repo / "compiler/src/prelude").mkdir(parents=True)
+        (self.repo / "compiler/src/builtin_docs").mkdir()
+        (self.tmp / "lib/src").mkdir(parents=True)
+        shutil.copy(HERE / "bootstrap.py", self.repo / "self-hosted")
+        self.packed = self.pack("good", COMPILER)
+        self.lock(self.packed)
+        self.cached = self.repo / ".deps/self-hosted/seed/bootstrap-v9/seed.tar.xz"
+        self.asked = self.tmp / "asked"
+        (self.tmp / "bin").mkdir()
+        program(self.tmp / "bin/curl", f"""#!/bin/sh
+for a; do
+  [ "$last" = -o ] && out="$a"
+  last="$a"
+done
+echo "$last" >> {self.asked}
+[ -e {self.tmp}/given ] || {{ echo 404 >&2; exit 22; }}
+cp {self.tmp}/given "$out"
+""")
+        program(self.tmp / "bin/gh", f"""#!/bin/sh
+echo "$@" >> {self.asked}
+[ -e {self.tmp}/vouched ]
+""")
+
+    def pack(self, name, text):
+        """A seed whose compiler is `text`."""
+        folder = self.tmp / name / "seed"
+        (folder / "prelude").mkdir(parents=True)
+        program(folder / "coil", text)
+        packed = self.tmp / name / "seed.tar.xz"
+        with tarfile.open(packed, "w:xz") as tar:
+            tar.add(folder, "seed")
+        return packed
+
+    def lock(self, packed, host="x86_64-linux"):
+        seed = {"file": "seed.tar.xz", "sha256": hashlib.sha256(packed.read_bytes()).hexdigest()}
+        (self.repo / "self-hosted/bootstrap.lock").write_text(json.dumps({"release": "bootstrap-v9", "branch": "main", "seeds": {host: seed}}))
+
+    def give(self, packed):
+        shutil.copy(packed, self.tmp / "given")
+
+    def bootstrap(self, *args):
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}"}
+        return subprocess.run([sys.executable, self.repo / "self-hosted/bootstrap.py", *args,
+                               "--armature", self.tmp / "lib", "--stdlib", self.tmp / "lib"], capture_output=True, text=True, env=env)
+
+    def fails(self, *args):
+        """What it says when it ends without a compiler, and without having run one."""
+        done = self.bootstrap(*args)
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertNotIn("first, by", done.stdout)
+        self.assertFalse((self.repo / "target/self-hosted/coil").exists())
+        if self.asked.exists():
+            self.assertNotIn("/edge/", self.asked.read_text())
+        return done.stderr
+
+    def test_begins_with_the_seed_and_then_with_its_result(self):
+        self.give(self.packed)
+        done = self.bootstrap()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("second, by", done.stdout)
+        self.assertEqual(self.asked.read_text(), "https://github.com/ardax-corp/coil-lang/releases/download/bootstrap-v9/seed.tar.xz\n")
+        # Not again, neither for a build with the last result nor for one from the start.
+        (self.tmp / "given").unlink()
+        done = self.bootstrap()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("second, by", done.stdout)
+        self.assertEqual(self.bootstrap("--fresh", "--check").returncode, 0)
+        self.assertEqual(len(self.asked.read_text().splitlines()), 1)
+
+    def test_another_file_than_the_locked_one_does_not_run(self):
+        self.give(self.pack("bad", COMPILER + "# of someone else\n"))
+        self.assertIn("its checksum is", self.fails())
+        self.assertFalse(self.cached.exists())
+
+    def test_a_changed_file_from_before_does_not_run(self):
+        self.give(self.packed)
+        self.cached.parent.mkdir(parents=True)
+        shutil.copy(self.pack("bad", COMPILER + "# of someone else\n"), self.cached)
+        self.assertIn("Delete it", self.fails())
+        self.assertFalse(self.asked.exists())
+
+    def test_no_seed_for_this_system_or_none_to_be_had(self):
+        self.assertIn("404", self.fails())
+        self.lock(self.packed, "pdp11-unix")
+        self.assertIn("no seed for x86_64-linux", self.fails())
+
+    def test_provenance(self):
+        self.give(self.packed)
+        self.fails("--provenance")
+        (self.tmp / "vouched").touch()
+        done = self.bootstrap("--provenance")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("--source-ref refs/heads/main", self.asked.read_text())
 
 
 class Check(Scripts):
