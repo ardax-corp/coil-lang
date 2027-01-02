@@ -34,7 +34,9 @@ use compiler::types::Ty;
 use compiler::types::is_borrow;
 use compiler::types::is_rank;
 use compiler::writes::IN_SHARED;
+use compiler::writes::given_again;
 use compiler::writes::has;
+use compiler::writes::name_at;
 use compiler::writes::root;
 use syntax::ast::BindingKind;
 use syntax::ast::Contract;
@@ -175,9 +177,9 @@ class Finder {
     pub made: Instances,
     pub sums: Vec<Sum>,
     /// The values that each local of a function is given, -1 for one that is not
-    /// known, and the locals that are given one as a whole after the first.
+    /// known, and the nodes where a parameter has nothing of the caller's any more.
     pub given: Vec<Vec<Vec<int>>>,
-    pub whole: Vec<Vec<bool>>,
+    pub other: Vec<HashMap<int, bool>>,
     /// What `explain` finds.
     pub causes: Vec<Cause>,
     pub telling: bool,
@@ -396,12 +398,11 @@ impl Finder {
     /// Finds out about `from` and all that they call.
     pub fn solve(Vec<int> from) {
         let none: Vec<Vec<int>> = [];
-        let never: Vec<bool> = [];
         let seen: Vec<bool> = [];
         for b in self.bodies {
             self.sums.push(nothing());
             self.given.push(none);
-            self.whole.push(never);
+            self.other.push(HashMap::new());
             seen.push(false);
         }
         let all: Vec<int> = [];
@@ -455,11 +456,9 @@ impl Finder {
     /// What the locals of function `f` are given.
     fn locals(int f, Body b) {
         let given: Vec<Vec<int>> = [];
-        let whole: Vec<bool> = [];
         for _ in b.locals {
             let none: Vec<int> = [];
             given.push(none);
-            whole.push(false);
         }
         for n in b.exprs {
             match n.kind {
@@ -467,14 +466,14 @@ impl Finder {
                 Kind::Assign(place, value, _) => {
                     if let Kind::Local(l) = b.exprs[place].kind {
                         given[l].push(value);
-                        whole[l] = true;
                     }
                 },
                 default => {},
             }
         }
         self.given[f] = given;
-        self.whole[f] = whole;
+        let (_, other) = given_again(b);
+        self.other[f] = other;
     }
 
     fn look(int f, Body b) -> Sum {
@@ -607,6 +606,11 @@ impl Finder {
             },
             Kind::CallValue(x, args) => {
                 self.of_value(f, b, n, x);
+                for i in 0..args.len() {
+                    if self.may_call(f, b, x, i, 0) {
+                        self.passed(f, b, args[i]);
+                    }
+                }
             },
             default => {},
         }
@@ -628,7 +632,7 @@ impl Finder {
                     "writes static `" + static_at(b, place) + "`"
                 },
             );
-        } else if l >= 0 && l < b.params && !self.whole[f][l] {
+        } else if l >= 0 && l < b.params && !self.other[f].contains(name_at(b, place)) {
             self.now.writes = self.now.writes | 1 << l;
             self.tell(n, MUTATE, what, -1, "");
             self.mark(true, false);
@@ -655,11 +659,18 @@ impl Finder {
         let n = b.exprs[at];
         if g >= self.functions.len() && self.made.ranks.contains(g) {
             self.of_value(f, b, n, args[0]);
+            for i in 1..args.len() {
+                self.passed(f, b, args[i]);
+            }
             return;
         }
         if g >= self.functions.len() && self.made.open.contains(g) {
-            // Any type may be in the object, so it does what the trait says.
+            // Any type may be in the object, so it does what the trait says, and may
+            // call what it is given.
             let of = self.made.from[g];
+            for a in args {
+                self.passed(f, b, a);
+            }
             if name[0] == "."[0] {
                 self.of_object(n, of, "calls `" + name + "()`", name + "()");
             } else if is_letter(name[0]) {
@@ -678,6 +689,9 @@ impl Finder {
         let what = "calls `" + shown + "`";
         if self.functions.len() > g && self.functions[g].of_trait >= 0 && b.given.contains(at) {
             self.of_trait(b, at, g, "calls `" + shown + "`", shown);
+            for a in args {
+                self.passed(f, b, a);
+            }
             return;
         }
         if native == NO_BODY {
@@ -722,7 +736,7 @@ impl Finder {
                 if l < -1 {
                     self.now.bits = self.now.bits | MUTATE;
                     change = MUTATE;
-                } else if l >= 0 && l < b.params && !self.whole[f][l] {
+                } else if l >= 0 && l < b.params && !self.other[f].contains(name_at(b, args[i])) {
                     self.now.writes = self.now.writes | 1 << l;
                     change = MUTATE;
                 }
@@ -847,6 +861,25 @@ impl Finder {
             }
         }
         return out;
+    }
+
+    /// Whether a call of the value of `x` may call the function that is its argument `i`.
+    fn may_call(int f, Body b, int x, int i, int depth) -> bool {
+        if x < 0 || depth > DEEPEST {
+            return true;
+        }
+        return match b.exprs[x].kind {
+            Kind::Fn(g, _) => self.natives[g] != "" || has(self.sums[g].latent, i),
+            Kind::Lambda(g, _, _) => b.lambdas.len() > 0 || has(self.sums[g].latent, i),
+            Kind::Local(l) => {
+                let any = l < b.params + b.captures || self.given[f][l].len() == 0;
+                for v in self.given[f][l] {
+                    any = any || self.may_call(f, b, v, i, depth + 1);
+                }
+                any
+            },
+            default => true,
+        };
     }
 
     /// What a call of the value of `x` does.

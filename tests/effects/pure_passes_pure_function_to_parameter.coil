@@ -1,0 +1,20 @@
+// A `pure` function may give a pure one to a function value it was given (#3865).
+use tests::assert;
+
+fn twice(int x) -> int {
+    return x * 2;
+}
+
+fn apply(int -> int f) -> int {
+    return f(4);
+}
+
+pure fn g((int -> int) -> int f) -> int {
+    return f(twice) + f(fn (int x) {
+        x + 1
+    });
+}
+
+test("a pure function passed on") {
+    assert!(g(apply) == 13);
+}

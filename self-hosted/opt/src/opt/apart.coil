@@ -7,6 +7,8 @@
 // with the last.
 use collections::map::HashMap;
 use mir::func::Func;
+use mir::func::Loc;
+use mir::func::LocOf;
 use mir::inst::AllocKind;
 use mir::inst::CastKind;
 use mir::inst::Const;
@@ -46,8 +48,136 @@ fn apart(Func f, World world) -> bool {
     if !world.quiet || f.flags.opaque_words {
         return false;
     }
+    let found = false;
+    let tried = 0;
+    while let Some(v) = with_own_parts(f, tried) {
+        // Its parts made its own by themselves, it may stay here whole or not at all.
+        tried = v + 1;
+        let g = f;
+        parts_alone(g, v);
+        if taken_apart(g, v) {
+            f.blocks = g.blocks;
+            f.types = g.types;
+            f.homes = g.homes;
+            f.cleanup = g.cleanup;
+            f.value_locs = g.value_locs;
+            found = true;
+        }
+    }
+    return taken_apart(f, -1) || found;
+}
+
+/// The first object from value `from` on that is made here and of which `cow.unique`
+/// of a field makes a part its own.
+fn with_own_parts(Func f, int from) -> Option<int> {
+    let some: HashMap<int, bool> = HashMap::new();
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::Cow { src, unique: _, field } = i.op {
+                if field.is_some() {
+                    some.insert(src, true);
+                }
+            }
+        }
+    }
+    if some.len() == 0 {
+        return Option::None;
+    }
+    let made: Vec<Option<Op>> = [];
+    for _ in f.types {
+        made.push(Option::None);
+    }
+    for b in f.blocks {
+        for i in b.insts {
+            made[i.dest] = Option::Some(i.op);
+        }
+    }
+    let best = -1;
+    for v in some.keys() {
+        let x = v;
+        let n = 0;
+        while n < 16 {
+            n += 1;
+            let of = named_by(made[x].unwrap_or(Op::KeepAlive { value: x }));
+            if of < 0 {
+                break;
+            }
+            x = of;
+        }
+        if let Option::Some(op) = made[x] {
+            if x >= from && is_plain(op) && (best < 0 || x < best) {
+                best = x;
+            }
+        }
+    }
+    return if best < 0 {
+        Option::None
+    } else {
+        Option::Some(best)
+    };
+}
+
+/// The object that `op` gives another name, or the same one after a change, or -1.
+fn named_by(Op op) -> int {
+    return match op {
+        Op::Cast { kind, to: _, src } => if kind == CastKind::Word {
+            src
+        } else {
+            -1
+        },
+        Op::GcBarrier { object } => object,
+        Op::Cow { src, unique: _, field } => if field.is_some() {
+            src
+        } else {
+            -1
+        },
+        default => -1,
+    };
+}
+
+/// Has each part of the object `v` that `cow.unique` makes its own read, copied if it
+/// has to be, and stored again.
+fn parts_alone(Func f, int v) {
+    let names: Vec<int> = [v];
+    for b in 0..f.blocks.len() {
+        let insts: Vec<Inst> = [];
+        for i in f.blocks[b].insts {
+            if !holds(names, named_by(i.op)) {
+                insts.push(i);
+                continue;
+            }
+            names.push(i.dest);
+            if let Op::Cow { src, unique: _, field } = i.op {
+                if let Option::Some(k) = field {
+                    let was = f.value(Ty::HeapRef);
+                    let own = f.value(Ty::HeapRef);
+                    insts.push(new Inst(was, Op::ProductLoad { object: src, slot: k }));
+                    let alone = Op::Cow { src: was, unique: true, field: Option::None };
+                    insts.push(new Inst(own, alone));
+                    f.value_locs = placed(f.value_locs, i.dest, own);
+                    let store = Op::HeapFieldStore {
+                        object: src,
+                        value: own,
+                        index: k,
+                        scalar: false,
+                        owned: Option::None,
+                    };
+                    insts.push(new Inst(f.value(Ty::HeapRef), store));
+                    insts.push(new Inst(i.dest, Op::GcBarrier { object: src }));
+                    continue;
+                }
+            }
+            insts.push(i);
+        }
+        f.blocks[b].insts = insts;
+    }
+}
+
+/// Takes apart the objects of `f` that stay in it, or with `only` at least 0 that one.
+/// Whether there was one.
+fn taken_apart(Func f, int only) -> bool {
     let kept = read_homes(f);
-    let found = without_unread(f, kept);
+    let found = only < 0 && without_unread(f, kept);
     let tried: Vec<int> = [];
     let numbers = numbers_of(f);
     let more = true;
@@ -56,7 +186,7 @@ fn apart(Func f, World world) -> bool {
         let spots = uses_of(f);
         for b in f.blocks {
             for i in b.insts {
-                if more || holds(tried, i.dest) || !is_plain(i.op) {
+                if more || holds(tried, i.dest) || !is_plain(i.op) || only >= 0 && i.dest != only {
                     continue;
                 }
                 let (_, taken) = words_of(i.op);
@@ -531,7 +661,8 @@ impl Object {
                     Op::Cast { kind, to, src: _ } => {
                         self.names.push(i.dest);
                         kind == CastKind::Word &&
-                        (to == Ty::I64 || to == Ty::MaybeObj || to == Ty::HeapRef)
+                        to != Ty::F64 &&
+                        to != Ty::Bool
                     },
                     Op::GcBarrier { object: _ } => {
                         self.names.push(i.dest);
@@ -1191,4 +1322,18 @@ fn clean_up(Func f, Vec<int> homes) {
         pad.homes = f.homes;
         f.cleanup = Option::Some(pad);
     }
+}
+
+/// `list` with the place of `old` for `now` too.
+fn placed(Vec<LocOf> list, int old, int now) -> Vec<LocOf> {
+    let at: Option<Loc> = Option::None;
+    for l in list {
+        if l.key == old {
+            at = Option::Some(l.loc);
+        }
+    }
+    if let Option::Some(l) = at {
+        list.push(new LocOf(now, l));
+    }
+    return list;
 }

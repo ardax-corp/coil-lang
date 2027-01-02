@@ -72,7 +72,7 @@ fn put_copies(Module m) -> Result<unit, string> {
         word.word(0);
         word.define(m, name, 8)?;
     }
-    done(ENDED, m.graph(ENDED, ended_graph()?))?;
+    done(ENDED, m.graph(ENDED, ended_graph(m.machine.is_windows())?))?;
     return done(COPIES_START, m.graph(COPIES_START, start_graph()?));
 }
 
@@ -91,8 +91,9 @@ fn start_graph() -> Result<Graph, string> {
 }
 
 /// Calls `tell` on the stack it knows, or on the one where it is, which is then that of the
-/// command.
-fn ended_graph() -> Result<Graph, string> {
+/// command. On `windows` the two top words of a stack say its bounds (`FIBER_START_WIN` in
+/// `stubs.coil`), which are on the stack it knows, where the program left it.
+fn ended_graph(bool windows) -> Result<Graph, string> {
     let c = Code::new(Vec::new());
     let record = c.load(c.push(Node::Address(STACK)), 0);
     let tell = c.load(c.push(Node::Address(TELL)), 0);
@@ -104,7 +105,12 @@ fn ended_graph() -> Result<Graph, string> {
     let _ = c.push(Node::Call(tell, [c.int(0), c.int(0)], Width::I64));
     c.jump(out, Vec::new());
     c.at(other);
-    let top = c.with(Binary::And, c.with(Binary::Sub, c.load(record, 0), BELOW), -16);
+    let left = c.load(record, 0);
+    let top = c.with(Binary::And, c.with(Binary::Sub, left, BELOW), -16);
+    if windows {
+        c.store(top, -16, c.load(left, 0));
+        c.store(top, -8, c.load(left, 8));
+    }
     let here = c.push(Node::StackSlot(32));
     let _ = c.call("coil_rt_fiber_start", [here, top, tell, c.int(0), c.int(0)]);
     c.jump(out, Vec::new());

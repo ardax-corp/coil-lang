@@ -19,6 +19,7 @@ use native::calls::Outside;
 use native::calls::put_exports;
 use native::calls::put_ffi_tables;
 use native::code::said;
+use native::constants::Constants;
 use native::copies::Copies;
 use native::crew::Crew;
 use native::crew::Orders;
@@ -265,6 +266,7 @@ fn put_program(
             },
         );
     }
+    let constants = Constants::of(l.section.bodies, world);
     let w = Whole::seen(program);
     let around = w.around;
     for i in 0..l.section.bodies.len() {
@@ -275,7 +277,7 @@ fn put_program(
         }
         let f = l.section.bodies[i].func;
         if let Option::Some(known) = world {
-            f = viewed(f, known);
+            f = viewed(constants.without(f), known);
         }
         if debug.is_some() || stops.is_some() {
             put_told(crew, w, i, f, debug, stops, how.opt, needs)?;
@@ -285,6 +287,7 @@ fn put_program(
     }
     crew.finish()?;
     needs.put(m)?;
+    constants.put(m)?;
     facts.sites = needs.sites;
     if let Option::Some(c) = copies {
         c.of(l, needs.sites);
