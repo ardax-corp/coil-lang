@@ -2,18 +2,17 @@
 // command line says (`docs/internals/memory.md`).
 use collections::map::HashMap;
 use compiler::grants::Permits;
+use compiler::strategy::constant;
 use string::slice_bytes;
 use syntax::ast::AttrArg;
 use syntax::ast::AttrValue;
 use syntax::ast::Attribute;
-use syntax::ast::Block;
 use syntax::ast::ClassField;
-use syntax::ast::ExprKind;
 use syntax::ast::FieldModifier;
 use syntax::ast::Impl;
 use syntax::ast::Item;
 use syntax::ast::ItemKind;
-use syntax::ast::StmtKind;
+use syntax::ast::Type;
 use syntax::ast::TypeKind;
 use syntax::parser::parse;
 use text::{Joined, Searchable, Text};
@@ -242,6 +241,9 @@ fn choose(
         } {
             continue;
         }
+        if name != "" && (r.code < 0 || !may.raw_memory(r.module.replace_all("/", "::"))) {
+            return Result::Ok(written);
+        }
         if r.code < 0 {
             return Result::Err("the runtime has no strategy like `" + path + "`");
         }
@@ -329,6 +331,7 @@ fn disagrees(string name, string flag) -> string {
 /// What the attribute says of the heap.
 fn options(Vec<AttrArg> given, int code) -> Result<Vec<int>, string> {
     let out: Vec<int> = [0, 0, 0, 0];
+    let seen: Vec<string> = [];
     for x in given {
         let key = match x.key {
             Option::Some(k) => k.text,
@@ -337,6 +340,10 @@ fn options(Vec<AttrArg> given, int code) -> Result<Vec<int>, string> {
         if key == "arena_size" && code == 2 {
             key = "capacity";
         }
+        if position(seen, key) >= 0 {
+            return Result::Err(duplicate(key));
+        }
+        seen.push(key);
         let at = position(["capacity", "gc_threshold", "growth_factor", "max_depth"], key);
         let collects = MEANS[code][3] as int == 49;
         if at < 0 || (at == 1 || at == 2) && !collects || at == 3 && code != 0 {
@@ -359,6 +366,10 @@ fn options(Vec<AttrArg> given, int code) -> Result<Vec<int>, string> {
         out[at] = n;
     }
     return Result::Ok(out);
+}
+
+fn duplicate(string key) -> string {
+    return "duplicate allocator argument `" + key + "`";
 }
 
 /// The strategies of `source` and of the modules it uses.
@@ -436,7 +447,7 @@ fn policy(Vec<Item> items, string class) -> int {
             }
             for m in x.members {
                 if let ItemKind::Function(f) = m.kind {
-                    if let Option::Some(yes) = always(f.body) {
+                    if let Option::Some(yes) = constant(f) {
                         said.insert(f.name.text, yes);
                     }
                 }
@@ -453,29 +464,25 @@ fn policy(Vec<Item> items, string class) -> int {
     return position(MEANS, all);
 }
 
+/// Whether `ty` is the type `name`, where no type is `unit`.
+fn is_named(Option<Type> ty, string name) -> bool {
+    return match ty {
+        Option::None => name == "unit",
+        Option::Some(t) => match t.kind {
+            TypeKind::Named(path, args) => args.len() == 0 &&
+                                           path.segments.len() == 1 &&
+                                           path.segments[0].text == name,
+            default => false,
+        },
+    };
+}
+
 /// Whether `x` is an impl for the class `class` of its module.
 fn is_of(Impl x, string class) -> bool {
     return match x.target.kind {
         TypeKind::Named(path, _) => path.segments.len() == 1 && path.segments[0].text == class,
         default => false,
     };
-}
-
-/// The bool that a function with this body gives each time.
-fn always(Option<Block> body) -> Option<bool> {
-    let b = body?;
-    let gives = b.tail;
-    if b.stmts.len() == 1 && gives.is_none() {
-        if let StmtKind::Return(e) = b.stmts[0].kind {
-            gives = e;
-        }
-    }
-    if let Option::Some(e) = gives {
-        if let ExprKind::Bool(yes) = e.kind {
-            return Option::Some(yes);
-        }
-    }
-    return Option::None;
 }
 
 /// The static fields of the class of `r`.
@@ -528,14 +535,20 @@ fn with_fields(Registered r, Vec<AttrArg> given) -> Result<string, string> {
     let i = fields.len();
     while i > 0 {
         i -= 1;
+        let found = false;
         for x in given {
             if field_at(fields, x) != i {
                 continue;
             }
+            if found {
+                return Result::Err(duplicate(fields[i].name.text));
+            }
+            found = true;
             let (value, ty) = match x.value {
                 AttrValue::Int(n) => (n.show(), "int"),
                 AttrValue::Bool(b) => (b.show(), "bool"),
                 AttrValue::Float(f) => (f, "float"),
+                AttrValue::Str(s) => ("\"" + s + "\"", "string"),
                 default => ("", ""),
             };
             let is = match fields[i].ty.kind {
@@ -582,10 +595,31 @@ fn hooks(Registered r, Memory memory) -> Result<Vec<(string, string)>, string> {
                     if takes < 0 {
                         continue;
                     }
-                    if !f.is_static || f.params.params.len() != takes {
+                    let gives = if name == "cycle_keep" {
+                        "bool"
+                    } else if name == "free_stack" {
+                        "unit"
+                    } else {
+                        "int"
+                    };
+                    let fits = m.public &&
+                               f.is_static &&
+                               !f.is_gen &&
+                               f.type_params.len() == 0 &&
+                               f.params.params.len() == takes &&
+                               is_named(f.returns, gives) &&
+                               f.body.is_some();
+                    for p in f.params.params {
+                        fits = fits && !p.rest && is_named(p.ty, "int");
+                    }
+                    let marked = false;
+                    for a in m.attrs {
+                        marked = marked || a.name.text == "no_alloc";
+                    }
+                    if !fits || !marked {
                         return Result::Err(
                             "expected #[no_alloc] pub static fn " + name + " with " + takes.show() +
-                            " int arguments",
+                            " int arguments returning " + gives,
                         );
                     }
                     if name.starts_with("cycle_") && memory.strategy != Strategy::Counting {

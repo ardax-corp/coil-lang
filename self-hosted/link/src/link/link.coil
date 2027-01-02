@@ -29,6 +29,7 @@ use mir::func::Loc;
 use mir::func::LocOf;
 use mir::func::Section;
 use mir::host::host_id;
+use mir::host::host_name;
 use mir::inst::AllocKind;
 use mir::inst::BinOp;
 use mir::inst::CastKind;
@@ -560,6 +561,14 @@ impl Linker {
         if names(mir, []).len() > 0 {
             return Result::Err("`" + f.name + "`: a call in a function of a strategy");
         }
+        let path = f.name.split("::");
+        let hook = path[path.len() - 1];
+        if hook.starts_with("cycle_") && !decides(mir) {
+            return Result::Err(
+                "`" + f.name + "`: `" + hook + "` has no loops, and only compares, shifts and " +
+                "wraps numbers: the heap stands still while it runs",
+            );
+        }
         code.mir = mir;
         f.code = Result::Ok(code);
         self.parts[p].program.functions[at] = f;
@@ -1015,6 +1024,72 @@ fn title(Program program, int f) -> string {
         Result::Ok(code) => code.hir.test.unwrap_or(""),
         Result::Err(_) => "",
     };
+}
+
+/// Whether `f` has an end, and does nothing but compare, shift and wrap numbers.
+fn decides(Func f) -> bool {
+    for b in f.blocks {
+        for i in b.insts {
+            let fits = match i.op {
+                Op::Const { value: _ } => true,
+                Op::Cmp {
+                    op: _,
+                    ty: _,
+                    lhs: _,
+                    rhs: _,
+                } => true,
+                Op::Phi { ty: _, args: _ } => true,
+                Op::Select {
+                    ty: _,
+                    cond: _,
+                    yes: _,
+                    no: _,
+                } => true,
+                Op::Unary { op: _, src: _ } => true,
+                Op::Probe { id: _ } => true,
+                Op::Bin {
+                    op,
+                    ty: _,
+                    lhs: _,
+                    rhs: _,
+                } => op == BinOp::BitAnd ||
+                     op == BinOp::BitOr ||
+                     op == BinOp::Xor ||
+                     op == BinOp::Shl ||
+                     op == BinOp::Shr,
+                Op::HostInvoke {
+                    hi: _,
+                    id,
+                    layout: _,
+                    args: _,
+                } => host_name(id).starts_with("num_wrapping_"),
+                default => false,
+            };
+            if !fits {
+                return false;
+            }
+        }
+    }
+    // A block ends where all that come after it do. In a loop none is the first.
+    let ends: Vec<bool> = [];
+    for _ in f.blocks {
+        ends.push(false);
+    }
+    let found = true;
+    while found {
+        found = false;
+        for i in 0..f.blocks.len() {
+            let all = true;
+            for next in f.blocks[i].end().successors() {
+                all = all && ends[next];
+            }
+            if all && !ends[i] {
+                ends[i] = true;
+                found = true;
+            }
+        }
+    }
+    return ends[0];
 }
 
 /// The functions `f` names, and the `drop`s of what it makes. `drops` has those of

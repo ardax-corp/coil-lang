@@ -2,12 +2,13 @@
 // `main`, and the classes that are strategies of their own, `#[memory_strategy(x)]`.
 //
 // Only `Counting` is made: `main` with another strategy is refused by the checker.
+use compiler::constant::fold;
 use compiler::grants::Permits;
 use compiler::load::Module;
+use compiler::types::Known;
 use syntax::ast::AttrValue;
 use syntax::ast::Attribute;
 use syntax::ast::Class;
-use syntax::ast::ExprKind;
 use syntax::ast::Function;
 use syntax::ast::Impl;
 use syntax::ast::Item;
@@ -116,6 +117,11 @@ fn choose(Vec<Module> modules, Permits may) -> Vec<int> {
                 }
                 if let Option::Some(a) = choice(item.attrs) {
                     let name = named(a);
+                    for x in modules[i].imports {
+                        if x.name == name {
+                            name = x.item;
+                        }
+                    }
                     if i > 0 {
                         why = "`#[allocator(...)]` or `#[memory(...)]` chooses the program's memory strategy, so only the entry module's `fn main` may carry it";
                     } else if chosen(item.attrs) > 1 {
@@ -335,7 +341,7 @@ fn capable(Impl x) -> Result<unit, string> {
             match constant(f) {
                 Option::Some(b) => {
                     if b {
-                        bits = bits | 1 << at;
+                        bits |= 1 << at;
                     }
                 },
                 Option::None => {
@@ -367,21 +373,19 @@ fn capable(Impl x) -> Result<unit, string> {
 
 /// The bool that `f` gives, where that is all it does.
 fn constant(Function f) -> Option<bool> {
-    if let Option::Some(b) = f.body {
-        if b.stmts.len() == 1 && b.tail.is_none() {
-            if let StmtKind::Return(Option::Some(e)) = b.stmts[0].kind {
-                if let ExprKind::Bool(x) = e.kind {
-                    return Option::Some(x);
-                }
-            }
+    let b = f.body?;
+    let gives = b.tail;
+    if b.stmts.len() == 1 && gives.is_none() {
+        if let StmtKind::Return(e) = b.stmts[0].kind {
+            gives = e;
         }
-        if let Option::Some(e) = b.tail {
-            if let ExprKind::Bool(x) = e.kind {
-                return Option::Some(x);
-            }
-        }
+    } else if b.stmts.len() > 0 {
+        return Option::None;
     }
-    return Option::None;
+    return match fold(gives?)? {
+        Known::Bool(yes) => Option::Some(yes),
+        default => Option::None,
+    };
 }
 
 fn has(Vec<string> list, string x) -> bool {

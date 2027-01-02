@@ -319,17 +319,15 @@ impl Builder {
 
     /// The strategy for the memory of the program of `file`, and its text for that.
     fn chosen(string file, string source) -> Result<Chosen, string> {
-        let flag = named(source);
-        return choose(
-            source,
-            if flag != "" {
-                flag
-            } else {
-                self.memory
-            },
-            self.target_for(file, source).may,
-            self.finder(file),
-        );
+        let flag = self.memory;
+        // For a program and not a file of tests, the command line wins.
+        if flag == "" || self.cases {
+            let own = named(source);
+            if own != "" {
+                flag = own;
+            }
+        }
+        return choose(source, flag, self.target_for(file, source).may, self.finder(file));
     }
 
     /// The program of `file` alone, before it is linked and made faster, with what is known
