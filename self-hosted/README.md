@@ -39,6 +39,6 @@ the compiler that it made with the run for a week.
 
 compares the programs of `examples/perf` with those that the `edge` release makes of them, which
 has Cranelift: the instructions they run, their size, and the time and memory of the compiler. It
-says which are most behind, and in which functions. All of them take about 20 minutes on four
+says which are most behind, and in which functions. All of them take about 30 minutes on four
 cores, and some named ones a few seconds each. `--coil a=… --coil b=…` compares two builds of our
 own.

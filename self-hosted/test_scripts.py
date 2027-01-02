@@ -167,6 +167,12 @@ class Counts(unittest.TestCase):
                 ("/lib/libc.so.6", "part"): 30,
             })
 
+    def test_the_memory_of_a_command_is_its_own(self):
+        here = bytearray(200 << 20)
+        status, said, _, _, _, memory = measure.measured([sys.executable, "-c", "print('hello'); raise SystemExit(3)"])
+        self.assertEqual((status, said, len(here)), (3, b"hello\n", 200 << 20))
+        self.assertLess(memory, 100 << 10)
+
     def test_without_what_starting_takes(self):
         self.assertEqual(measure.ratio({"all": 300}, {"all": 250}, "all", {"all": 100}, {"all": 150}), 2)
         # Too little is left to say anything, and a compiler that failed has no number.

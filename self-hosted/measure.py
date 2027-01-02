@@ -13,9 +13,9 @@ Each program is made by
 - `same`: our own compiler and optimizer up to MIR, and Cranelift from there. What is between
   `stock` and `same` comes from the optimizers, and between `same` and `armature` from the backends.
 
-Said of each: the instructions it runs (callgrind), the bytes of its `.text`, the CPU time and the
-most memory of the compiler, and its own time. What a program that does nothing needs is taken
-off, but for the compiler's memory. `same` runs from memory, so it has instructions alone, and
+Said of each: the instructions it runs (callgrind), the bytes of its `.text`, its time, and the
+time and the most memory of the compiler. What a program that does nothing needs is taken off,
+but not for the compiler. `same` runs from memory, so it has instructions alone, and
 those without what the C library runs; `armature` against `same` leaves that out on both sides.
 
 Calls are not folded (`--fold-calls off`) and loops not put on threads (`--auto-par off`), or
@@ -39,7 +39,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -63,16 +62,29 @@ def digest(*parts):
     return h.hexdigest()[:20]
 
 
+# Runs a command and writes its status, CPU and wall time in ms and most memory in KiB to a file.
+# It is a process of its own as the system counts the memory of the one that starts a command to
+# that command, and this script needs more than some compilers.
+RUNNER = """
+import json, os, sys, time
+before = time.perf_counter()
+pid = os.fork()
+if pid == 0:
+    os.execvp(sys.argv[2], sys.argv[2:])
+_, status, used = os.wait4(pid, 0)
+wall = time.perf_counter() - before
+with open(sys.argv[1], "w") as f:
+    json.dump([os.waitstatus_to_exitcode(status), (used.ru_utime + used.ru_stime) * 1000, wall * 1000, used.ru_maxrss], f)
+"""
+
+
 def measured(cmd, **kw):
-    """What `cmd` says, its CPU and wall time in ms and the most memory it had in KiB."""
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        before = time.perf_counter()
-        p = subprocess.Popen([str(c) for c in cmd], stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=ENV, **kw)
-        _, status, used = os.wait4(p.pid, 0)
-        wall = (time.perf_counter() - before) * 1000
-        p.returncode = os.waitstatus_to_exitcode(status)
-        out.seek(0), err.seek(0)
-        return p.returncode, out.read(), err.read(), (used.ru_utime + used.ru_stime) * 1000, wall, used.ru_maxrss
+    """The status of `cmd`, what it says, its CPU and wall time in ms and the most memory it had in KiB."""
+    with tempfile.NamedTemporaryFile() as used:
+        done = subprocess.run([sys.executable, "-I", "-S", "-c", RUNNER, used.name, *map(str, cmd)],
+                              stdin=subprocess.DEVNULL, capture_output=True, env=ENV, **kw)
+        status, cpu, wall, memory = json.loads(used.read())
+        return status, done.stdout, done.stderr, cpu, wall, memory
 
 
 def counted(profile):
@@ -173,7 +185,7 @@ class Perf:
 
     def compiled(self, name, source, tmp):
         """Time and memory of the compiler, each the least of some runs. One at a time, or they slow each other."""
-        keep = self.kept(f"compile {self.repeat}", name, source)
+        keep = self.kept(f"compiled {self.repeat}", name, source)
         if keep.exists():
             return json.loads(keep.read_text())
         runs = []
@@ -282,15 +294,18 @@ def report(results, empty, coils, args):
     print(f"\n{len(results)} programs, geometric means:\n")
     rows = [("instructions", "all", "stock", LEAST), ("bytes of code", "text", "stock", 0),
             ("instructions, same MIR", "own", "same", LEAST),
-            ("compiler, CPU time", "compile_cpu_ms", "stock", 0), ("run time", "run_ms", "stock", 1)]
+            ("run time", "run_ms", "stock", 1)]
     for name in coils:
         for title, key, other, least in rows:
             if other not in none:
                 continue
             all_ = [ratio(g[name], g[other], key, none[name], none[other], least) for g in results.values()]
             all_ = [r for r in all_ if r]
+            if not all_:
+                continue
             print(f"| {name} / {other} | {title} | {mean(all_)} | {len(all_)} programs |")
-        for title, key in (("compiler, CPU time, whole", "compile_cpu_ms"), ("compiler, most memory", "compile_kib")):
+        for title, key in (("compiler, CPU time", "compile_cpu_ms"), ("compiler, time", "compile_ms"),
+                           ("compiler, most memory", "compile_kib")):
             all_ = [r for g in results.values() if (r := ratio(g[name], g["stock"], key, {}, {}))]
             if all_:
                 print(f"| {name} / stock | {title} | {mean(all_)} | {len(all_)} programs |")
