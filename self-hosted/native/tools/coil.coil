@@ -31,7 +31,6 @@
 // each core without it.
 use env::{args, exit, var};
 use io::file::write_bytes;
-use io::fs::read_link;
 use io::fs::remove_file;
 use io::sync::eprintln;
 use io::sync::println;
@@ -44,15 +43,21 @@ use native::driver::apart;
 use native::driver::asked;
 use native::driver::linker;
 use native::driver::with_folders;
+use native::driver::with_jobs;
 use native::jit::loaded;
 use native::jit::open_libraries;
-use native::jit::page_size;
 use native::json::quoted;
 use native::machine::Machine;
 use native::mutate::mutate;
 use native::mutate::options_of;
 use native::runtimes::Runtimes;
 use native::suite::Suite;
+use native::work::do_job;
+use native::work::job_in;
+use native::work::run_case;
+use native::system::own_path;
+use native::system::page_size;
+use native::system::processors;
 use process::{ProcessError, exec};
 use text::{Searchable, Text};
 
@@ -79,6 +84,10 @@ fn main() {
 }
 
 fn run(Vec<string> argv) -> Result<unit, string> {
+    let job = job_in(argv);
+    if job.len() > 0 && job[0] == "case" {
+        exit(run_case(job)?);
+    }
     let what = asked(argv)?;
     if what.args.len() > 0 {
         // Those after `--` are the program's alone.
@@ -86,7 +95,10 @@ fn run(Vec<string> argv) -> Result<unit, string> {
             let _ = argv.pop();
         }
     }
-    argv = with_folders(argv, read_link("/proc/self/exe").unwrap_or(""));
+    argv = with_folders(argv, own_path());
+    if !what.test {
+        argv = with_jobs(argv, processors());
+    }
     if what.debug {
         exit(debug_command(argv, what)?);
     }
@@ -112,6 +124,9 @@ fn run(Vec<string> argv) -> Result<unit, string> {
         let runtimes = Runtimes::asked(argv, machine)?;
         runtimes.threads = 1;
         let suite = Suite::of(argv, what.paths, what.linked, Builder::of(argv), runtimes)?;
+        if job.len() > 0 {
+            exit(do_job(suite, job)?);
+        }
         if what.mutate {
             let how = options_of(argv)?;
             let counting = Suite::of(argv, what.paths, what.linked, Builder::of(argv), runtimes)?;

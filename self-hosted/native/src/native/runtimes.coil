@@ -35,7 +35,7 @@ shared class Runtimes {
     machine: Machine,
     source: string,
     /// The folder they are kept in, "" for none.
-    kept: string,
+    pub kept: string,
     /// The threads that make code, and the folder for that of programs, "" for none.
     pub threads: int,
     folder: string,

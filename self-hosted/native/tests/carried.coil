@@ -1,0 +1,52 @@
+// A program in a file, as another process of this machine reads it.
+use armature::ir::{Binary, Node, Width};
+use io::fs::remove_file;
+use native::carried::read_program;
+use native::carried::write_program;
+use native::children::line_of;
+use native::code::Code;
+use native::machine::Machine;
+use native::out::Module;
+use native::system::page_size;
+use native::system::scratch;
+use native::tables::Data;
+use native::tables::done;
+use string::format;
+use clock::wall_nanos;
+use tests::assert;
+
+/// A program whose `main` gives the length of its first argument less the number in a word
+/// that another word points to.
+fn program() -> Result<Module, string> {
+    let m = Module::image(Machine::here()?)?;
+    let five = Data::new();
+    five.word(5);
+    five.define(m, "five", 8)?;
+    let to = Data::new();
+    to.address("five", 0);
+    to.define(m, "to", 8)?;
+    let c = Code::new([Width::I32, Width::I64]);
+    let n = c.call("strlen", [c.load(1, 0)]);
+    let less = c.load(c.load(c.push(Node::Address("to")), 0), 0);
+    c.ret(c.op(Binary::Sub, n, less));
+    let _ = m.declare("strlen", [Width::I64], Width::I64).ok() ?? panic "no declare";
+    done("main", m.graph("main", c.finish(Width::I64)?))?;
+    return Result::Ok(m);
+}
+
+test("a program goes through a file") {
+    let path = format("%s/coil-carried-%i", scratch(), wall_nanos());
+    write_program(path, (program()?).plan(page_size())?, [])?;
+    let here = read_program(path)?;
+    let _ = remove_file(path);
+    assert!(here.run(["seven"])?);
+    assert!(!here.run(["seventh"])?);
+    assert!(here.choose(0).is_err());
+}
+
+test("a line of arguments") {
+    assert!(line_of(["a", "b c", ""]) == "a \"b c\" \"\"");
+    assert!(
+        line_of(["C:\\d\\", "C:\\d e\\", "\\\"ü"]) == "C:\\d\\ \"C:\\d e\\\\\" \"\\\\\\\"ü\"",
+    );
+}

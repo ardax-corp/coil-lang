@@ -150,9 +150,12 @@ test("a generator's frame keeps what it holds") {
 
 test("a resource only garbage held is dropped at a collect") {
     let before = closed;
-    assert!(lose_a_file(7) == 7);
+    for i in 0..20 {
+        assert!(lose_a_file(i) == i);
+    }
     collect();
-    assert!(closed == before + 1);
+    // As above: a stale word may still name one or two.
+    assert!(closed - before >= 18 && closed - before <= 20);
 }
 
 fn churn() -> int {

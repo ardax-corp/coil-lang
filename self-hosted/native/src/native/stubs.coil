@@ -162,6 +162,21 @@ const TRAP_ARM: int = 0xd4200020;
 
 const TRAP_RV: int = 0x00100073;
 
+/// `coil_native_sync(from, to)`, in images for Linux: has the cores see what code is in this
+/// memory now. First each line of it goes from the data cache to where code is read from, then
+/// what the instruction cache has of it goes away. A register says how long their lines are.
+const SYNC: string = "coil_native_sync";
+
+static let SYNC_ARM: Vec<int> = [
+    0xd53b0022, 0xd2800085, 0xd3504c43, 0x9ac320a3, 0x92400c44, 0x9ac420a4, 0xd1000466, 0x8a260007,
+    0xeb0100ff, 0x54000082, 0xd50b7b27, 0x8b0300e7, 0x17fffffc, 0xd5033b9f, 0xd1000486, 0x8a260007,
+    0xeb0100ff, 0x54000082, 0xd50b7527, 0x8b0400e7, 0x17fffffc, 0xd5033b9f, 0xd5033fdf, 0xd2800000,
+    0xd65f03c0,
+];
+
+/// `fence.i`.
+static let SYNC_RV: Vec<int> = [0x0000100f, 0x00000513, 0x00008067];
+
 /// The code that calls C by a block (`calls::by_block`).
 const C_CALL: string = "coil_native_c_call";
 
@@ -183,6 +198,13 @@ fn put_stubs(Module m) -> Result<unit, string> {
             trap
         };
         put(m, name, own)?;
+    }
+    if m.is_image() && m.machine.facts.os == "linux" {
+        match m.machine.isa() {
+            Isa::X86_64 => {},
+            Isa::Aarch64 => put(m, SYNC, code_of(SYNC_ARM))?,
+            Isa::Riscv64 => put(m, SYNC, code_of(SYNC_RV))?,
+        }
     }
     put(m, "coil_native_probe", trap)?;
     put(m, "coil_atomic_cas", atomic(m.machine, Operation::CompareExchange))?;

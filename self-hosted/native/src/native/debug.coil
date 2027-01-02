@@ -10,6 +10,7 @@ use armature::dwarf::Scope;
 use armature::dwarf::Variable;
 use armature::graph::Graph;
 use collections::map::HashMap;
+use compiler::outside::is_absolute;
 use link::link::Linked;
 use link::locals::Named;
 use mir::func::{InlineScope, Loc};
@@ -50,7 +51,7 @@ impl Debug {
             files
                 .push(
                     // Those of the runtime are in angle brackets and nowhere on the disk.
-                    if f.starts_with("/") || f.starts_with("<") || home == "" {
+                    if is_absolute(f) || f.starts_with("<") || home == "" {
                         f
                     } else {
                         home + "/" + f

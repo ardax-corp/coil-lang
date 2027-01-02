@@ -1,0 +1,138 @@
+// A program in a file, for another process of this machine to run: an image with the places
+// where addresses go, which are others in each process. Windows makes no copies of a process,
+// so a test there gets the program this way.
+use armature::image::Plan;
+use collections::map::HashMap;
+use io::file::{read_bytes, write_bytes};
+use mem::raw::{store64, store8};
+use native::code::said;
+use native::counters::COUNTERS;
+use native::jit::Loaded;
+use native::jit::found;
+use native::jit::open_libraries;
+use native::jit::ready;
+use native::kept::int_at;
+use native::kept::put_int;
+use native::kept::put_text;
+use native::kept::text_at;
+use native::stubs::SYNC;
+use native::system::pages;
+use string::{from_bytes, to_bytes};
+use text::{Joined, Searchable};
+
+/// What the process that runs the program asks for.
+static let SYMBOLS: Vec<string> = ["main", "coil_test_start", "coil_test_starts", COUNTERS, SYNC];
+
+/// Where the image is for the file, and how far apart the functions it has not itself are: an
+/// address tells by that what it is one of.
+const BASE: int = 1 << 62;
+
+const APART: int = 1 << 32;
+
+/// An image as its plan gives it: first its bytes, then each address and where it goes.
+shared class Parts {
+    pub bytes: Vec<byte>,
+    pub addresses: Vec<byte>,
+}
+
+/// The program of `plan`, which needs these libraries, as bytes.
+fn packed(Plan plan, Vec<string> libraries) -> Result<Vec<byte>, string> {
+    let out: Vec<byte> = [];
+    for n in [plan.size, plan.readonly, plan.writable] {
+        put_int(out, n);
+    }
+    put_text(out, to_bytes(libraries.join("\n")));
+    for name in SYMBOLS {
+        put_int(out, plan.offset(name).unwrap_or(-1));
+    }
+    let names = plan.imports();
+    put_text(out, to_bytes(names.join("\n")));
+    let imports: HashMap<string, int> = HashMap::new();
+    for i in 0..names.len() {
+        imports.insert(names[i], (i + 1) * APART);
+    }
+    let image = new Parts([], []);
+    let done = plan.emit_prefix(
+        BASE,
+        imports,
+        fn (Vec<byte> bytes) use (image) {
+            image.bytes = bytes;
+        },
+        fn (int at, int value) use (image) {
+            put_int(image.addresses, at);
+            put_int(image.addresses, value);
+        },
+    );
+    if let Result::Err(why) = done {
+        raise "the program for another process: " + said(why);
+    }
+    put_text(out, image.bytes);
+    put_text(out, image.addresses);
+    return Result::Ok(out);
+}
+
+fn write_program(string path, Plan plan, Vec<string> libraries) -> Result<unit, string> {
+    if write_bytes(path, packed(plan, libraries)?).is_err() {
+        raise "cannot write " + path;
+    }
+    return Result::Ok(());
+}
+
+/// The names in a text with one on each line.
+fn lines_of(Vec<byte> text) -> Vec<string> {
+    return if text.len() == 0 {
+        []
+    } else {
+        from_bytes(text).unwrap_or("").split("\n")
+    };
+}
+
+/// The program in the file at `path`, ready to run.
+fn read_program(string path) -> Result<Loaded, string> {
+    let bytes = match read_bytes(path) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => {
+            raise "cannot read " + path;
+        },
+    };
+    let size = int_at(bytes, 0);
+    let at = 24;
+    let parts: Vec<Vec<byte>> = [];
+    let offsets: HashMap<string, int> = HashMap::new();
+    for k in 0..4 {
+        parts.push(text_at(bytes, at) ?? panic "a program that is not whole");
+        at += 8 + parts[k].len();
+        if k == 0 {
+            for name in SYMBOLS {
+                offsets.insert(name, int_at(bytes, at));
+                at += 8;
+            }
+        }
+    }
+    open_libraries(lines_of(parts[0]))?;
+    let names = lines_of(parts[1]);
+    let imports = found(names)?;
+    let base = pages(size);
+    if base == 0 {
+        raise "no memory for the program's code";
+    }
+    for i in 0..parts[2].len() {
+        store8(base + i, parts[2][i] as int);
+    }
+    for i in 0..parts[3].len() / 16 {
+        let value = int_at(parts[3], 16 * i + 8);
+        let n = (value + APART / 2) / APART;
+        let to = if value >= BASE - APART / 2 {
+            base + value - BASE
+        } else {
+            imports.get(names[n - 1]).unwrap_or(0) + value - n * APART
+        };
+        store64(base + int_at(parts[3], 16 * i), to);
+    }
+    return ready(
+        base,
+        int_at(bytes, 8),
+        int_at(bytes, 16),
+        fn (string name) use (offsets) => offsets.get(name).unwrap_or(-1),
+    );
+}
