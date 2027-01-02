@@ -280,7 +280,10 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
         },
     )?;
     let from = Libraries::of(argv)?;
-    let hosted = what.test && !what.mutate && machine.is_wasm() && parsed.has("host");
+    let hosted = parsed.has("host");
+    if hosted != (what.test && machine.is_wasm()) {
+        raise "`--target wasm32-wasip1` and `--host COMMAND` go together in `coil test`: the command runs the modules";
+    }
     if (what.run || what.test) && !machine.is_here() && !hosted {
         raise "`coil " + parsed.path[0] +
               "` runs programs on this machine: `coil package --target` makes one for " +

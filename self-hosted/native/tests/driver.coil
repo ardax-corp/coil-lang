@@ -93,6 +93,8 @@ test("test takes files, folders and flags") {
     assert!(p.paths[1] == "a.coil");
     let q = from(["test"])?;
     assert!(q.paths.len() == 0);
+    let w = from(["test", "--target", "wasm32-wasip1", "--host", "node a.mjs", "a.coil"])?;
+    assert!(w.flags.join("|").contains("--target|wasm32-wasip1|--host|node a.mjs"));
 }
 
 test("mutate takes what test takes, and its own flags") {

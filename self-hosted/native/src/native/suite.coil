@@ -654,7 +654,7 @@ impl Suite {
             let program = match program {
                 Ready::Here(program) => program,
                 Ready::Module(_) => {
-                    raise "modules of WebAssembly do not run with `test` on Windows yet";
+                    raise "`coil test` does not run modules of WebAssembly on Windows yet";
                 },
             };
             if program.file == "" {

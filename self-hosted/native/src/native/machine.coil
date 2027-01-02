@@ -51,6 +51,9 @@ impl Machine {
     /// processor of `--target-cpu`, or else `cpu`.
     pub static fn asked(Vec<string> argv, string cpu) -> Result<Machine, string> {
         let t = target_of(argv)?;
+        if cpu == "native" && t.triple != this_target().triple {
+            cpu = "baseline";
+        }
         if let Option::Some(d) = t.described {
             if d.cpu.len() > 0 {
                 cpu = d.cpu.join(",");
