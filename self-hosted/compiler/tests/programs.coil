@@ -1,0 +1,53 @@
+// @flags --allow-read
+// The programs that the tests of the compiler in Rust had in them: those it takes, and those
+// it refuses with the codes that stand there. Each begins with a line `== NAME CODES`.
+use collections::vec::VecEq;
+use compiler::compile::compile;
+use io::file::read_text;
+use syntax::diagnostic::Severity;
+use tests::assert;
+use text::{Joined, Searchable};
+
+/// The codes of what is wrong with `source`, each once.
+fn codes(string source) -> Vec<string> {
+    let out: Vec<string> = [];
+    for f in compile(source).found {
+        for d in f.diagnostics {
+            if d.severity == Severity::Error && !out.contains(d.code) {
+                out.push(d.code);
+            }
+        }
+    }
+    return out;
+}
+
+/// The programs of `file` of which something else is said than what stands there.
+fn wrong(string file) -> string {
+    let out: Vec<string> = [];
+    for part in ("\n" + read_text("tests/programs/" + file).unwrap_or("")).split("\n== ") {
+        if part != "" {
+            let lines = part.split("\n");
+            let words = lines.remove(0).unwrap_or("").split(" ");
+            let name = words.remove(0).unwrap_or("");
+            let found = codes(lines.join("\n"));
+            let same = found.len() == words.len();
+            for c in found {
+                same = same && words.contains(c);
+            }
+            if !same {
+                out.push(name + ": " + found.join(" "));
+            }
+        }
+    }
+    return out.join("\n");
+}
+
+test("programs that are taken") {
+    let said = wrong("taken.txt");
+    assert!(said == "", said);
+}
+
+test("programs that are refused") {
+    let said = wrong("refused.txt");
+    assert!(said == "", said);
+}
