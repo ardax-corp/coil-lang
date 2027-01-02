@@ -1,0 +1,17 @@
+// @run []
+// @ends [0, "cleanup\ndone\n", ""]
+use io::sync::println;
+
+#[inline(never)]
+fn outer(int n) -> int {
+    defer {
+        let _ = println("cleanup");
+    }
+    return n;
+}
+
+fn main() {
+    if outer(7) == 7 {
+        let _ = println("done");
+    }
+}

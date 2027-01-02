@@ -1,0 +1,8 @@
+// @run []
+// @ends [1, "from the archive\n", "panic: done at main.coil:7:4"]
+use io::sync::println;
+
+fn main() {
+    let _ = println("from the archive");
+    panic "done";
+}

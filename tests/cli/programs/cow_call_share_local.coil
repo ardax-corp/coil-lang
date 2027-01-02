@@ -1,0 +1,18 @@
+// @run []
+// @ends [0, "", ""]
+fn add(Vec<string> vs) -> Vec<string> {
+    vs.push("x");
+    return vs;
+}
+
+fn main() {
+    let vs: Vec<string> = Vec::new();
+    let i = 0;
+    while i < 2000 {
+        vs = add(vs);
+        i = i + 1;
+    }
+    if vs.len() != 2000 {
+        panic "wrong length";
+    }
+}

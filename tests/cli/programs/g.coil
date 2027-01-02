@@ -1,0 +1,17 @@
+// @run []
+// @ends [1, "", "panic: boom: x too large at main.coil:5:8"]
+fn inner(int x) -> int {
+    if x > 2 {
+        panic "boom: x too large";
+    }
+    return x;
+}
+
+fn outer(int x) -> int {
+    return inner(x + 1) * 2;
+}
+
+fn main() {
+    let v: Vec<int> = [1, 2, 3];
+    let i = outer(v[2]);
+}

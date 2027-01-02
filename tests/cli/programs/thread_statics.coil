@@ -1,0 +1,40 @@
+// @run []
+// @ends [0, "drop 2\nthread ended\ndrop 7\n", ""]
+use io::sync::println;
+use string::format;
+use thread::{join, spawn};
+
+class Res {
+    pub id: int,
+}
+
+impl Res {
+    fn drop() {
+        let _ = println(format("drop %i", self.id));
+    }
+}
+
+enum Held {
+    Empty,
+    One(Res),
+}
+
+static let held: Vec<Res> = Vec::new();
+
+static let own: Vec<Held> = Vec::new();
+
+fn job(int n) -> int {
+    own.push(Held::One(new Res(n)));
+    return own.len();
+}
+
+fn main() {
+    held.push(new Res(7));
+    match spawn(job, 2) {
+        Result::Ok(t) => {
+            let _ = join(t);
+        },
+        Result::Err(_) => {},
+    }
+    let _ = println("thread ended");
+}

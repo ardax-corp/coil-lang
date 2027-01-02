@@ -1,0 +1,203 @@
+// The programs of `programs`, packaged and run. Each says in the lines above it with what it is
+// run, and in the next how that ends:
+//
+//     // @run ["in", "out"] {"files": {"in": "text"}, "env": {"X": "1"}, "stdin": "abc"}
+//     // @ends [1, "what it prints", "panic: why at main.coil:2:4", {"out": "text"}]
+//
+// It runs in an empty folder with those files, where a name that ends in `/` is a folder. The
+// last of `@ends` is what it leaves there.
+use cli::bench::{Folder, Ran, finished, finished_with, with_library};
+use io::file::read_text;
+use io::fs::create_dir;
+use io::fs::exists;
+use io::fs::is_dir;
+use io::fs::list_dir;
+use native::json::{Json, read_json};
+use string::to_bytes;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+/// What stands behind `start`: one value, or two.
+fn values(string line, string start) -> Vec<Json> {
+    let text = line.slice(start.len(), line.len()).unwrap_or("").replace_all("] {", "], {");
+    return match read_json(to_bytes("[" + text + "]")) {
+        Result::Ok(x) => x.list(),
+        Result::Err(e) => panic line + ": " + e,
+    };
+}
+
+fn named(Json record) -> Vec<(string, Json)> {
+    return match record {
+        Json::Record(x) => x,
+        default => [],
+    };
+}
+
+/// How the run `line` of the program `app` does not end as `ends` says, or nothing.
+fn differs(string app, string line, string ends, bool fifo) -> string {
+    let f = Folder::new("program");
+    let of = values(line, "// @run ");
+    let args: Vec<string> = [];
+    for a in of[0].list() {
+        args.push(a.text() ?? "");
+    }
+    let c = f.starts(app, args);
+    if fifo && !finished(f.starts("mkfifo", ["fifo"])).is_fine() {
+        return "no mkfifo";
+    }
+    let input = "";
+    if of.len() == 2 {
+        for (name, x) in named(of[1].get("files")) {
+            if name.ends_with("/") {
+                let _ = create_dir(f.at(name));
+            } else {
+                f.holds(name, x.text() ?? "");
+            }
+        }
+        for (name, x) in named(of[1].get("env")) {
+            c.env(name, x.text() ?? "");
+        }
+        input = of[1].get("stdin").text() ?? "";
+    }
+    let r = finished_with(c, input);
+    let want = values(ends, "// @ends ")[0].list();
+    let reason = want[2].text() ?? "";
+    let same = Option::Some(r.code) == want[0].number() &&
+               Option::Some(r.out.replace_all(f.path, ".")) == want[1].text() &&
+               (if reason == "" {
+        !r.err.contains("panic: ")
+    } else {
+        r.err.starts_with(reason + "\n")
+    });
+    if want.len() == 4 {
+        for (name, x) in named(want[3]) {
+            same = same &&
+                   (if name.ends_with("/") {
+                is_dir(f.at(name)).unwrap_or(false)
+            } else {
+                f.text(name) == x.text()
+            });
+        }
+    }
+    return if same {
+        ""
+    } else {
+        line + "\n" + ends + "\n" + r.told()
+    };
+}
+
+/// What is wrong with the programs at `level`.
+fn wrong(string level) -> string {
+    let out: Vec<string> = [];
+    let f = Folder::new("made");
+    let count = 0;
+    for file in list_dir("tests/cli/programs").unwrap_or(Vec::new()) {
+        let text = read_text("tests/cli/programs/" + file).unwrap_or("");
+        let lines = text.split("\n");
+        f.holds("main.coil", text);
+        let windows = target::os() == "windows";
+        if windows && (text.contains("// @needs unix") || text.contains("// @needs fifo")) {
+            continue;
+        }
+        let args = with_library(["package", level, "-A", "--allow-libc", "--allow-memory"]);
+        for a in ["--contracts", "all", "main.coil", "-o", "app"] {
+            args.push(a);
+        }
+        let made = f.ran(args);
+        if !made.is_fine() {
+            out.push(file + ": " + made.told());
+            continue;
+        }
+        for i in 0..lines.len() {
+            if lines[i].starts_with("// @run ") {
+                count += 1;
+                let said = differs(
+                    f.at("app"),
+                    lines[i],
+                    lines[i + 1],
+                    text.contains("// @needs fifo"),
+                );
+                if said != "" {
+                    out.push(file + " at " + level + ": " + said);
+                }
+            }
+        }
+    }
+    if count < 200 {
+        out.push("only " + count.show() + " runs");
+    }
+    return out.join("\n");
+}
+
+test("each ends as it says, not optimized") {
+    let said = wrong("-O0");
+    assert!(said == "", said);
+}
+
+test("each ends as it says, optimized") {
+    let said = wrong("-O2");
+    assert!(said == "", said);
+}
+
+/// `inner` between `depth` times `open` and `close`.
+fn nested(int depth, string open, string inner, string close) -> string {
+    return open.repeat(depth) + inner + close.repeat(depth);
+}
+
+test("brackets nested hundreds deep") {
+    let f = Folder::new("deep");
+    let lambda = "";
+    for i in 0..200 {
+        lambda += "fn (int x" + i.show() + ") => ";
+    }
+    f.holds(
+        "main.coil",
+        "use io::sync::println;\nfn main() {\n    let a = 1;\n    let _ = println(" +
+        nested(300, "(", "a", ")") + ".show());\n    let _ = println(" +
+        nested(300, "(a + ", "a", ")") + ".show());\n    let r = " + nested(100, "[", "a", "]") +
+        ";\n    let _ = println(r.len().show());\n    let _ = " + nested(200, "(", "a", ",)") +
+        ";\n    let _ = " + nested(200, "{x: ", "a", "}") + ";\n    let _ = " + lambda +
+        "x199;\n    let o: " + nested(300, "Option<", "int", ">") +
+        " = Option::None;\n    let _ = println(o.is_none().show());\n}\n",
+    );
+    let r = f.ran(with_library(["run", "main.coil"]));
+    assert!(r.code == 0 && r.out == "1\n301\n1\ntrue\n", r.told());
+}
+
+test("brackets past the parser's limit are a mistake") {
+    for (open, close) in [("(", ")"), ("[", "]")] {
+        let f = Folder::new("deeper");
+        f.holds(
+            "main.coil",
+            "fn main() {\n    let a = 1;\n    let r = " + nested(20000, open, "a", close) + ";\n}\n",
+        );
+        let r = f.ran(["run", "main.coil"]);
+        assert!(
+            r.code == 1 && r.err.contains("E0125") && r.err.contains("nested too deeply"),
+            r.told(),
+        );
+    }
+}
+
+test("chains of thousands of operators") {
+    let f = Folder::new("chain");
+    f.holds(
+        "main.coil",
+        "use io::sync::println;\nfn main() {\n    let a = 1;\n    let s = \"x\";\n    let _ = println((a" +
+        " + a".repeat(2999) + ").show());\n    let _ = println((s" + " + s".repeat(2999) +
+        ").len().show());\n    let _ = println((a == 1" + " && a == 1".repeat(2999) +
+        ").show());\n}\n",
+    );
+    let r = f.ran(with_library(["run", "main.coil"]));
+    assert!(r.code == 0 && r.out == "3000\n3000\ntrue\n", r.told());
+}
+
+test("the last position of a list takes the whole memory") {
+    let f = Folder::new("large");
+    f.holds(
+        "main.coil",
+        "fn main() {\n    let b: Vec<byte> = Vec::with_capacity(9223372036854775807);\n    b.push(1);\n}\n",
+    );
+    let r = f.ran(["run", "main.coil"]);
+    assert!(r.code != 0 && r.err.contains("out of memory"), r.told());
+}

@@ -415,7 +415,7 @@ memory natives (`st_service`).
 - `scripts/coil_runtime_parity.py`: packages programs and compares
   stdout, stderr, the exit status and the files left with the wasm
   engine's.
-  `tests/coil_runtime/programs/` is its own corpus: small programs, with the
+  `tests/cli/programs/` is its own corpus: small programs, with the
   arguments, files and environment of each run on `// @run` lines. With
   `--jit` it compares `coil FILE` against the package (cell `coil-runtime-jit`).
 - `harness coil-runtime` (opt-in CI, [test-runner.md](test-runner.md)): that

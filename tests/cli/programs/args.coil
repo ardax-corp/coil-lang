@@ -1,0 +1,17 @@
+// @run []
+// @ends [41, "", ""]
+use io::sync::println;
+use env::{args, exit};
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    let i = 1;
+    while i < a.len() {
+        let _ = println(a[i]);
+        i = i + 1;
+    }
+    exit(a.len() + 40);
+}

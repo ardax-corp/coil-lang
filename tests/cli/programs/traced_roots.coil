@@ -1,0 +1,153 @@
+// What only a suspended frame, a table or a closure holds stays while the
+// collector runs, and what nothing holds goes.
+// @run []
+// @ends [0, "499500 9900\nbounded\nword 39 of 4950\n500835\n1225\n", ""]
+use gc::heap_bytes;
+use io::sync::print;
+use string::format;
+use task::scope;
+use thread::{join, spawn};
+
+shared class Node {
+    pub value: int,
+    pub next: Option<Node>,
+}
+
+// Each round's vector and string go into a slot that a later round overwrites:
+// values that never left the loop would not be allocated at all in optimized
+// code, and `heap_bytes` below would not see them.
+#[inline(never)]
+fn garbage(int n) -> int {
+    let vecs: Vec<Vec<int>> = Vec::from([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
+    let words = Vec::from(["", "", "", ""]);
+    let sum = 0;
+    for i in 0..n {
+        let v = Vec::from([i, i + 1, i + 2]);
+        let s = format("%i-%i", i, v[1]);
+        sum += s.len() + v.len();
+        vecs[i % 4] = v;
+        words[i % 4] = s;
+    }
+    return sum + vecs[0].len() + words[0].len();
+}
+
+#[inline(never)]
+fn chain(int n) -> Node {
+    let head = new Node(0, Option::None);
+    for i in 1..n {
+        head = new Node(i, Option::Some(head));
+    }
+    return head;
+}
+
+fn total(Node n) -> int {
+    let t = n.value;
+    let at = n.next;
+    let more = true;
+    while more {
+        match at {
+            Option::Some(x) => {
+                t += x.value;
+                at = x.next;
+            },
+            Option::None => {
+                more = false;
+            },
+        }
+    }
+    return t;
+}
+
+gen fn words(int n) -> coroutine<string, unit, unit> {
+    let held = chain(100);
+    for i in 0..n {
+        let word = format("word %i", i);
+        yield word;
+        yield format("%s of %i", word, total(held));
+    }
+}
+
+fn main() {
+    let keep = chain(1000);
+    let table = Vec::new();
+    let before = heap_bytes();
+    for i in 0..100 {
+        let row = Vec::from([i, i]);
+        table.push(fn () use (row) {
+            row[0] + row[1]
+        });
+        let _ = garbage(2000);
+    }
+    let grown = heap_bytes() - before;
+    let sum = 0;
+    for f in table {
+        sum += f();
+    }
+    let _ = print(format("%i %i\n", total(keep), sum));
+    let _ = print(if grown < 32000000 {
+        "bounded\n"
+    } else {
+        "grew\n"
+    });
+
+    let last = "";
+    for w in words(40) {
+        let _ = garbage(2000);
+        last = w;
+    }
+    let _ = print(format("%s\n", last));
+
+    let r = scope(fn (task::Scope s) use (keep) {
+        let a = s.spawn(fn () use (keep) {
+            let mine = chain(50);
+            for _ in 0..40 {
+                let _ = garbage(1200);
+                task::yield_now();
+            }
+            total(mine) + total(keep)
+        });
+        let b = s.spawn(fn () {
+            let names = Vec::new();
+            for i in 0..40 {
+                names.push(format("n%i", i));
+                let _ = garbage(1200);
+                task::sleep(1);
+            }
+            let n = 0;
+            for x in names {
+                n += x.len();
+            }
+            n
+        });
+        let x = match a.join() {
+            Result::Ok(v) => v,
+            Result::Err(_) => -1,
+        };
+        let y = match b.join() {
+            Result::Ok(v) => v,
+            Result::Err(_) => -1,
+        };
+        x + y
+    });
+    match r {
+        Result::Ok(v) => {
+            let _ = print(format("%i\n", v));
+        },
+        Result::Err(_) => {
+            let _ = print("failed\n");
+        },
+    }
+
+    let sum = match spawn(fn () {
+        let mine = chain(50);
+        let _ = garbage(8000);
+        total(mine)
+    }) {
+        Result::Ok(h) => match join(h) {
+            Result::Ok(v) => v,
+            Result::Err(_) => -1,
+        },
+        Result::Err(_) => -2,
+    };
+    let _ = print(format("%i\n", sum));
+}

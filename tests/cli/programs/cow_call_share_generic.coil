@@ -1,0 +1,31 @@
+// @run []
+// @ends [0, "", ""]
+trait Pieces<P> {
+    fn pieces(P self, string s) -> Vec<string> {}
+}
+
+impl Pieces for string {
+    fn pieces(string self, string s) -> Vec<string> {
+        let v: Vec<string> = Vec::new();
+        v.push(s);
+        v.push(self);
+        return v;
+    }
+}
+
+fn split_with<P: Pieces>(P p, string s) -> Vec<string> {
+    return p.pieces(s + "!");
+}
+
+fn main() {
+    let n = 0;
+    let i = 0;
+    while i < 2000 {
+        let parts = split_with(" ", "a b");
+        n = n + parts.len();
+        i = i + 1;
+    }
+    if n != 2 * 2000 {
+        panic "wrong length";
+    }
+}

@@ -1,0 +1,32 @@
+// @run []
+// @ends [0, "", ""]
+class S {
+    pub a: Vec<int>,
+    pub b: Vec<int>,
+}
+
+class H {
+    pub s: S,
+    pub i: int,
+}
+
+impl H {
+    pub static fn wrap(S s, int i) -> H {
+        return new H(s, i);
+    }
+}
+
+fn main() {
+    let s = new S(Vec::new(), Vec::new());
+    s.a.push(1);
+    let t = 0;
+    let i = 0;
+    while i < 2000 {
+        let h = H::wrap(s, i);
+        t = t + h.s.a[0];
+        i = i + 1;
+    }
+    if t != 2000 {
+        panic "wrong sum";
+    }
+}

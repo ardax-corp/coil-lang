@@ -1,0 +1,16 @@
+// @run []
+// @ends [0, "6765", ""]
+use io::stdout;
+use io::sync::write_all;
+use string::{format, to_bytes};
+
+fn fib(int n) -> int {
+    if n <= 2 {
+        return 1;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    let _ = write_all(stdout(), to_bytes(format("%i", fib(20))));
+}

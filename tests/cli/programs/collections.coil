@@ -1,0 +1,21 @@
+// @run []
+// @ends [0, "1000 49 998001 c!\n", ""]
+use collections::map::HashMap;
+use io::sync::println;
+use string::format;
+use text::Searchable;
+
+fn main() {
+    let v: Vec<int> = Vec::new();
+    let i = 0;
+    while i < 1000 {
+        v.push(i * i);
+        i = i + 1;
+    }
+    let m: HashMap<string, int> = HashMap::new();
+    for x in v {
+        m.insert(format("k%i", x % 97), x);
+    }
+    let words = "a b c".split(" ");
+    let _ = println(format("%i %i %i %s", v.len(), m.len(), v[999], words[2] + "!"));
+}

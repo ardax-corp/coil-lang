@@ -1,0 +1,13 @@
+// @run []
+// @ends [1, "before\n", "panic: index out of bounds at main.coil:6:11"]
+use io::sync::println;
+
+fn get(Vec<int> v, int i) -> int {
+    return v[i];
+}
+
+fn main() {
+    let v: Vec<int> = [1, 2, 3];
+    let _ = println("before");
+    let _ = get(v, 7);
+}

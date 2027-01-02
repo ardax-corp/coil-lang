@@ -1,6 +1,7 @@
 # The compiler written in Coil (`self-hosted/`), without a Rust compiler: the
 # `edge` toolkit makes it, it makes itself, and the result runs the tests of
-# its packages and the corpus. What it made can be downloaded from the run.
+# its packages, the corpus and the tests that start `coil` (`tests/cli`). What
+# it made can be downloaded from the run.
 # It also makes itself for ARM Linux, Windows and macOS, where the same tests
 # run. macOS only with the label `ci:macos` or when this is started by hand
 # with `macos`, as in ci-extended.yml.
@@ -58,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [packages, corpus, corpus --wasm]
+        what: [packages, corpus, corpus --wasm, cli]
     steps:
       - uses: actions/checkout@v4
       - if: contains(matrix.what, '--wasm')

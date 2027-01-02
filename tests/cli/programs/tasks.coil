@@ -1,0 +1,138 @@
+// @run []
+// @ends [0, "sum 235\nx1\ny1\nx2\ny2\nr2 12\njoined panic: boom\nr3 panicked boom\ndeferred in cancelled\nr4 1\nslept 10\nslept 30\nr5 done\ntimed out\nr7 10\nr8 index out of bounds\nr9 9\n", ""]
+use io::sync::println;
+use string::format;
+use task::{scope, Scope, TaskError, sleep, yield_now, timeout, shield, channel, Channel};
+
+fn work(int n) -> int {
+    let i = 0;
+    let acc = 0;
+    while i < n {
+        acc = acc + i;
+        yield_now();
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn main() {
+    let r = scope(fn (Scope s) {
+        let a = s.spawn(fn () => work(10));
+        let b = s.spawn(fn () => work(20));
+        return a.join().unwrap_or(0) + b.join().unwrap_or(0);
+    });
+    println(format("sum %i", r.unwrap_or(-1)));
+    // interleaving
+    let r2 = scope(fn (Scope s) {
+        let x = s.spawn(fn () {
+            println("x1");
+            yield_now();
+            println("x2");
+            return 1;
+        });
+        let y = s.spawn(fn () {
+            println("y1");
+            yield_now();
+            println("y2");
+            return 2;
+        });
+        return x.join().unwrap_or(0) * 10 + y.join().unwrap_or(0);
+    });
+    println(format("r2 %i", r2.unwrap_or(-1)));
+    // panic in a task
+    let r3 = scope(fn (Scope s) {
+        let p = s.spawn(fn () {
+            panic "boom";
+            return 1;
+        });
+        return match p.join() {
+            Result::Ok(v) => v,
+            Result::Err(TaskError::Panicked(m)) => {
+                println(format("joined panic: %s", m));
+                -1
+            },
+            default => -2,
+        };
+    });
+    match r3 {
+        Result::Ok(v) => println(format("r3 ok %i", v)),
+        Result::Err(TaskError::Panicked(m)) => println(format("r3 panicked %s", m)),
+        default => println("r3 other"),
+    }
+    // cancel
+    let r4 = scope(fn (Scope s) {
+        let t = s.spawn(fn () {
+            defer {
+                println("deferred in cancelled");
+            }
+            sleep(1000);
+            return 5;
+        });
+        yield_now();
+        t.cancel();
+        return match t.join() {
+            Result::Err(TaskError::Cancelled) => 1,
+            default => 0,
+        };
+    });
+    println(format("r4 %i", r4.unwrap_or(-1)));
+    // sleep ordering
+    let r5 = scope(fn (Scope s) {
+        let a = s.spawn(fn () {
+            sleep(30);
+            println("slept 30");
+            return 0;
+        });
+        let b = s.spawn(fn () {
+            sleep(10);
+            println("slept 10");
+            return 0;
+        });
+        return 0;
+    });
+    println("r5 done");
+    // timeout
+    let r6 = timeout(20, fn () {
+        sleep(500);
+        return 1;
+    });
+    match r6 {
+        Result::Err(TaskError::TimedOut) => println("timed out"),
+        default => println("no timeout"),
+    }
+    // channel
+    let r7 = scope(fn (Scope s) {
+        let ch: Channel<int> = channel(2);
+        let p = s.spawn(fn () use (ch) {
+            let i = 0;
+            while i < 5 {
+                let _ = ch.send(i);
+                i = i + 1;
+            }
+            return 0;
+        });
+        let total = 0;
+        let k = 0;
+        while k < 5 {
+            total = total + ch.recv().unwrap_or(0);
+            k = k + 1;
+        }
+        return total;
+    });
+    println(format("r7 %i", r7.unwrap_or(-1)));
+    // index panic message
+    let r8 = scope(fn (Scope s) {
+        let t = s.spawn(fn () {
+            let v = [1, 2, 3];
+            let j = 5;
+            return v[j];
+        });
+        return 0;
+    });
+    match r8 {
+        Result::Err(TaskError::Panicked(m)) => println(format("r8 %s", m)),
+        default => println("r8 other"),
+    }
+    let r9 = shield(fn () => 9);
+    println(format("r9 %i", r9));
+}

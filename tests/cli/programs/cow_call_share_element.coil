@@ -1,0 +1,19 @@
+// @run []
+// @ends [0, "", ""]
+fn add(Vec<int> vs) -> Vec<int> {
+    vs.push(1);
+    return vs;
+}
+
+fn main() {
+    let a: Vec<Vec<int>> = [Vec::new(), Vec::new()];
+    let i = 0;
+    let k = 1;
+    while i < 2000 {
+        a[k] = add(a[k]);
+        i = i + 1;
+    }
+    if a[1].len() != 2000 || a[0].len() != 0 {
+        panic "wrong length";
+    }
+}

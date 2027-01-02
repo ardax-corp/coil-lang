@@ -1,0 +1,30 @@
+// @run []
+// @ends [1, "dropped 1\n", "panic: drop failed at main.coil:12:12"]
+use io::sync::println;
+
+class Res {
+    pub n: int,
+}
+
+impl Res {
+    fn drop() {
+        if self.n == 2 {
+            panic "drop failed";
+        }
+        let _ = println("dropped " + self.n.show());
+    }
+}
+
+fn make(int n) {
+    let _ = new Res(n);
+}
+
+fn main() {
+    defer {
+        let _ = println("main defer");
+    }
+    make(1);
+    make(2);
+    make(3);
+    let _ = println("after");
+}

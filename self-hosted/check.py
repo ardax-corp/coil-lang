@@ -56,8 +56,10 @@ def packages(coil, roots):
 
 def cli(coil, stdlib, paths):
     """Whether the tests pass that start `coil` as someone in a shell does."""
-    run = subprocess.run([coil, "test", "--allow-exec", "--allow-read", "--allow-write", "--allow-env",
-                          "--root", "tests/cli/src", "--root", stdlib / "src", *paths],
+    run = subprocess.run([coil, "test", "--allow-exec", "--allow-read", "--allow-write", "--allow-env", "--allow-net",
+                          "--root", "tests/cli/src", "--root", stdlib / "src",
+                          # Tests that read JSON use `native::json`.
+                          "--root", HERE / "native/src", "--root", HERE / "syntax/src", *paths],
                          cwd=REPO, env={**os.environ, "COIL": str(coil), "COIL_STDLIB": str(stdlib / "src")})
     return run.returncode == 0
 

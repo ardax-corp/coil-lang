@@ -1,0 +1,24 @@
+// @run [] {"env": {"APP_DIR": "a/π b/c"}}
+// @ends [0, "", "", {"a/": "", "a/π b/": "", "a/π b/c/": ""}]
+// @run [] {"files": {"a/": ""}, "env": {"APP_DIR": "a"}}
+// @ends [0, "", ""]
+// @run [] {"files": {"a": ""}, "env": {"APP_DIR": "a/b"}}
+// @ends [1, "", ""]
+// @run []
+// @ends [0, "", ""]
+use io::fs::{create_dir_all, exists};
+use env::{var, exit};
+
+fn ok_dir(string p) -> bool {
+    return match create_dir_all(p) {
+        Result::Ok(_) => true,
+        Result::Err(_) => exists(p).ok() ?? false,
+    };
+}
+
+fn main() {
+    if ok_dir(var("APP_DIR").ok() ?? "") {
+        exit(0);
+    }
+    exit(1);
+}
