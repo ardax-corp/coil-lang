@@ -267,17 +267,31 @@ fn registered(Module m, Item item, Class c, Vec<string> names) -> Result<string,
             "allocator `" + c.name.text + "` needs an impl of `mem::Strategy` in its module",
         );
     }
-    let taken = is_own(key) || is_own(c.name.text);
-    for x in OWN {
-        taken = taken || x[1] == key;
-    }
-    if taken {
-        return Result::Err("allocator name `" + key + "` is reserved for a built-in strategy");
+    if is_reserved(key, c.name.text) {
+        return Result::Err(reserved(key));
     }
     if has(names, key) {
-        return Result::Err("duplicate allocator name `" + key + "` in this program");
+        return Result::Err(twice(key));
     }
     return Result::Ok(key);
+}
+
+/// Whether the key or the class `name` is that of a strategy of the compiler.
+fn is_reserved(string key, string name) -> bool {
+    for x in OWN {
+        if x[0] == key || x[1] == key || x[0] == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn reserved(string key) -> string {
+    return "allocator name `" + key + "` is reserved for a built-in strategy";
+}
+
+fn twice(string key) -> string {
+    return "duplicate allocator name `" + key + "` in this program";
 }
 
 /// Whether `x` is an impl of `mem::Strategy`, which the module has to import.

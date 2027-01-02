@@ -2,7 +2,11 @@
 // command line says (`docs/internals/memory.md`).
 use collections::map::HashMap;
 use compiler::grants::Permits;
+use compiler::strategy::capable;
 use compiler::strategy::constant;
+use compiler::strategy::is_reserved;
+use compiler::strategy::reserved;
+use compiler::strategy::twice;
 use string::slice_bytes;
 use syntax::ast::AttrArg;
 use syntax::ast::AttrValue;
@@ -139,6 +143,8 @@ class Registered {
     /// `a/b`, "" for the program's file.
     pub module: string,
     pub code: int,
+    /// What is wrong with it, or "".
+    pub wrong: string,
     pub source: string,
     /// What registers it.
     pub mark: Attribute,
@@ -241,8 +247,12 @@ fn choose(
         } {
             continue;
         }
-        if name != "" && (r.code < 0 || !may.raw_memory(r.module.replace_all("/", "::"))) {
+        if name != "" &&
+           (r.code < 0 || r.wrong != "" || !may.raw_memory(r.module.replace_all("/", "::"))) {
             return Result::Ok(written);
+        }
+        if r.wrong != "" {
+            return Result::Err(r.wrong);
         }
         if r.code < 0 {
             return Result::Err("the runtime has no strategy like `" + path + "`");
@@ -382,59 +392,91 @@ fn registered(string source, string -> Option<string> find) -> Vec<Registered> {
     while k < paths.len() {
         let items = parse(texts[k]).tree.items;
         for item in items {
-            match item.kind {
-                ItemKind::Class(c) => {
-                    for a in item.attrs {
-                        if a.name.text != "memory_strategy" || a.args.len() != 1 {
-                            continue;
-                        }
-                        if let AttrValue::Name(key) = a.args[0].value {
-                            out.push(
-                                new Registered(
-                                    key,
-                                    c.name.text,
-                                    paths[k],
-                                    policy(items, c.name.text),
-                                    texts[k],
-                                    a,
-                                ),
-                            );
-                        }
+            if let ItemKind::Class(c) = item.kind {
+                for a in item.attrs {
+                    if a.name.text != "memory_strategy" || a.args.len() != 1 {
+                        continue;
                     }
-                },
-                ItemKind::Use(u) => {
-                    let prefix: Vec<string> = [];
-                    for p in u.prefix {
-                        prefix.push(p.text);
-                    }
-                    let to: Vec<string> = [prefix.join("/")];
-                    for n in u.names {
-                        let parts = prefix;
-                        for p in n.path.segments {
-                            parts.push(p.text);
+                    if let AttrValue::Name(key) = a.args[0].value {
+                        let wrong = mistake(items, key, c.name.text);
+                        for i in 0..out.len() {
+                            if out[i].key == key {
+                                wrong = twice(key);
+                                out[i].wrong = wrong;
+                            }
                         }
-                        // Of a module, or of a name in one.
-                        to.push(parts.join("/"));
-                        parts.pop();
-                        to.push(parts.join("/"));
+                        out.push(
+                            new Registered(
+                                key,
+                                c.name.text,
+                                paths[k],
+                                policy(items, c.name.text),
+                                wrong,
+                                texts[k],
+                                a,
+                            ),
+                        );
                     }
-                    for path in to {
-                        if path == "" || seen.contains(path) {
-                            continue;
-                        }
-                        seen.insert(path, true);
-                        if let Option::Some(text) = find(path) {
-                            paths.push(path);
-                            texts.push(text);
-                        }
-                    }
-                },
-                default => {},
+                }
+            }
+            for path in named_by(item) {
+                if path == "" || seen.contains(path) {
+                    continue;
+                }
+                seen.insert(path, true);
+                if let Option::Some(text) = find(path) {
+                    paths.push(path);
+                    texts.push(text);
+                }
             }
         }
         k += 1;
     }
     return out;
+}
+
+/// The modules that `item` may bring, `a/b`.
+fn named_by(Item item) -> Vec<string> {
+    let out: Vec<string> = [];
+    match item.kind {
+        ItemKind::Mod(name) => out.push(name.text),
+        ItemKind::Use(u) => {
+            let prefix: Vec<string> = [];
+            for p in u.prefix {
+                prefix.push(p.text);
+            }
+            out.push(prefix.join("/"));
+            for n in u.names {
+                let parts = prefix;
+                for p in n.path.segments {
+                    parts.push(p.text);
+                }
+                // Of a module, or of a name in one.
+                out.push(parts.join("/"));
+                parts.pop();
+                out.push(parts.join("/"));
+            }
+        },
+        default => {},
+    }
+    return out;
+}
+
+/// What is wrong with the strategy `key` of these items, the class `class`, or "".
+fn mistake(Vec<Item> items, string key, string class) -> string {
+    if is_reserved(key, class) {
+        return reserved(key);
+    }
+    for item in items {
+        if let ItemKind::Impl(x) = item.kind {
+            if x.of.is_some() && is_of(x, class) {
+                if let Result::Err(why) = capable(x) {
+                    return why;
+                }
+            }
+        }
+    }
+    return "";
 }
 
 /// The strategy that does what the impl of `Strategy` for `class` says, or -1.
