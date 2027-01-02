@@ -1,0 +1,136 @@
+// A small array of numbers that stays in its function, read and written at places that are not
+// known: each round of a loop has its own, and a second name of one is a copy.
+use string::to_bytes;
+use task::{Scope, TaskError, scope};
+use tests::assert;
+
+fn picked(int n) -> int {
+    let s = 0;
+    for i in 0..n {
+        let xs = [i, i + 1, i + 2];
+        s += xs[i % 3];
+    }
+    return s;
+}
+
+fn written(int n) -> int {
+    let s = 0;
+    for i in 0..n {
+        let xs = [0, 0, 0, 0];
+        xs[i % 4] = i;
+        xs[(i + 1) % 4] += 1;
+        s += xs[0] + xs[i % 4] * 10 + xs.len();
+    }
+    return s;
+}
+
+test("an array made in each round") {
+    assert!(picked(9) == 36 + 3 * 3);
+    assert!(picked(0) == 0);
+    assert!(written(5) == 4 + 14 + 24 + 35 + 48);
+}
+
+fn histogram(string s) -> int {
+    let n = [0, 0, 0, 0, 0, 0, 0, 0];
+    for c in to_bytes(s) {
+        n[c as int & 7] += 1;
+    }
+    let most = 0;
+    for i in 0..n.len() {
+        if n[i] > n[most] {
+            most = i;
+        }
+    }
+    return most * 100 + n[most];
+}
+
+test("an array written in a loop") {
+    assert!(histogram("abcaac") == 103);
+    assert!(histogram("") == 0);
+}
+
+fn floats(int i, float x) -> float {
+    let a = [0.5, x, 2.5];
+    a[i] = a[i] * 2.0;
+    let on = [true, false, x > 1.0];
+    if on[i] {
+        return a[i] + a[2];
+    }
+    return a[0];
+}
+
+test("floats and bools") {
+    assert!(floats(0, 3.0) == 3.5);
+    assert!(floats(1, 3.0) == 0.5);
+    assert!(floats(2, 3.0) == 10.0);
+    assert!(floats(2, 1.0) == 0.5);
+}
+
+fn two_names(int i) -> int {
+    let a = [1, 2, 3];
+    let b = a;
+    b[i] = 10;
+    a[2] = 7;
+    return (a[0] + a[1] + a[2]) * 100 + b[0] + b[1] + b[2];
+}
+
+test("a second name is a copy") {
+    assert!(two_names(0) == 1015);
+    assert!(two_names(2) == 1013);
+}
+
+fn swapped(int n) -> int {
+    let a = [1, 2];
+    let b = [3, 4];
+    for i in 0..n {
+        let t = a;
+        a = b;
+        b = t;
+        a[i % 2] += 1;
+    }
+    return a[0] * 1000 + a[1] * 100 + b[0] * 10 + b[1];
+}
+
+test("arrays that change places") {
+    assert!(swapped(0) == 1234);
+    assert!(swapped(1) == 4412);
+    assert!(swapped(2) == 1344);
+}
+
+fn outside(int i, int n) -> int {
+    let a = [n, n + 1];
+    a[i] = 5;
+    return a[0] + a[1];
+}
+
+fn message(int i) -> string {
+    let r = scope(fn (Scope s) use (i) {
+        let _ = s.spawn(fn () use (i) => outside(i, 3));
+        0
+    });
+    return match r {
+        Ok(_) => "ok",
+        Err(TaskError::Panicked(m)) => m,
+        Err(_) => "other",
+    };
+}
+
+test("past its end or before its start") {
+    assert!(outside(1, 3) == 8);
+    assert!(message(0) == "ok");
+    assert!(message(2) == "index out of bounds");
+    assert!(message(-1) == "index out of bounds");
+}
+
+// Each call of itself has its own.
+fn nested(int n) -> int {
+    let a = [n, 0, 1];
+    if n > 0 {
+        a[n % 3] += nested(n - 1);
+    }
+    return a[0] + a[1] + a[2];
+}
+
+test("a function that calls itself") {
+    assert!(nested(3) == 3 + 1 + (2 + 1 + (1 + 1 + 1)));
+}

@@ -1,0 +1,94 @@
+// An object that stays in its function, whose array or object is written in place, shared with
+// something else, or given on.
+use tests::assert;
+use string::format;
+
+class Hist {
+    pub counts: Vec<int>,
+    pub total: int,
+}
+
+impl Hist {
+    pub fn add(int k) {
+        self.counts[k] = self.counts[k] + 1;
+        self.total += 1;
+    }
+}
+
+fn zeros(int n) -> Vec<int> {
+    let out: Vec<int> = [];
+    for _ in 0..n {
+        out.push(0);
+    }
+    return out;
+}
+
+#[inline(never)]
+fn filled(Vec<int> start, int n) -> int {
+    let h = new Hist(start, 0);
+    for i in 0..n {
+        h.add(i * 31 & 7);
+    }
+    return h.total * 100 + h.counts[7];
+}
+
+test("an array that the caller keeps") {
+    let z = zeros(8);
+    assert!(filled(z, 64) == 6408);
+    assert!(filled(z, 8) == 801);
+    for x in z {
+        assert!(x == 0);
+    }
+}
+
+#[inline(never)]
+fn taken_out(int n) -> Vec<int> {
+    let h = new Hist(zeros(4), 0);
+    let before = h.counts;
+    for i in 0..n {
+        h.add(i & 3);
+        if i == 5 {
+            before = h.counts;
+        }
+    }
+    before.push(h.total);
+    before.push(h.counts[0]);
+    return before;
+}
+
+test("the array as it was, and as it is") {
+    let v = taken_out(3);
+    assert!(v.len() == 6 && v[0] == 0 && v[4] == 3 && v[5] == 1);
+    v = taken_out(12);
+    assert!(v[0] == 2 && v[1] == 2 && v[2] == 1 && v[3] == 1 && v[4] == 12 && v[5] == 3);
+}
+
+class Inner {
+    pub at: int,
+    pub name: string,
+}
+
+class Outer {
+    pub inner: Inner,
+    pub other: Inner,
+}
+
+#[inline(never)]
+fn nested(Inner a, int n) -> string {
+    let o = new Outer(a, a);
+    for i in 0..n {
+        o.inner.at += i;
+        if i == 2 {
+            o.other = o.inner;
+            o.other.name += "x";
+        }
+    }
+    return format("%i%s %i%s %i%s", o.inner.at, o.inner.name, o.other.at, o.other.name, a.at, a.name);
+}
+
+test("objects in an object") {
+    let a = new Inner(10, "a");
+    assert!(nested(a, 0) == "10a 10a 10a");
+    assert!(nested(a, 5) == "20a 13ax 10a");
+    assert!(a.at == 10 && a.name == "a");
+}

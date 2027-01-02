@@ -72,3 +72,29 @@ test("a two-word (int, float) compares its float word by IEEE") {
     assert!(!(v[0] == t));
     assert!(v[1] == (1, 0.0));
 }
+
+enum Shape {
+    Empty,
+    Dot(int, float),
+    Line((float, float), string),
+}
+
+test("an enum with several payloads compares its floats by IEEE (#3869)") {
+    let n = nan();
+    assert!(Shape::Dot(1, 0.0) == Shape::Dot(1, -0.0));
+    assert!(Shape::Dot(1, n) != Shape::Dot(1, n));
+    assert!(Shape::Dot(1, 2.5) == Shape::Dot(1, 2.5));
+    assert!(Shape::Dot(1, 0.0) != Shape::Empty);
+    assert!(Shape::Line((0.0, 1.0), "a") == Shape::Line((-0.0, 1.0), "a"));
+    assert!(Shape::Line((n, 1.0), "a") != Shape::Line((n, 1.0), "a"));
+    let s = Shape::Dot(2, n);
+    assert!(s != s);
+}
+
+test("a tuple in a tuple compares its floats by IEEE (#3869)") {
+    let n = nan();
+    assert!((1, (1, 0.0)) == (1, (1, -0.0)));
+    assert!((1, (1, n)) != (1, (1, n)));
+    assert!((1, (2, (3.0, 0.0))) == (1, (2, (3.0, -0.0))));
+    assert!((1, (2, (3.0, n))) != (1, (2, (3.0, n))));
+}

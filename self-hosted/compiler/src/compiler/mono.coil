@@ -88,6 +88,14 @@ const DEEPEST: int = 16;
 
 const LONGEST: int = 20000;
 
+/// Whether `at` makes a case without payload, which only the case is compared of.
+fn is_bare_case(Body b, int at) -> bool {
+    return match b.exprs[at].kind {
+        Kind::Make(_, args) => args.len() == 0,
+        default => false,
+    };
+}
+
 /// How often a function calls itself with a deeper type before that is taken for a
 /// type that grows with each call.
 const GROWS: int = 6;
@@ -1880,7 +1888,9 @@ impl Mono {
         if ty == Ty::Unit {
             return Kind::Block(words, Option::Some(add(b, at, Ty::Bool, Kind::Bool(true))));
         }
-        if !self.has_own(ty, Vec::new()) && !is_beyond(ty, self.out.enums) {
+        if is_bare_case(b, words[0]) ||
+           is_bare_case(b, words[1]) ||
+           !self.has_own(ty, Vec::new()) && !is_beyond(ty, self.out.enums) {
             return Kind::Bin(Bin::Eq, words[0], words[1]);
         }
         if let Option::Some(items) = self.items(ty) {

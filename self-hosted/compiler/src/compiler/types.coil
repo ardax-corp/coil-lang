@@ -1297,15 +1297,17 @@ fn has_changing(Ty t, Vec<ClassDef> classes, Vec<EnumDef> enums) -> bool {
     return false;
 }
 
-/// Whether `==` of two values is more than the runtime does: where a `Vec` has
-/// floats, which it compares by their bits, by which -0.0 is not 0.0.
+/// Whether `==` of two values is more than the lowering and the runtime do: where an
+/// object has floats. The runtime compares those by their bits, by which -0.0 is not
+/// 0.0 and NaN is NaN.
 fn is_beyond(Ty t, Vec<EnumDef> enums) -> bool {
-    // With whether each is inside of an element.
+    // With whether each is in an object.
     let left: Vec<(Ty, bool)> = [(t, false)];
     let seen: HashMap<int, bool> = HashMap::new();
     let at = 0;
     while at < left.len() {
-        let (of, inside) = left[at];
+        let (ty, inside) = left[at];
+        let of = lowered(ty);
         at += 1;
         match of {
             Ty::Float => {
@@ -1337,9 +1339,15 @@ fn is_beyond(Ty t, Vec<EnumDef> enums) -> bool {
             },
             default => {},
         }
+        let words = if is_tuple(of) {
+            !has_unit(of) && leaves(of).len() <= MOST_WORDS
+        } else {
+            is_pair(of, enums)
+        };
         for c in cases(of, enums).unwrap_or(Vec::new()) {
             for p in c.payload {
-                left.push((p, inside));
+                // Of a pair only a number is in no object.
+                left.push((p, inside || !words || !is_tuple(of) && !is_float(p)));
             }
         }
     }

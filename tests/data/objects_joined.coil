@@ -1,0 +1,107 @@
+// A name that is one of several objects of numbers, by a loop or a branch, has the words of the
+// one it is.
+use tests::assert;
+
+class Body {
+    pub x: int,
+    pub v: float,
+    pub on: bool,
+}
+
+fn step(Body b, int i) -> Body {
+    return new Body(b.x + i, b.v / 2.0, !b.on);
+}
+
+fn run(int n) -> Body {
+    let b = new Body(1, 64.0, false);
+    for i in 0..n {
+        b = step(b, i);
+    }
+    return b;
+}
+
+test("one made in each round of the one before") {
+    let b = run(5);
+    assert!(b.x == 11 && b.v == 2.0 && b.on);
+    assert!(run(0).x == 1);
+}
+
+fn two_before(int n) -> int {
+    let a = (0, 1);
+    let b = (1, 1);
+    for _ in 0..n {
+        let c = (b[0], a[1] + b[1]);
+        a = b;
+        b = c;
+    }
+    return a[0] * 10000 + a[1] * 100 + b[1];
+}
+
+test("two that change places") {
+    assert!(two_before(0) == 101);
+    assert!(two_before(1) == 10102);
+    assert!(two_before(6) == 11321);
+}
+
+fn either(int i) -> int {
+    let p = if i % 2 == 0 {
+        new Body(i, 1.5, true)
+    } else {
+        new Body(-i, 2.5, false)
+    };
+    let q = p;
+    q.x += 100;
+    return p.x * 1000 + q.x + p.v as int;
+}
+
+test("one of two, whose second name is written to") {
+    assert!(either(4) == 4000 + 104 + 1);
+    assert!(either(3) == -3000 + 97 + 2);
+}
+
+#[inline(never)]
+fn push(Body b, int by) -> int {
+    b.x += by;
+    b.on = b.x % 2 == 0;
+    return b.x / 2;
+}
+
+fn kept(int n) -> int {
+    let b = new Body(1, 1.0, false);
+    let sum = 0;
+    for i in 0..n {
+        let old = b;
+        b.v += 1.0;
+        sum += push(b, i) + old.x * 100;
+        if b.on {
+            b = new Body(old.x + 1, b.v, false);
+        }
+        sum += old.v as int;
+    }
+    return sum * 1000 + b.x * 10 + b.v as int;
+}
+
+// The same with numbers alone.
+fn kept_by_hand(int n) -> int {
+    let x = 1;
+    let v = 1;
+    let sum = 0;
+    for i in 0..n {
+        let old = x;
+        let old_v = v;
+        v += 1;
+        x += i;
+        sum += x / 2 + old * 100;
+        if x % 2 == 0 {
+            x = old + 1;
+        }
+        sum += old_v;
+    }
+    return sum * 1000 + x * 10 + v;
+}
+
+test("one that is written to while the one before it is kept") {
+    for n in [0, 1, 2, 3, 7, 20] {
+        assert!(kept(n) == kept_by_hand(n));
+    }
+}
