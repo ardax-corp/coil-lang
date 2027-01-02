@@ -53,6 +53,14 @@ class Mixed {
     pub heap: int,
 }
 
+/// The function that does the same as another one and owns what it gets, which a call with
+/// nothing left to do after it hands over.
+class Heir {
+    pub label: int,
+    /// For each word it takes, whether that stays its caller's: it writes there for it.
+    pub lent: Vec<bool>,
+}
+
 /// Puts the counts into `blocks`, which are those of `s` with their values
 /// replaced by what they are the same as.
 /// `read`: words like those of `mixed`, as a local was read. Those that are not
@@ -65,7 +73,9 @@ class Mixed {
 /// `exposed`: those loaded from an object that a `drop` may change, which can run
 /// wherever an object goes. `drops`: there are any.
 /// `gives`: the result holds an object, whose count it takes along.
-/// `owns`: its parameters are its own, as those of a generator are.
+/// `owns`: its parameters are its own, as those of a generator are, but the ones in `lent`.
+/// `heirs`: what may take the place of a function in a call that is the last thing done.
+/// `hands`: it does where there is nothing to let go of too.
 /// `unwinds`: this is what runs the `defer`s of another function when a panic
 /// passes that.
 fn count(
@@ -83,6 +93,9 @@ fn count(
     bool gives,
     bool unwinds,
     bool owns,
+    HashMap<int, bool> lent,
+    HashMap<int, Heir> heirs,
+    bool hands,
 ) -> Func {
     let c = new Counter(
         s,
@@ -113,6 +126,9 @@ fn count(
         drops,
         false,
         owns,
+        lent,
+        heirs,
+        hands,
     );
     for v in exposed.keys() {
         c.exposed.insert(s.actual(v), true);
@@ -218,6 +234,9 @@ class Counter {
     /// that is not to keep it longer.
     pub keeps: bool,
     pub owns: bool,
+    pub lent: HashMap<int, bool>,
+    pub heirs: HashMap<int, Heir>,
+    pub hands: bool,
 }
 
 /// Owned roots by their numbers, a bit for each.
@@ -1032,7 +1051,8 @@ impl Counter {
             if self.roots[v] == v {
                 if self.phi_args(v).len() > 0 {
                     phis.push(v);
-                } else if (self.ops[v].is_some() || self.owns) && !self.is_lent_home(v) {
+                } else if (self.ops[v].is_some() || self.owns && !self.lent.contains(v)) &&
+                          !self.is_lent_home(v) {
                     self.owned[v] = v;
                 }
             }
@@ -1230,6 +1250,7 @@ impl Counter {
         let found = self.nothing();
         let read: Vec<int> = [];
         for b in self.blocks {
+            let handed = self.heir(b.id).is_some();
             let live = self.at_end(b.id);
             if let Option::Some(t) = b.term {
                 for v in t.uses() {
@@ -1244,15 +1265,120 @@ impl Counter {
                     break;
                 }
                 self.pass(live, x, read);
-                if may_panic(x.op) {
+                // What a call takes over is no longer here as it runs.
+                if may_panic(x.op) && !handed {
                     found.add(live);
                 }
+                handed = false;
             }
         }
         for r in self.roots_in(found) {
             // Those of the `defer`s come first.
             self.homes.insert(r, self.ssa.func.homes.len() + self.homes.len());
         }
+    }
+
+    /// What takes the place of the function that the last operation of block `b` calls: the
+    /// call is the last thing done, and something would have to be let go of after it.
+    fn heir(int b) -> Option<Heir> {
+        let insts = self.blocks[b].insts;
+        if self.heirs.len() == 0 || insts.len() == 0 {
+            return Option::None;
+        }
+        let x = insts[insts.len() - 1];
+        if let Op::Call { hi, more, target, args } = x.op {
+            let heir = self.heirs.get(target)?;
+            let ends = Term::Return { lo: Option::Some(x.dest), hi: hi, more: more };
+            if self.blocks[b].term != Option::Some(ends) {
+                return Option::None;
+            }
+            let any = self.hands;
+            for k in 0..args.len() {
+                if self.owner(args[k]) >= 0 {
+                    if heir.lent[k] {
+                        return Option::None;
+                    }
+                    any = true;
+                }
+            }
+            return if any {
+                Option::Some(heir)
+            } else {
+                Option::None
+            };
+        }
+        return Option::None;
+    }
+
+    /// The call `op` of what `heir` takes the place of. `first` gets what is done before it:
+    /// each object it gets has an owner for it, and what else dies here is let go of.
+    fn hand_over(Op op, Heir heir, Live live, Vec<Inst> first) -> Op {
+        return match op {
+            Op::Call {
+                hi,
+                more,
+                target: _,
+                args,
+            } => {
+                let to = args;
+                let gone: Vec<int> = [];
+                for k in 0..args.len() {
+                    let r = self.root(args[k]);
+                    if r < 0 || heir.lent[k] {
+                        continue;
+                    }
+                    let dies = self.owned[r] >= 0 && !live.contains(self.number[r]);
+                    let named = self.named(args[k]);
+                    if dies && named == r {
+                        live.insert(self.number[r]);
+                        add(first, self.leave(r));
+                        continue;
+                    }
+                    if dies && !holds(gone, r) {
+                        gone.push(r);
+                    }
+                    let more = self.again_of(args[k], named);
+                    add(first, more.insts);
+                    to[k] = more.value;
+                }
+                for r in gone {
+                    if !live.contains(self.number[r]) {
+                        live.insert(self.number[r]);
+                        first.push(self.dec(r));
+                    }
+                }
+                self.ssa.func.tail_targets.push(heir.label);
+                Op::Call { hi: hi, more: more, target: heir.label, args: to }
+            },
+            default => op,
+        };
+    }
+
+    /// The word that `v` is the same as: what it was before it was written another way.
+    fn named(int v) -> int {
+        return match self.ops[v] {
+            Option::Some(op) => match op {
+                Op::Cast { kind, to: _, src } => if kind == CastKind::Word &&
+                                                    !self.is_step(src) &&
+                                                    !self.is_sent(src) {
+                    self.named(src)
+                } else {
+                    v
+                },
+                Op::Bin {
+                    op: o,
+                    ty: _,
+                    lhs,
+                    rhs: _,
+                } => if o == BinOp::Xor && !self.is_step(lhs) {
+                    self.named(lhs)
+                } else {
+                    v
+                },
+                default => v,
+            },
+            Option::None => v,
+        };
     }
 
     /// Puts `v` into its home, if it has one.
@@ -1466,6 +1592,7 @@ impl Counter {
     fn block(int b, Live live) {
         // From the end; `out` is the other way round.
         let out: Vec<Inst> = [];
+        let heir = self.heir(b);
         if let Option::Some(t) = self.blocks[b].term {
             if let Term::Return { lo: _, hi, more: _ } = t {
                 let words: Vec<int> = [];
@@ -1517,6 +1644,11 @@ impl Counter {
                 used = reads(x.op);
             }
             let first: Vec<Inst> = [];
+            if let Option::Some(h) = heir {
+                x = new Inst(x.dest, self.hand_over(x.op, h, live, first));
+                first = turned(first);
+                heir = Option::None;
+            }
             let list = kept(x.op);
             let given = 0;
             if list.len() > 0 {
@@ -1671,13 +1803,18 @@ impl Counter {
 
     /// One more owner of the object that `v` names.
     fn again(int v) -> Owner {
-        let out = self.marked(v);
+        return self.again_of(v, self.root(v));
+    }
+
+    /// The same for `v`, which is made of the word `r`.
+    fn again_of(int v, int r) -> Owner {
+        let out = self.marked_of(v, r);
         out
             .insts
             .push(
                 new Inst(
                     self.ssa.value(Ty::Bool),
-                    Op::RcInc { src: out.value, guard: self.guard(self.root(v)) },
+                    Op::RcInc { src: out.value, guard: self.guard(r) },
                 ),
             );
         return out;
@@ -1687,8 +1824,11 @@ impl Counter {
     /// looks at its count. The second owner gets what the mark gives: the runtime
     /// copies an object that a `mut` borrow of a caller still writes.
     fn marked(int v) -> Owner {
+        return self.marked_of(v, self.root(v));
+    }
+
+    fn marked_of(int v, int r) -> Owner {
         let out: Vec<Inst> = [];
-        let r = self.root(v);
         if !self.classes.contains(r) {
             return new Owner(out, v);
         }

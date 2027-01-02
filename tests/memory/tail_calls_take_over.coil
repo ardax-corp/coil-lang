@@ -1,0 +1,279 @@
+// @skip memory-arena checks that counts give memory back; an Arena program frees at heap end
+// @skip memory-gc checks that counts give memory back at once; a MarkSweep program frees at a collection, and a stale stack word may keep an object
+// @skip wasm-codegen recurses deeper than a wasm package's stack
+// A call that takes the place of its caller's frame takes over the objects too that only
+// the caller had: nothing could let go of them after it. Each is let go of once, however
+// deep the chain is, and however it ends.
+use tests::assert;
+use gc::heap_bytes;
+use string::format;
+use task::{Scope, TaskError, scope};
+
+const DEEP: int = 1000000;
+
+class Box {
+    pub n: int,
+}
+
+class Pair {
+    pub a: Box,
+    pub b: Box,
+}
+
+enum Chain {
+    End,
+    Number(int),
+    Link(Box, string),
+}
+
+#[inline(never)]
+fn left(int n, Box x, Box y) -> int {
+    if n == 0 {
+        return x.n + y.n;
+    }
+    return right(y, n - 1, new Box(x.n + 1));
+}
+
+#[inline(never)]
+fn right(Box y, int n, Box x) -> int {
+    if n == 0 {
+        return x.n + y.n;
+    }
+    return left(n - 1, new Box(x.n + 1), y);
+}
+
+test("one object goes, one stays") {
+    let before = heap_bytes();
+    let y = new Box(5);
+    assert!(left(10 * DEEP, new Box(0), y) == 10 * DEEP + 5);
+    assert!(y.n == 5);
+    assert!(heap_bytes() - before < 100000);
+}
+
+#[inline(never)]
+fn twice(int n, Box x, Box y) -> int {
+    if n == 0 {
+        return x.n - y.n;
+    }
+    return of_twice(n - 1, x);
+}
+
+#[inline(never)]
+fn of_twice(int n, Box x) -> int {
+    let z = new Box(x.n + 1);
+    return twice(n, z, z);
+}
+
+test("one object is two arguments") {
+    let before = heap_bytes();
+    assert!(twice(DEEP, new Box(0), new Box(1)) == 0);
+    assert!(heap_bytes() - before < 100000);
+}
+
+#[inline(never)]
+fn part(int n, Pair p) -> int {
+    if n == 0 {
+        return p.a.n;
+    }
+    return whole(n - 1, p.b, p.a.n + 1);
+}
+
+#[inline(never)]
+fn whole(int n, Box b, int k) -> int {
+    return part(n, new Pair(new Box(b.n + k), new Box(1)));
+}
+
+test("a part of an object that goes") {
+    let before = heap_bytes();
+    assert!(part(DEEP, new Pair(new Box(0), new Box(1))) == 2 * DEEP);
+    assert!(heap_bytes() - before < 100000);
+}
+
+#[inline(never)]
+fn step(int n, Chain c, string s) -> string {
+    if n == 0 {
+        return match c {
+            Chain::End => "end " + s,
+            Chain::Number(k) => format("%i ", k) + s,
+            Chain::Link(b, t) => format("%i ", b.n) + t + s,
+        };
+    }
+    return match c {
+        Chain::End => other_step(s, n - 1, Chain::Number(n)),
+        Chain::Number(k) => other_step(s, n - 1, Chain::Link(new Box(k), format("%i", n))),
+        Chain::Link(_, t) => other_step(t, n - 1, Chain::End),
+    };
+}
+
+#[inline(never)]
+fn other_step(string s, int n, Chain c) -> string {
+    return step(n, c, s);
+}
+
+test("enums that hold an object in some cases") {
+    let before = heap_bytes();
+    assert!(step(300000, Chain::End, "x") == "end 2");
+    assert!(step(300001, Chain::End, "x") == "1 3");
+    assert!(step(300002, Chain::End, "x") == "2 14");
+    assert!(heap_bytes() - before < 100000);
+}
+
+/// It writes to `out` for the one who called first.
+#[inline(never)]
+fn digits(int n, Vec<int> out, string last) -> int {
+    if n == 0 {
+        return last.len();
+    }
+    out.push(n % 10);
+    return more_digits(format("%i", n), n / 10, out);
+}
+
+#[inline(never)]
+fn more_digits(string last, int n, Vec<int> out) -> int {
+    return digits(n, out, last + "!");
+}
+
+test("what is written to for the first caller") {
+    let out: Vec<int> = [];
+    let before = heap_bytes();
+    for _ in 0..1000 {
+        out.clear();
+        assert!(digits(90210, out, "") == 2);
+    }
+    let all: Vec<int> = [0, 1, 2, 0, 9];
+    assert!(out == all);
+    assert!(heap_bytes() - before < 10000);
+}
+
+/// A vector of its own, which the next one gets and writes to.
+#[inline(never)]
+fn grown(int n, Vec<int> v) -> int {
+    let own = v;
+    own.push(n);
+    if n == 0 {
+        return own.len();
+    }
+    return grown_too(n - 1, own);
+}
+
+#[inline(never)]
+fn grown_too(int n, Vec<int> v) -> int {
+    return grown(n, v);
+}
+
+test("a copy that is written to") {
+    let v: Vec<int> = [1, 2, 3];
+    let before = heap_bytes();
+    assert!(grown(1000, v) == 1004);
+    assert!(v.len() == 3);
+    assert!(heap_bytes() - before < 10000);
+}
+
+#[inline(never)]
+fn falls(int n, Box x, string s) -> int {
+    if n == 0 {
+        panic "at the end " + s;
+    }
+    return falls_too(s + "", new Box(x.n + 1), n - 1);
+}
+
+#[inline(never)]
+fn falls_too(string s, Box x, int n) -> int {
+    return falls(n, x, s);
+}
+
+fn fell() -> bool {
+    let r = scope(fn (Scope s) {
+        s.spawn(fn () => falls(10, new Box(1), "here"));
+        0
+    });
+    return match r {
+        Result::Err(TaskError::Panicked(m)) => m == "at the end here",
+        default => false,
+    };
+}
+
+test("a panic at the end of a chain") {
+    assert!(fell());
+    assert!(fell());
+}
+
+fn is_even(int n, string s) -> bool {
+    defer use (n) {
+        let _ = n;
+    }
+    if n == 0 {
+        return s != "";
+    }
+    return is_odd(n - 1, s + "");
+}
+
+fn is_odd(int n, string s) -> bool {
+    return is_even(n, s);
+}
+
+test("a `defer` keeps the frame") {
+    assert!(is_even(1000, "x"));
+}
+
+/// Long enough to have its code only once: who keeps what it passes gets a count less.
+#[inline(never)]
+fn long(int n, Box x, string s, Vec<int> out) -> int {
+    let sum = 0;
+    for i in 0..3 {
+        if i % 2 == 0 {
+            sum += x.n * i + s.len() * (i + 1) - (n % 7) * (i + 2);
+        } else {
+            sum -= x.n * i + s.len() * (i + 1) - (n % 7) * (i + 2);
+        }
+        if (sum + i) % 5 == 0 {
+            sum += x.n * i + s.len() * (i + 3) - (n % 11) * (i + 4);
+        } else if (sum + i) % 5 == 1 {
+            sum -= x.n * i + s.len() * (i + 5) - (n % 11) * (i + 6);
+        } else {
+            sum += x.n * i + s.len() * (i + 7) - (n % 11) * (i + 8);
+        }
+    }
+    for i in 3..6 {
+        if i % 2 == 0 {
+            sum += x.n * i + s.len() * (i + 1) - (n % 13) * (i + 2);
+        } else {
+            sum -= x.n * i + s.len() * (i + 1) - (n % 13) * (i + 2);
+        }
+        if (sum + i) % 5 == 0 {
+            sum += x.n * i + s.len() * (i + 3) - (n % 17) * (i + 4);
+        } else if (sum + i) % 5 == 1 {
+            sum -= x.n * i + s.len() * (i + 5) - (n % 17) * (i + 6);
+        } else {
+            sum += x.n * i + s.len() * (i + 7) - (n % 17) * (i + 8);
+        }
+    }
+    if out.len() == 0 || out[out.len() - 1] != sum {
+        out.push(sum);
+    }
+    if n == 0 {
+        return x.n + s.len();
+    }
+    return after_long(out, n - 1, s, new Box(x.n + 1));
+}
+
+#[inline(never)]
+fn after_long(Vec<int> out, int n, string s, Box x) -> int {
+    return long(n, x, s, out);
+}
+
+test("a long function") {
+    let x = new Box(0);
+    let s = format("%i", 1234);
+    let out: Vec<int> = [];
+    let before = heap_bytes();
+    for _ in 0..10 {
+        out.clear();
+        assert!(long(20000, x, s, out) == 20004);
+        assert!(out.len() > 1000);
+    }
+    assert!(x.n == 0);
+    assert!(s == "1234");
+    out = [];
+    assert!(heap_bytes() - before < 10000);
+}

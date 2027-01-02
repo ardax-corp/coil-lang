@@ -14,6 +14,7 @@ use compiler::externs::structs_like;
 use compiler::externs::structs_of;
 use compiler::externs::tagged;
 use compiler::externs::tag_of;
+use compiler::counts::Heir;
 use compiler::counts::Mixed;
 use compiler::counts::count;
 use compiler::hir::Arm;
@@ -95,6 +96,9 @@ use syntax::text::unescape;
 use compiler::types::Known;
 use mir::inst::{AllocKind, BinOp, CastKind, CmpOp, Const, ExternSig, FfiOp, LaneShape, Op, PRODUCT_TAG, PhiArg, Term, Ty, UnaryOp, is_heap_word};
 
+/// The end of the name of a function that owns what it gets.
+const OWNS: string = "$own";
+
 /// What takes a value of any type last, in one word: an object where it has more.
 static let GIVEN: Vec<string> = [
     "thread_spawn",
@@ -113,14 +117,146 @@ fn takes_nothing(Body body) -> bool {
     return body.by_value && body.params == 1 && body.locals[0].ty == Type::Unit;
 }
 
+/// The functions whose call is the last thing that the value `at` of `body` takes, each once.
+fn last_calls(Body body, int at, Vec<int> out) {
+    match body.exprs[at].kind {
+        Kind::Call(f, _, _) => {
+            if !among(f, out) {
+                out.push(f);
+            }
+        },
+        Kind::Return(v) => {
+            if let Option::Some(x) = v {
+                last_calls(body, x, out);
+            }
+        },
+        Kind::Block(_, tail) => {
+            if let Option::Some(x) = tail {
+                last_calls(body, x, out);
+            }
+        },
+        Kind::If(_, then, other) => {
+            last_calls(body, then, out);
+            if let Option::Some(x) = other {
+                last_calls(body, x, out);
+            }
+        },
+        Kind::Match(_, arms) => {
+            for a in arms {
+                last_calls(body, a.body, out);
+            }
+        },
+        default => {},
+    }
+}
+
+/// The functions that get what their callers are done with, by the number of the one each
+/// does the same as: those that a function in the same cycle ends with a call of. `label` is
+/// that of the first.
+fn heirs(
+    Vec<Option<Body>> bodies,
+    Vec<int> cycle,
+    Vec<Effect> effects,
+    int label,
+) -> HashMap<int, Heir> {
+    let out: HashMap<int, Heir> = HashMap::new();
+    let size: HashMap<int, int> = HashMap::new();
+    for c in cycle {
+        size.insert(c, size.get(c).unwrap_or(0) + 1);
+    }
+    for f in 0..bodies.len() {
+        if size.get(cycle[f]) == Option::Some(1) {
+            continue;
+        }
+        if let Option::Some(body) = bodies[f] {
+            let last: Vec<int> = [];
+            for n in body.exprs {
+                if let Kind::Return(v) = n.kind {
+                    if let Option::Some(x) = v {
+                        last_calls(body, x, last);
+                    }
+                }
+            }
+            last_calls(body, body.root, last);
+            for g in last {
+                if g == f || cycle[g] != cycle[f] || out.contains(g) {
+                    continue;
+                }
+                if let Option::Some(to) = bodies[g] {
+                    if let Option::Some(lent) = lent_words(to, effects[g]) {
+                        out.insert(g, new Heir(label + out.len(), lent));
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// For each word `body` takes, whether it writes there for its caller. None where it gets no
+/// object that it could own.
+fn lent_words(Body body, Effect effect) -> Option<Vec<bool>> {
+    if body.by_value || body.gives.is_some() || body.name.ends_with("::drop") {
+        return Option::None;
+    }
+    let out: Vec<bool> = [];
+    let any = false;
+    for p in 0..body.params {
+        let ty = body.locals[p].ty;
+        let lent = does_here(effect.writes, body, p);
+        if ty == Type::Unit {
+            out.push(lent);
+        }
+        for t in words_of(ty, body.enums) {
+            out.push(lent);
+            any = any || !lent && is_heap_word(t);
+        }
+        for t in leaves(ty) {
+            any = any || !lent && heap_cases(t, body.enums) != 0;
+        }
+    }
+    return if any {
+        Option::Some(out)
+    } else {
+        Option::None
+    };
+}
+
+/// Which function of those that do what a body says.
+enum Part {
+    /// The one that leaves what it gets to its caller.
+    Plain,
+    /// The one that owns what it gets.
+    Heir,
+    /// The plain one where it gives all it gets to the heir, which has the code of both.
+    Door,
+}
+
+/// The nodes of a body from which its code is there only once.
+const LARGE: int = 256;
+
+/// Which one the function with number `own` is, when it is not the heir.
+fn first_part(Body body, int own, Tables known) -> Part {
+    let once = body.exprs.len() >= LARGE && !known.ends && !known.marks;
+    return if once && known.heirs.contains(known.labels[own]) {
+        Part::Door
+    } else {
+        Part::Plain
+    };
+}
+
 /// The function `body` in MIR. `own` is its number and `file` that of the
 /// source file.
-fn lower(Body body, int own, Tables known, int file) -> Func {
+fn lower(Body body, int own, Tables known, int file, Part part) -> Func {
     if body.name.contains(INIT) && is_tuple(body.returns) && !is_flat(body.returns, body.enums) {
         // The static has one word for it.
         body.by_value = true;
     }
+    if part == Part::Heir {
+        body.name += OWNS;
+    }
     let l = started(body, own, known, file);
+    l.part = part;
     l.ssa.named = body.locals.len();
     l.ssa.wide = known.marks;
     let i = 0;
@@ -170,7 +306,7 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
             l.ssa.write(theirs(p), l.yes);
         }
     }
-    if repeats(body, own) {
+    if part != Part::Door && repeats(body, own) {
         l.top = l.ssa.block();
         l.ssa.jump(l.top);
         l.switch(l.top);
@@ -205,6 +341,10 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         l.ssa.func.layout = Layout::TwoSlot;
     } else if niche(body.returns, body.enums) != Niche::No {
         l.ssa.func.layout = Layout::HeapNiche;
+    }
+    if part == Part::Door {
+        l.hand_on(out);
+        return l.done(ret);
     }
     let last = l.value(body.root, false);
     match last {
@@ -274,6 +414,7 @@ fn started(Body body, int own, Tables known, int file) -> Lower {
         again,
         other,
         -1,
+        Part::Plain,
     );
 }
 
@@ -706,6 +847,8 @@ class Tables {
     pub labels: Vec<int>,
     /// Which functions call each other in a circle.
     pub cycle: Vec<int>,
+    /// Those of `heirs` by label.
+    pub heirs: HashMap<int, Heir>,
     /// What each does with its parameters.
     pub effects: Vec<Effect>,
     /// How many parameters each takes.
@@ -818,6 +961,7 @@ class Lower {
     pub other: HashMap<int, bool>,
     /// The `true` that each `theirs` begins with.
     pub yes: int,
+    pub part: Part,
 }
 
 /// An object of a trait for one call, and the value in it, which the call may write to.
@@ -836,6 +980,25 @@ impl Lower {
     /// The function with its counts. `gives`: its result holds an object.
     pub fn done(bool gives) -> Func {
         let blocks = settled(self.ssa);
+        // What it writes to stays the one of its caller.
+        let lent: HashMap<int, bool> = HashMap::new();
+        let heirs: HashMap<int, Heir> = HashMap::new();
+        if !self.unwinds {
+            for label in self.tails {
+                if let Option::Some(h) = self.known.heirs.get(label) {
+                    heirs.insert(label, h);
+                }
+            }
+            if self.part == Part::Heir {
+                let own = self.known.heirs.get(self.known.labels[self.own]);
+                let words = own.map(fn (Heir h) => h.lent).unwrap_or(Vec::new());
+                for k in 0..words.len() {
+                    if words[k] {
+                        lent.insert(self.ssa.func.params[k], true);
+                    }
+                }
+            }
+        }
         let made = count(
             self.ssa,
             blocks,
@@ -850,10 +1013,32 @@ impl Lower {
             self.known.drops,
             gives,
             self.unwinds,
-            self.body.gives.is_some() && !self.unwinds,
+            (self.body.gives.is_some() || self.part == Part::Heir) && !self.unwinds,
+            lent,
+            heirs,
+            self.part == Part::Door,
         );
         let _ = by_class(made);
         return numbered(made);
+    }
+
+    /// Ends with a call of this function with what it got, for the heir to take its place.
+    /// `gives`: the types of the words of its result.
+    pub fn hand_on(Vec<Ty> gives) {
+        let label = self.known.labels[self.own];
+        let out: Vec<int> = [];
+        for t in gives {
+            out.push(self.ssa.value(t));
+        }
+        let hi = if out.len() > 1 {
+            Option::Some(out[1])
+        } else {
+            Option::None
+        };
+        let args = self.ssa.func.params;
+        self.ssa.put(out[0], Op::Call { hi: hi, more: past(out), target: label, args: args });
+        self.ssa.end(Term::Return { lo: Option::Some(out[0]), hi: hi, more: past(out) });
+        self.tails.push(label);
     }
 
     // ----------------------------------------------------------------- defers
@@ -1054,6 +1239,7 @@ impl Lower {
             self.again,
             self.other,
             -1,
+            Part::Plain,
         );
         own.ssa.func.homes = self.ssa.func.homes;
         own.ssa.func.ret = Option::Some(Ty::I64);

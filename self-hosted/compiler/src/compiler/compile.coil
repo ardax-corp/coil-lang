@@ -41,6 +41,7 @@ use compiler::expand::no_macros;
 use compiler::stage::settle;
 use compiler::target::Target;
 use compiler::target::this_target;
+use compiler::counts::Heir;
 use compiler::lower::OUTSIDE;
 use compiler::derive::in_file;
 use compiler::effects::effect_mistakes;
@@ -70,7 +71,7 @@ use compiler::lower::library;
 use compiler::hir::Node;
 use mir::func::{Func, ALWAYS, COLD, HOT, INLINE, NEVER};
 use syntax::ast::{AttrValue, Attribute};
-use compiler::lower::{lower, slots_of, takes_nothing};
+use compiler::lower::{Part, first_part, heirs, lower, slots_of, takes_nothing};
 use mir::host::HOSTS;
 use compiler::cycles::class_flags;
 use compiler::lower::word_kinds;
@@ -352,9 +353,20 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         );
     }
     let later = new Later(bodies, known, HashMap::new());
+    let inherits = heirs(bodies, cycle, known, labels.len());
+    let heir_at: HashMap<int, Heir> = HashMap::new();
+    for f in inherits.keys() {
+        if let Option::Some(h) = inherits.get(f) {
+            heir_at.insert(labels[f], h);
+        }
+    }
+    for _ in 0..inherits.len() {
+        labels.push(labels.len());
+    }
     let tables = new Tables(
         labels,
         cycle,
+        heir_at,
         known,
         takes,
         string_at,
@@ -384,7 +396,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
                 },
                 match bodies[i] {
                     Option::Some(b) => {
-                        let code = lower(b, i, tables, f.module);
+                        let code = lower(b, i, tables, f.module, first_part(b, i, tables));
                         Result::Ok(new Made(b, code))
                     },
                     Option::None => Result::Err(
@@ -426,6 +438,25 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
                 ),
             );
             i += 1;
+        }
+    }
+    for f in inherits.keys() {
+        let at = inherits.get(f).map(fn (Heir h) => h.label).unwrap_or(-1);
+        if let Option::Some(b) = bodies[f] {
+            let code = lower(b, f, tables, out[f].module, Part::Heir);
+            code.hints = hints_of(checked.states.get(made.from[f]).unwrap_or(Vec::new()));
+            if at != out.len() {
+                panic "a function is not where its label says";
+            }
+            out.push(
+                new Compiled(
+                    code.name,
+                    out[f].module,
+                    out[f].types,
+                    Option::None,
+                    Result::Ok(new Made(b, code)),
+                ),
+            );
         }
     }
     let stated: Vec<int> = [];
@@ -518,7 +549,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         }
         tables.strings = string_at;
         for (f, body) in values {
-            let code = lower(body, f, tables, whole.functions[f].module);
+            let code = lower(body, f, tables, whole.functions[f].module, Part::Plain);
             code.hints = hints_of(checked.states.get(made.from[f]).unwrap_or(Vec::new()));
             whole.functions[f].code = Result::Ok(new Made(body, code));
         }
