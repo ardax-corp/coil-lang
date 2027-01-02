@@ -37,6 +37,11 @@ class Callee {
     pub width: Width,
     /// Whether its result has more than two words.
     pub more: bool,
+    /// How many of its first parameters it reads, and whether its call makes a generator.
+    pub reads: int,
+    pub generator: bool,
+    /// The number of the body that gives its two words in registers, or -1.
+    pub twin: int,
 }
 
 /// What the code of each function depends on: the same for all of one program, whatever
@@ -105,6 +110,8 @@ shared class Whole {
     pub trail: Option<Trail>,
     /// The places those functions are for.
     pub origins: Vec<Option<Loc>>,
+    /// Those of them that are the code of a function value, by what it is made of.
+    entrances: HashMap<string, string>,
 }
 
 impl Program {
@@ -113,8 +120,10 @@ impl Program {
         let is_drop: Vec<bool> = [];
         let callees: Vec<Callee> = [];
         let drops = false;
+        let places = label_places(l.section);
         for b in l.section.bodies {
             let f = b.func;
+            let e = facts.entries[callees.len()];
             let yes = b.name.ends_with("::drop") && f.params.len() == 1;
             is_drop.push(yes);
             drops = drops || yes;
@@ -122,10 +131,25 @@ impl Program {
             for p in f.params {
                 params.push(f.ty(p));
             }
-            callees.push(new Callee(params, result_width(f), f.ret_more.len() > 0));
+            let twin = if e.twin > 0 {
+                places.get(f.pair_twin.unwrap_or(-1)).unwrap_or(-1)
+            } else {
+                -1
+            };
+            callees
+                .push(
+                    new Callee(
+                        params,
+                        result_width(f),
+                        f.ret_more.len() > 0,
+                        e.reads,
+                        e.generator != 0,
+                        twin,
+                    ),
+                );
         }
         let p = new Program(
-            label_places(l.section),
+            places,
             callees,
             drops,
             is_drop,
@@ -227,6 +251,7 @@ impl Whole {
             [],
             Option::None,
             [],
+            HashMap::new(),
         );
     }
 
@@ -239,6 +264,7 @@ impl Whole {
         self.sites = Vec::new();
         self.graphs = Vec::new();
         self.origins = Vec::new();
+        self.entrances = HashMap::new();
     }
 
     /// What that one needs.
@@ -322,6 +348,16 @@ impl Whole {
             self.origins.push(t.here());
         }
         return name;
+    }
+
+    /// The symbol of the function that `key` tells, which `make` makes the first time.
+    pub fn once(string key, () -> Result<Graph, string> make) -> Result<string, string> {
+        if let Option::Some(name) = self.entrances.get(key) {
+            return Result::Ok(name);
+        }
+        let name = self.made(make()?);
+        self.entrances.insert(key, name);
+        return Result::Ok(name);
     }
 }
 

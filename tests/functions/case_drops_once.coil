@@ -1,0 +1,67 @@
+// What an `Option` over a small object holds is let go of once, by the function that got it
+// from a call, also when a panic ends that function.
+use task::{Scope, scope};
+use tests::assert;
+
+static let gone: int = 0;
+
+class Held {
+    pub id: int,
+}
+
+impl Held {
+    fn drop() {
+        gone = gone + self.id;
+    }
+}
+
+#[inline(never)]
+fn held(int id) -> Option<(Held, int)> {
+    if id == 0 {
+        return None;
+    }
+    return Some((new Held(id), id * 2));
+}
+
+#[inline(never)]
+fn risky(int n) -> int {
+    if n > 3 {
+        panic("too much");
+    }
+    return n;
+}
+
+fn with_held(int id, int n) -> int {
+    let h = held(id);
+    let x = risky(n);
+    return match h {
+        Some(t) => t[1] + t[0].id + x,
+        None => x,
+    };
+}
+
+fn all_held(int n) -> int {
+    let s = 0;
+    for i in 0..n {
+        if let Some(t) = held(i) {
+            s += t[1] + t[0].id;
+        }
+    }
+    return s;
+}
+
+test("what is held is let go of once, also by a panic") {
+    gone = 0;
+    assert!(with_held(1, 2) == 5);
+    assert!(gone == 1);
+    assert!(with_held(0, 2) == 2);
+    assert!(gone == 1);
+    let r = scope(fn (Scope s) {
+        let _ = s.spawn(fn () => with_held(10, 4));
+        0
+    });
+    assert!(r.is_err());
+    assert!(gone == 11);
+    assert!(all_held(4) == 18);
+    assert!(gone == 17);
+}

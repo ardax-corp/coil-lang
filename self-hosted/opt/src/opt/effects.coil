@@ -6,15 +6,18 @@ use mir::inst::AllocKind;
 use mir::inst::BinOp;
 use mir::inst::Inst;
 use mir::inst::Op;
+use mir::inst::Term;
 use mir::inst::UnaryOp;
 use mir::inst::Ty;
 use mir::inst::VecKind;
+use mir::inst::is_heap_word;
 use mir::inst::is_int;
 use collections::map::HashMap;
 use opt::host::LEAF;
 use opt::host::MAKES;
 use opt::host::PURE;
 use opt::host::host_effects;
+use opt::host::keeps_none;
 use opt::shape::holds;
 use text::Searchable;
 
@@ -47,6 +50,9 @@ const FIRST_FIELD: int = 8;
 const OTHER_FIELDS: int = 15;
 
 const EVERYTHING: int = 0xffffffff3f;
+
+/// What is in objects.
+const OBJECT_WORDS: int = 0xffffffff0f;
 
 /// The bits of field `k` where it holds a word of type `ty`.
 fn field_bits(int k, Ty ty) -> int {
@@ -88,6 +94,22 @@ static let READERS: Vec<string> = [
     "string_compare",
     "vec_capacity",
 ];
+
+/// Of these, the ones whose result depends on nothing but what is in the objects.
+static let TELLERS: Vec<string> = [
+    "hash_string",
+    "map_find",
+    "map_len",
+    "string_byte_at",
+    "string_slice_bytes",
+    "string_find_from",
+    "string_rfind",
+    "string_match_at",
+    "string_compare",
+];
+
+/// Functions of the runtime that change the array they are given first, and nothing else.
+static let FILLERS: Vec<string> = ["vec_reserve", "vec_extend_range", "vec_fill"];
 
 /// What an instruction may do to the count of an object the frame has a name for.
 enum Danger {
@@ -134,16 +156,38 @@ class World {
     /// What each function may change, by its label.
     pub changes: HashMap<int, int>,
     readers: HashMap<int, bool>,
+    tellers: HashMap<int, bool>,
+    fillers: HashMap<int, bool>,
+    /// The functions that only compute their result, by label, and the memory it depends on.
+    answers: HashMap<int, int>,
     calm: HashMap<int, bool>,
     /// The functions that take over a count of each argument.
     pub takers: HashMap<int, bool>,
+    /// The parameters that each function may give another name or holder: bits.
+    pub keeps: HashMap<int, int>,
 }
 
 impl World {
     pub static fn of(Section s) -> World {
-        let w = new World(true, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+        let w = new World(
+            true,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
         for name in READERS {
             w.readers.insert(host_id(name), true);
+        }
+        for name in TELLERS {
+            w.tellers.insert(host_id(name), true);
+        }
+        for name in FILLERS {
+            w.fillers.insert(host_id(name), true);
         }
         for b in s.bodies {
             if b.name.ends_with("::drop") ||
@@ -155,22 +199,39 @@ impl World {
                 w.takers.insert(b.entry.unwrap_or(-1), true);
             }
         }
+        let own: Vec<Vec<bool>> = [];
+        for b in s.bodies {
+            own.push(new_objects(b.func));
+            if let Option::Some(label) = b.entry {
+                // One that takes over a count of an argument lets go of it in place of its caller.
+                if !w.takers.contains(label) {
+                    w.answers.insert(label, 0);
+                    ();
+                }
+            }
+        }
         let again = true;
         while again {
             again = false;
-            for b in s.bodies {
+            for k in 0..s.bodies.len() {
+                let b = s.bodies[k];
                 if let Option::Some(label) = b.entry {
                     let old = w.changes.get(label).unwrap_or(0);
-                    let now = old;
-                    for block in b.func.blocks {
-                        for i in block.insts {
-                            now |= w.changed_by(i.op);
-                        }
-                    }
+                    let now = old | w.changed_outside(b.func, own[k]);
                     if now != old {
                         again = true;
                     }
                     w.changes.insert(label, now);
+                    if let Option::Some(read) = w.answers.get(label) {
+                        let more = w.answer_reads(b.func, own[k]);
+                        if more < 0 {
+                            w.answers.remove(label);
+                            again = true;
+                        } else if more | read != read {
+                            w.answers.insert(label, more | read);
+                            again = true;
+                        }
+                    }
                 }
             }
         }
@@ -178,14 +239,235 @@ impl World {
         return w;
     }
 
+    /// Whether a call of `label` may leave its argument `at` with one more name or holder.
+    pub fn is_kept(int label, int at) -> bool {
+        return at >= 60 || self.keeps.get(label).unwrap_or(-1) >> at & 1 != 0;
+    }
+
     /// The new function `label` does what `old` does.
     pub fn also(int label, int old) {
         if let Option::Some(x) = self.changes.get(old) {
             self.changes.insert(label, x);
         }
+        if let Option::Some(x) = self.answers.get(old) {
+            self.answers.insert(label, x);
+        }
         if self.calm.contains(old) {
             self.calm.insert(label, true);
         }
+    }
+
+    /// Looks again at the function `label`, which is `f` now and does what it did.
+    pub fn learn(int label, Func f) {
+        let own = new_objects(f);
+        let old = self.changes.get(label).unwrap_or(EVERYTHING);
+        self.changes.insert(label, old & self.changed_outside(f, own));
+        let read = self.answer_reads(f, own);
+        if read >= 0 && !self.takers.contains(label) {
+            self.answers.insert(label, read & self.answers.get(label).unwrap_or(EVERYTHING));
+        }
+    }
+
+    /// The memory the result of a call of `label` depends on, if all the call does is to compute it
+    /// or to stop the program.
+    pub fn answer_of(int label) -> Option<int> {
+        return self.answers.get(label);
+    }
+
+    /// Whether `f` calls a function that only computes its result.
+    pub fn asks(Func f) -> bool {
+        for b in f.blocks {
+            for i in b.insts {
+                if let Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } = i.op {
+                    if self.answers.contains(target) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /// What `f` may change that was there before it was called. The objects `own` were not.
+    fn changed_outside(Func f, Vec<bool> own) -> int {
+        let bits = 0;
+        for b in f.blocks {
+            for i in b.insts {
+                let now = self.changed_by(i.op);
+                if now & OBJECT_WORDS != 0 && self.is_own(written(i.op), own) {
+                    now = now & SHARES | self.released();
+                }
+                bits |= now;
+            }
+        }
+        return bits;
+    }
+
+    fn is_own(int v, Vec<bool> own) -> bool {
+        return v >= 0 && own[v];
+    }
+
+    /// The memory the result of `f` depends on, or -1 if it does more than to compute it. It may
+    /// stop the program, and write to the objects `own`, which it makes itself.
+    fn answer_reads(Func f, Vec<bool> own) -> int {
+        if f.refusal.is_some() {
+            return -1;
+        }
+        let bits = 0;
+        for b in f.blocks {
+            for i in b.insts {
+                let read = self.answer_read(i.op, f.ty(i.dest), own);
+                if read < 0 {
+                    return -1;
+                }
+                bits |= read;
+            }
+            if let Term::JumpIfMatch {
+                scrutinee: _,
+                tag: _,
+                payloads: _,
+                taken: _,
+                not_taken: _,
+            } = b.end() {
+                bits |= FIELDS;
+            }
+        }
+        return bits;
+    }
+
+    /// The same for one instruction, whose value is of type `ty`.
+    fn answer_read(Op op, Ty ty, Vec<bool> own) -> int {
+        let fine = fn (bool yes) => if yes {
+            0
+        } else {
+            -1
+        };
+        return match op {
+            Op::Index { array, index: _, unchecked: _ } => if own[array] {
+                0
+            } else {
+                elements_of(ty) | LENGTHS | SHRINKS
+            },
+            Op::LaneIndex {
+                hi: _,
+                more: _,
+                array,
+                index: _,
+                shape: _,
+            } => if own[array] {
+                0
+            } else {
+                ELEMENTS | LENGTHS | SHRINKS
+            },
+            Op::ArrayLen { array } => if own[array] {
+                0
+            } else {
+                LENGTHS | SHRINKS
+            },
+            Op::ProductLoad { object, slot } => if own[object] {
+                0
+            } else {
+                field_bits(slot, ty)
+            },
+            Op::MatchPayload { scrutinee: _, index: _ } => FIELDS,
+            Op::StrEq {
+                lhs: _,
+                rhs: _,
+                ne: _,
+                strings: _,
+            } => OBJECT_WORDS,
+            Op::LoadStatic { slot: _ } => STATICS,
+            Op::ByteScan {
+                from: _,
+                bound: _,
+                inclusive: _,
+                backward: _,
+                streams: _,
+                scalars: _,
+                expr: _,
+            } => OBJECT_WORDS,
+            Op::DoneCoro { handle: _ } => -1,
+            Op::Call {
+                hi: _,
+                more: _,
+                target,
+                args: _,
+            } => self.answers.get(target).unwrap_or(-1),
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args,
+            } => if host_effects(id) & (PURE | MAKES) != 0 || self.tellers.contains(id) {
+                OBJECT_WORDS
+            } else if self.fillers.contains(id) {
+                fine(own[args[0]])
+            } else {
+                -1
+            },
+            Op::Alloc { kind, elems: _, kinds: _ } => match kind {
+                AllocKind::Coro(_) => -1,
+                default => fine(self.quiet),
+            },
+            Op::AllocAt {
+                slot: _,
+                owned: _,
+                kind: _,
+                elems: _,
+                kinds: _,
+            } => fine(self.quiet),
+            Op::StoreIndex {
+                array,
+                index: _,
+                value: _,
+                unchecked: _,
+                scalar: _,
+                owned: _,
+            } => fine(own[array] && self.quiet),
+            Op::LaneStore {
+                array,
+                index: _,
+                lo: _,
+                hi: _,
+                more: _,
+                shape: _,
+            } => fine(own[array] && self.quiet),
+            Op::ArrayPush { array, value: _, owned: _ } => fine(own[array] && self.quiet),
+            Op::LanePush {
+                array,
+                lo: _,
+                hi: _,
+                more: _,
+                shape: _,
+            } => fine(own[array] && self.quiet),
+            Op::HeapFieldStore {
+                object,
+                value: _,
+                index: _,
+                scalar: _,
+                owned: _,
+            } => fine(own[object] && self.quiet),
+            // Without `unique` it only says that the object has one more name.
+            Op::Cow { src, unique, field } => fine(
+                self.quiet && (own[src] || !unique && field.is_none()),
+            ),
+            Op::CowIndex { array, index: _ } => fine(own[array] && self.quiet),
+            Op::RcInc { src: _, guard: _ } => 0,
+            Op::RcDec { src: _, guard: _ } => fine(self.quiet),
+            Op::RcReuse { src: _, moved: _ } => fine(self.quiet),
+            Op::FreeEarly { value: _, deep: _ } => fine(self.quiet),
+            Op::GcBarrier { object: _ } => fine(self.quiet),
+            Op::ClearWord { value: _ } => 0,
+            Op::KeepAlive { value: _ } => 0,
+            Op::HomeStore { home: _, value: _ } => 0,
+            Op::Panic { msg: _, explicit: _ } => 0,
+            default => fine(computes(op)),
+        };
     }
 
     /// What letting go of an object may change.
@@ -214,7 +496,7 @@ impl World {
                 let bits = host_effects(id);
                 if bits & (PURE | MAKES) != 0 || self.readers.contains(id) {
                     0
-                } else if bits & LEAF != 0 {
+                } else if bits & LEAF != 0 || self.quiet && keeps_none(id) {
                     FIELDS | ELEMENTS | LENGTHS | SHRINKS | SHARES
                 } else {
                     EVERYTHING
@@ -466,7 +748,7 @@ impl World {
 
     /// Whether a call of `label` leaves each object it did not make with its
     /// owners, and copies none.
-    fn is_calm(int label) -> bool {
+    pub fn is_calm(int label) -> bool {
         return self.calm.contains(label);
     }
 
@@ -582,6 +864,116 @@ fn first_stores(Func f) -> HashMap<int, bool> {
         }
     }
     return out;
+}
+
+/// The object whose words `op` may change, or -1 if that is not all it changes.
+fn written(Op op) -> int {
+    return match op {
+        Op::StoreIndex {
+            array,
+            index: _,
+            value: _,
+            unchecked: _,
+            scalar: _,
+            owned: _,
+        } => array,
+        Op::LaneStore {
+            array,
+            index: _,
+            lo: _,
+            hi: _,
+            more: _,
+            shape: _,
+        } => array,
+        Op::ArrayPush { array, value: _, owned: _ } => array,
+        Op::LanePush {
+            array,
+            lo: _,
+            hi: _,
+            more: _,
+            shape: _,
+        } => array,
+        Op::HeapFieldStore {
+            object,
+            value: _,
+            index: _,
+            scalar: _,
+            owned: _,
+        } => object,
+        Op::Cow { src, unique: _, field: _ } => src,
+        Op::CowIndex { array, index: _ } => array,
+        default => -1,
+    };
+}
+
+/// For each value of `f` whether it can only be an object that `f` made, or one that has its place
+/// in such an object alone.
+fn new_objects(Func f) -> Vec<bool> {
+    let out: Vec<bool> = [];
+    for _ in f.types {
+        out.push(false);
+    }
+    for b in f.blocks {
+        for i in b.insts {
+            if is_heap_word(f.ty(i.dest)) {
+                out[i.dest] = true;
+            }
+        }
+    }
+    let again = true;
+    while again {
+        again = false;
+        for b in f.blocks {
+            for i in b.insts {
+                if out[i.dest] && !is_new(i.op, i.dest, out) {
+                    out[i.dest] = false;
+                    again = true;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// Whether the value `dest` of `op` is a new object if the values `known` are.
+fn is_new(Op op, int dest, Vec<bool> known) -> bool {
+    return match op {
+        Op::Alloc { kind, elems: _, kinds: _ } => match kind {
+            // Without captures it is the same one each time.
+            AllocKind::Fn(_, _, _) => false,
+            AllocKind::PolyFn(_) => false,
+            AllocKind::PolyFnCapture(_, _) => false,
+            AllocKind::Coro(_) => false,
+            default => true,
+        },
+        Op::AllocAt {
+            slot: _,
+            owned: _,
+            kind: _,
+            elems: _,
+            kinds: _,
+        } => true,
+        Op::HostInvoke {
+            hi: _,
+            id,
+            layout: _,
+            args: _,
+        } => id == host_id("vec_with_capacity"),
+        Op::GcBarrier { object } => known[object],
+        Op::ArrayPush { array, value: _, owned: _ } => known[array],
+        Op::Cow { src, unique: _, field: _ } => known[src],
+        Op::CowIndex { array, index: _ } => known[array],
+        Op::Phi { ty: _, args } => {
+            let all = true;
+            for a in args {
+                if a.value != dest && !known[a.value] {
+                    all = false;
+                }
+            }
+            all
+        },
+        default => false,
+    };
 }
 
 /// Whether `op` may panic.

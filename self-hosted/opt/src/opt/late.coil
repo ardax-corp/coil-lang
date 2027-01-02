@@ -1,0 +1,379 @@
+// An object that only few ways need is made on those.
+//
+// An object may leave its function on one way, pushed on an array or returned, and
+// stay on the others. Made again where it leaves, from its words, the first one
+// stays everywhere, and `opt::apart` keeps its words as values. Nothing may use the
+// first after that, so nobody can tell the two from one.
+use mir::func::Func;
+use mir::inst::AllocKind;
+use mir::inst::CastKind;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::reads;
+use mir::rename::renamed;
+use opt::apart::read_homes;
+use opt::effects::World;
+use opt::settle::themselves;
+use opt::shape::filled;
+use opt::shape::holds;
+
+/// The most words of such an object, and the most places where it leaves.
+const MOST_WORDS: int = 16;
+
+const MOST_WAYS: int = 4;
+
+/// Where an object leaves: the instruction, or the end of the block for -1.
+class Exit {
+    pub block: int,
+    pub at: int,
+}
+
+/// The type and the kind of a word of an object.
+class Part {
+    pub ty: Ty,
+    pub number: bool,
+}
+
+/// Makes the objects of `f` where they leave it. Whether there was one.
+fn made_late(Func f, World world) -> bool {
+    if !world.quiet || f.flags.opaque_words || f.blocks.len() < 3 {
+        return false;
+    }
+    let kept: Option<Vec<int>> = Option::None;
+    let found = false;
+    for b in 0..f.blocks.len() {
+        for i in f.blocks[b].insts {
+            let n = words_of(i.op);
+            if n <= 0 || n > MOST_WORDS {
+                continue;
+            }
+            if kept.is_none() {
+                kept = Option::Some(read_homes(f));
+            }
+            let exits = exits_of(f, i.dest, b, kept.unwrap_or(Vec::new()));
+            if exits.len() == 0 || !is_rare(f, b, exits) {
+                continue;
+            }
+            if let Option::Some(parts) = parts_of(f, i, n) {
+                // From the last, so that the places of the others stay.
+                for k in 0..exits.len() {
+                    remake(f, i, parts, exits[exits.len() - 1 - k]);
+                }
+                found = true;
+            }
+        }
+    }
+    return found;
+}
+
+/// How many words the object has that `op` makes, or 0.
+fn words_of(Op op) -> int {
+    return match op {
+        Op::Alloc { kind, elems, kinds: _ } => match kind {
+            AllocKind::Object(_, count) => count,
+            AllocKind::Enum(_) => elems.len(),
+            default => 0,
+        },
+        default => 0,
+    };
+}
+
+/// The places where the object `v`, made in block `own`, leaves `f`, if nothing uses
+/// it after one and every other use is one that `opt::apart` can do without.
+fn exits_of(Func f, int v, int own, Vec<int> kept) -> Vec<Exit> {
+    let none: Vec<Exit> = [];
+    let out: Vec<Exit> = [];
+    let names: Vec<int> = [v];
+    let more = true;
+    while more {
+        more = false;
+        for b in f.blocks {
+            for i in b.insts {
+                if let Op::Cast { kind, to, src } = i.op {
+                    if holds(names, src) && !holds(names, i.dest) {
+                        if kind != CastKind::Word || to == Ty::F64 || to == Ty::Bool {
+                            return none;
+                        }
+                        names.push(i.dest);
+                        more = true;
+                    }
+                }
+            }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        for k in 0..f.blocks[b].insts.len() {
+            let i = f.blocks[b].insts[k];
+            if !reads_one(i.op, names) {
+                continue;
+            }
+            if leaves_by(i.op, v) {
+                out.push(new Exit(b, k));
+                continue;
+            }
+            let fine = is_quiet(i.op, kept) || match i.op {
+                Op::ProductLoad { object: _, slot: _ } => true,
+                Op::MatchPayload { scrutinee: _, index: _ } => true,
+                Op::HeapFieldStore {
+                    object,
+                    value,
+                    index: _,
+                    scalar: _,
+                    owned: _,
+                } => object == v && !holds(names, value),
+                default => false,
+            };
+            if !fine {
+                return none;
+            }
+        }
+        let ends = false;
+        for x in f.blocks[b].end().uses() {
+            ends = ends || holds(names, x);
+        }
+        if ends {
+            let given = match f.blocks[b].end() {
+                Term::Return { lo, hi, more } => lo == Option::Some(v) &&
+                                                 hi.is_none() &&
+                                                 more.len() == 0,
+                default => false,
+            };
+            if !given {
+                return none;
+            }
+            out.push(new Exit(b, -1));
+        }
+    }
+    if out.len() > MOST_WAYS {
+        return none;
+    }
+    for x in out {
+        if x.block == own || !is_last(f, names, own, x, kept) {
+            return none;
+        }
+    }
+    return out;
+}
+
+fn reads_one(Op op, Vec<int> names) -> bool {
+    for v in reads(op) {
+        if holds(names, v) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `op` only counts an object or notes that it is there.
+fn is_quiet(Op op, Vec<int> kept) -> bool {
+    return match op {
+        Op::Cast { kind: _, to: _, src: _ } => true,
+        Op::RcInc { src: _, guard } => guard.is_none(),
+        Op::RcDec { src: _, guard } => guard.is_none(),
+        Op::HomeStore { home, value: _ } => !holds(kept, home),
+        Op::ClearWord { value: _ } => true,
+        Op::KeepAlive { value: _ } => true,
+        default => false,
+    };
+}
+
+/// Whether `op` puts object `v`, and a count of it, somewhere.
+fn leaves_by(Op op, int v) -> bool {
+    return match op {
+        Op::ArrayPush { array, value, owned } => value == v &&
+                                                 array != v &&
+                                                 owned == Option::Some(v),
+        Op::StoreIndex {
+            array,
+            index: _,
+            value,
+            unchecked: _,
+            scalar: _,
+            owned,
+        } => value == v && array != v && owned == Option::Some(v),
+        Op::HeapFieldStore {
+            object,
+            value,
+            index: _,
+            scalar: _,
+            owned,
+        } => value == v && object != v && owned == Option::Some(v),
+        default => false,
+    };
+}
+
+/// Whether nothing but counts uses `names` after `x` until block `own` makes it anew.
+fn is_last(Func f, Vec<int> names, int own, Exit x, Vec<int> kept) -> bool {
+    let seen: Vec<bool> = [];
+    for _ in f.blocks {
+        seen.push(false);
+    }
+    let left: Vec<int> = [x.block];
+    let from = if x.at < 0 {
+        f.blocks[x.block].insts.len()
+    } else {
+        x.at + 1
+    };
+    while left.len() > 0 {
+        let b = left.pop().unwrap_or(0);
+        let insts = f.blocks[b].insts;
+        for k in from..insts.len() {
+            if reads_one(insts[k].op, names) && !is_quiet(insts[k].op, kept) {
+                return false;
+            }
+        }
+        from = 0;
+        for v in f.blocks[b].end().uses() {
+            if x.at >= 0 && holds(names, v) {
+                return false;
+            }
+        }
+        for t in f.blocks[b].targets() {
+            if t != own && !seen[t] {
+                seen[t] = true;
+                left.push(t);
+            }
+        }
+    }
+    return true;
+}
+
+/// Whether there is a way from block `own` that goes through no block of `exits`, to
+/// the end or around to `own`.
+fn is_rare(Func f, int own, Vec<Exit> exits) -> bool {
+    let seen = filled(f.blocks.len(), 0);
+    for x in exits {
+        seen[x.block] = 1;
+    }
+    let left: Vec<int> = [own];
+    while left.len() > 0 {
+        let b = left.pop().unwrap_or(0);
+        let to = f.blocks[b].targets();
+        if to.len() == 0 {
+            // A way that stops the program is none.
+            if let Term::Return { lo: _, hi: _, more: _ } = f.blocks[b].end() {
+                return true;
+            }
+        }
+        for t in to {
+            if t == own {
+                return true;
+            }
+            if seen[t] == 0 {
+                seen[t] = 1;
+                left.push(t);
+            }
+        }
+    }
+    return false;
+}
+
+/// What the words of the object that `i` makes are, if that is the same all the time.
+fn parts_of(Func f, Inst i, int n) -> Option<Vec<Part>> {
+    let out: Vec<Option<Part>> = [];
+    for _ in 0..n {
+        out.push(Option::None);
+    }
+    if let Op::Alloc { kind: _, elems, kinds } = i.op {
+        for k in 0..elems.len() {
+            let t = f.ty(elems[k]);
+            out[k] = Option::Some(new Part(t, k < 31 && (kinds >> 2 * k) & 3 == 1));
+        }
+        for b in f.blocks {
+            for x in b.insts {
+                if let Op::HeapFieldStore {
+                    object,
+                    value,
+                    index,
+                    scalar,
+                    owned: _,
+                } = x.op {
+                    if object != i.dest {
+                        continue;
+                    }
+                    let p = new Part(f.ty(value), scalar);
+                    if index >= n || elems.len() > 0 {
+                        return Option::None;
+                    }
+                    let was = out[index].unwrap_or(p);
+                    if was.ty != p.ty || was.number != p.number {
+                        return Option::None;
+                    }
+                    out[index] = Option::Some(p);
+                }
+            }
+        }
+    }
+    let all: Vec<Part> = [];
+    for p in out {
+        all.push(p?);
+    }
+    return Option::Some(all);
+}
+
+/// Makes the object of `i` again for `x`.
+fn remake(Func f, Inst i, Vec<Part> parts, Exit x) {
+    let old = i.dest;
+    let out: Vec<Inst> = [];
+    let insts = f.blocks[x.block].insts;
+    let at = if x.at < 0 {
+        insts.len()
+    } else {
+        x.at
+    };
+    for k in 0..at {
+        out.push(insts[k]);
+    }
+    let words: Vec<int> = [];
+    for k in 0..parts.len() {
+        let v = f.value(parts[k].ty);
+        out.push(new Inst(v, Op::ProductLoad { object: old, slot: k }));
+        words.push(v);
+    }
+    let made = f.value(Ty::HeapRef);
+    if let Op::Alloc { kind, elems, kinds } = i.op {
+        let none: Vec<int> = [];
+        let given = if elems.len() > 0 {
+            words
+        } else {
+            none
+        };
+        out.push(new Inst(made, Op::Alloc { kind: kind, elems: given, kinds: kinds }));
+        out.push(new Inst(f.value(Ty::Bool), Op::RcInc { src: made, guard: Option::None }));
+        if elems.len() == 0 {
+            for k in 0..words.len() {
+                let store = Op::HeapFieldStore {
+                    object: made,
+                    value: words[k],
+                    index: k,
+                    scalar: parts[k].number,
+                    owned: Option::None,
+                };
+                out.push(new Inst(f.value(parts[k].ty), store));
+            }
+        }
+    }
+    let gone = new Inst(f.value(Ty::Bool), Op::RcDec { src: old, guard: Option::None });
+    if x.at < 0 {
+        out.push(gone);
+        f.blocks[x.block].term = Option::Some(
+            Term::Return { lo: Option::Some(made), hi: Option::None, more: [] },
+        );
+    } else {
+        let to = themselves_with(f, old, made);
+        out.push(new Inst(insts[at].dest, renamed(insts[at].op, to)));
+        out.push(gone);
+        for k in at + 1..insts.len() {
+            out.push(insts[k]);
+        }
+    }
+    f.blocks[x.block].insts = out;
+}
+
+fn themselves_with(Func f, int old, int now) -> Vec<int> {
+    let to = themselves(f);
+    to[old] = now;
+    return to;
+}

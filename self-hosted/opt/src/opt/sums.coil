@@ -1,0 +1,769 @@
+// What is an object in some cases and not in others: an `Option` or a `Result`
+// of a tuple or an instance, in one word or in two, and an instance of an enum.
+//
+// Where nothing keeps the object, such a value is the words of the object, a
+// word for the case without it, and a word that says which case it is. A word
+// its case does not have is 0. `opt::words` has these cross calls. Here is what
+// reads such a value, and the same function with the words in its place.
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::is_heap_word;
+use mir::inst::reads;
+use mir::rename::renamed;
+use mir::rename::renamed_term;
+use opt::apart::clean_up;
+use opt::apart::read_homes;
+use opt::shape::holds;
+
+/// The word of the case without an object, and the one that says which it is,
+/// among the words of an object, which are numbered from 0.
+const PLAIN: int = -1;
+
+const CASE: int = -2;
+
+/// What a value is.
+#[repr(int)]
+enum Kind {
+    /// An object in each case.
+    Object = 0,
+    /// An `Option` in one word. Case 1 has the object.
+    Some = 1,
+    /// A `Result` in one word. Case 0 has the object, case 1 another one.
+    Ok = 2,
+    /// A word and the one that says what it is, which goes with it.
+    Pair = 3,
+    /// An instance of an enum. The case is its tag.
+    Variant = 4,
+}
+
+/// The values of a function, by what makes and what reads them.
+class Seen {
+    pub f: Func,
+    pub made: Vec<Option<Op>>,
+    pub readers: Vec<Vec<Inst>>,
+    /// The block each is made in.
+    pub block: Vec<int>,
+    /// The numbers it has as constants.
+    pub known: HashMap<int, int>,
+    /// The homes something reads.
+    pub kept: Vec<int>,
+}
+
+impl Seen {
+    pub static fn of(Func f) -> Seen {
+        let s = new Seen(f, [], [], [], HashMap::new(), read_homes(f));
+        for _ in f.types {
+            s.made.push(Option::None);
+            s.readers.push(Vec::new());
+            s.block.push(f.entry);
+        }
+        for b in f.blocks {
+            for i in b.insts {
+                s.made[i.dest] = Option::Some(i.op);
+                s.block[i.dest] = b.id;
+                if let Op::Const { value } = i.op {
+                    if let Const::I64(n) = value {
+                        s.known.insert(i.dest, n);
+                    }
+                }
+                for v in reads(i.op) {
+                    s.readers[v].push(i);
+                }
+            }
+        }
+        return s;
+    }
+
+    /// What `v` is made of by a cast, or -1.
+    pub fn cast_of(int v) -> int {
+        return match self.made[v].unwrap_or(Op::KeepAlive { value: v }) {
+            Op::Cast { kind, to: _, src } => if kind == CastKind::Word {
+                src
+            } else {
+                -1
+            },
+            default => -1,
+        };
+    }
+
+    /// The object in the `Err` that the word `v` is made as, or -1.
+    pub fn err_of(int v) -> int {
+        let x = self.cast_of(v);
+        if x < 0 {
+            return -1;
+        }
+        if let Op::Bin { op, ty: _, lhs, rhs } = self.made[x].unwrap_or(Op::KeepAlive { value: x }) {
+            if op == BinOp::Xor && self.known.get(rhs) == Option::Some(1) {
+                return self.cast_of(lhs);
+            }
+        }
+        return -1;
+    }
+
+    pub fn is_zero(int v) -> bool {
+        let x = self.cast_of(v);
+        return self.known.get(if x < 0 {
+            v
+        } else {
+            x
+        }) == Option::Some(0);
+    }
+}
+
+/// A value of several cases that a function reads.
+class Sum {
+    pub v: int,
+    /// The value beside it that says which case it is, for a pair, or -1.
+    pub beside: int,
+    pub kind: Kind,
+    /// The case with the object.
+    pub full: int,
+    /// The values that are the same one or the object in it.
+    pub names: Vec<int>,
+    /// Of each block, whether the case with the object may get there, and one
+    /// without it.
+    full_in: Vec<bool>,
+    plain_in: Vec<bool>,
+}
+
+/// What becomes of an instruction that reads one.
+enum Act {
+    /// It needs the object.
+    No,
+    /// It is another name.
+    Name,
+    /// Nothing.
+    Gone,
+    /// A word of the object, or `PLAIN` or `CASE`.
+    Word(int),
+    /// It reads the word of the case without an object as it is.
+    Plain,
+    /// Whether the case is the one with this number, or is not.
+    Is(int, bool),
+    /// It gives one owner less. The bits are of the words that are taken over.
+    Less(Option<int>, int),
+    More(Option<int>),
+    Home(int),
+    /// A call that takes the words.
+    Pass,
+}
+
+/// What a function reads of one.
+class Uses {
+    pub slots: Vec<int>,
+    pub types: Vec<Ty>,
+    /// Whether it counts its owners.
+    pub more: bool,
+}
+
+impl Sum {
+    pub static fn of(Seen s, int v, int beside, Kind kind, int full) -> Sum {
+        let x = new Sum(v, beside, kind, full, [v], [], []);
+        if kind == Kind::Pair {
+            x.full_in = x.reached(s, true);
+            x.plain_in = x.reached(s, false);
+        }
+        let k = 0;
+        while k < x.names.len() {
+            let n = x.names[k];
+            k += 1;
+            for i in s.readers[n] {
+                if let Act::Name = x.act(s, n, i) {
+                    if !holds(x.names, i.dest) {
+                        x.names.push(i.dest);
+                    }
+                }
+            }
+        }
+        return x;
+    }
+
+    /// The blocks that the value gets to in the case with the object, or in one
+    /// without.
+    fn reached(Seen s, bool full) -> Vec<bool> {
+        let out: Vec<bool> = [];
+        for _ in s.f.blocks {
+            out.push(false);
+        }
+        let start = s.block[self.v];
+        let work: Vec<int> = [start];
+        out[start] = true;
+        while work.len() > 0 {
+            let b = s.f.blocks[work[work.len() - 1]];
+            work.pop();
+            let never = -1;
+            if let Term::Br { cond, taken, not_taken } = b.end() {
+                if taken != not_taken {
+                    if let Option::Some(yes) = self.says_full(s, cond) {
+                        never = if yes == full {
+                            not_taken
+                        } else {
+                            taken
+                        };
+                    } else if full && self.says_other(s, cond) {
+                        never = taken;
+                    }
+                }
+            }
+            for t in b.targets() {
+                if t != never && !out[t] {
+                    out[t] = true;
+                    work.push(t);
+                }
+            }
+        }
+        return out;
+    }
+
+    /// Whether `cond` is that the case of a pair is the one with the object, or
+    /// that it is not.
+    fn says_full(Seen s, int cond) -> Option<bool> {
+        if let Op::Cmp { op, ty: _, lhs, rhs } = s.made[cond]? {
+            let n = if lhs == self.beside {
+                s.known.get(rhs)?
+            } else if rhs == self.beside {
+                s.known.get(lhs)?
+            } else {
+                return Option::None;
+            };
+            if n == self.full && op == CmpOp::Eq {
+                return Option::Some(true);
+            }
+            if n == self.full && op == CmpOp::Ne {
+                return Option::Some(false);
+            }
+        }
+        return Option::None;
+    }
+
+    /// Whether `cond` is that the case is another one.
+    fn says_other(Seen s, int cond) -> bool {
+        if let Op::Cmp { op, ty: _, lhs, rhs } = s.made[cond].unwrap_or(Op::KeepAlive { value: 0 }) {
+            let n = if lhs == self.beside {
+                s.known.get(rhs)
+            } else if rhs == self.beside {
+                s.known.get(lhs)
+            } else {
+                Option::None
+            };
+            return op == CmpOp::Eq && n.is_some() && n != Option::Some(self.full);
+        }
+        return false;
+    }
+
+    /// Whether only the case without the object gets to `b`.
+    pub fn is_plain(int b) -> bool {
+        return self.kind == Kind::Pair && self.plain_in[b] && !self.full_in[b];
+    }
+
+    fn is_full(int b) -> bool {
+        return self.kind != Kind::Pair || self.full_in[b] && !self.plain_in[b];
+    }
+
+    /// Whether a count with this guard is of the object where there is one.
+    fn guarded(Seen s, Option<int> guard, int b) -> bool {
+        return match guard {
+            Option::None => self.is_full(b),
+            Option::Some(g) => self.says_full(s, g) == Option::Some(true),
+        };
+    }
+
+    /// What becomes of `i`, which reads the name `x`.
+    pub fn act(Seen s, int x, Inst i) -> Act {
+        let b = s.block[i.dest];
+        if self.is_plain(b) && (x == self.v || s.f.ty(x) != Ty::HeapRef) {
+            return if x == self.v {
+                Act::Plain
+            } else {
+                Act::No
+            };
+        }
+        let object = s.f.ty(x) == Ty::HeapRef;
+        return match i.op {
+            Op::Cast { kind, to, src: _ } => {
+                let same = match to {
+                    Ty::F64 => false,
+                    Ty::Bool => false,
+                    default => kind == CastKind::Word,
+                };
+                if same {
+                    Act::Name
+                } else {
+                    Act::No
+                }
+            },
+            Op::GcBarrier { object: _ } => Act::Name,
+            Op::Select { ty: _, cond, yes, no } => if self.kind == Kind::Pair && yes == x &&
+                                                      s.is_zero(no) &&
+                                                      self.says_full(s, cond) ==
+                                                      Option::Some(true) {
+                Act::Name
+            } else {
+                Act::No
+            },
+            Op::RcInc { src: _, guard } => if self.guarded(s, guard, b) {
+                Act::More(guard)
+            } else {
+                Act::No
+            },
+            Op::RcDec { src: _, guard } => if self.guarded(s, guard, b) {
+                Act::Less(guard, 0)
+            } else {
+                Act::No
+            },
+            Op::RcReuse { src: _, moved } => if self.is_full(b) {
+                Act::Less(Option::None, moved)
+            } else {
+                Act::No
+            },
+            Op::HomeStore { home, value: _ } => {
+                // The clean-up may not know that there is no object.
+                let told = self.is_full(b) || self.cast_from(s, x) != self.v;
+                if !holds(s.kept, home) && told {
+                    Act::Home(home)
+                } else {
+                    Act::No
+                }
+            },
+            Op::ClearWord { value: _ } => Act::Gone,
+            Op::KeepAlive { value: _ } => Act::Gone,
+            Op::ProductLoad { object: _, slot } => if object && self.is_full(b) {
+                Act::Word(slot)
+            } else {
+                Act::No
+            },
+            Op::MatchPayload { scrutinee: _, index } => if object && self.is_full(b) {
+                Act::Word(index)
+            } else {
+                Act::No
+            },
+            Op::Cmp { op, ty: _, lhs, rhs } => {
+                let n = s.known.get(if lhs == x {
+                    rhs
+                } else {
+                    lhs
+                });
+                if self.kind == Kind::Some && n == Option::Some(0) &&
+                   (op == CmpOp::Eq || op == CmpOp::Ne) {
+                    Act::Is(0, op == CmpOp::Eq)
+                } else {
+                    Act::No
+                }
+            },
+            Op::Bin { op, ty: _, lhs, rhs } => {
+                let one = s.known.get(if lhs == x {
+                    rhs
+                } else {
+                    lhs
+                }) == Option::Some(1);
+                if self.kind != Kind::Ok || !one {
+                    Act::No
+                } else if op == BinOp::BitAnd {
+                    Act::Word(CASE)
+                } else if op == BinOp::Xor {
+                    Act::Word(PLAIN)
+                } else {
+                    Act::No
+                }
+            },
+            Op::Call {
+                hi: _,
+                more: _,
+                target: _,
+                args: _,
+            } => Act::Pass,
+            Op::Phi { ty: _, args } => {
+                let plain = x == self.v && self.kind == Kind::Pair;
+                for a in args {
+                    plain = plain && (a.value != x || self.is_plain(a.block));
+                }
+                if plain {
+                    Act::Plain
+                } else {
+                    Act::No
+                }
+            },
+            default => Act::No,
+        };
+    }
+
+    /// What the name `x` is by casts alone.
+    fn cast_from(Seen s, int x) -> int {
+        while x != self.v {
+            let y = s.cast_of(x);
+            if y < 0 {
+                return x;
+            }
+            x = y;
+        }
+        return x;
+    }
+
+    /// What `s` reads of it, if it can do without the object. `passes` is
+    /// whether a call, whose place is the value it defines, takes the words of
+    /// this argument.
+    pub fn uses(Seen s, fn(int, Op, int) -> bool passes) -> Option<Uses> {
+        let out = new Uses([], [], false);
+        for x in self.names {
+            for i in s.readers[x] {
+                match self.act(s, x, i) {
+                    Act::No => {
+                        return Option::None;
+                    },
+                    Act::Word(slot) => {
+                        if slot != CASE || self.kind != Kind::Pair {
+                            out.add(
+                                slot,
+                                if slot == PLAIN {
+                                    Ty::HeapRef
+                                } else {
+                                    s.f.ty(i.dest)
+                                },
+                            )?;
+                        }
+                        ();
+                    },
+                    Act::Is(_, _) => {
+                        out.add(CASE, Ty::I64)?;
+                        ();
+                    },
+                    Act::Plain => {
+                        out.add(PLAIN, s.f.ty(self.v))?;
+                        ();
+                    },
+                    Act::More(_) => {
+                        out.more = true;
+                    },
+                    Act::Pass => {
+                        if !passes(i.dest, i.op, x) {
+                            return Option::None;
+                        }
+                        ();
+                    },
+                    default => {},
+                }
+            }
+        }
+        for b in s.f.blocks {
+            let t = b.end();
+            for v in t.uses() {
+                if holds(self.names, v) {
+                    let matches = match t {
+                        Term::JumpIfMatch {
+                            scrutinee,
+                            tag: _,
+                            payloads,
+                            taken: _,
+                            not_taken: _,
+                        } => scrutinee == v && !holds(payloads, v) && self.kind == Kind::Variant,
+                        default => false,
+                    };
+                    if matches {
+                        out.add(CASE, Ty::I64)?;
+                    } else if v == self.v && self.is_plain(b.id) {
+                        out.add(PLAIN, s.f.ty(v))?;
+                    } else {
+                        return Option::None;
+                    }
+                }
+            }
+        }
+        return Option::Some(out);
+    }
+}
+
+impl Uses {
+    /// Notes that word `slot` is read as a `t`.
+    pub fn add(int slot, Ty t) -> Option<bool> {
+        for k in 0..self.slots.len() {
+            if self.slots[k] == slot {
+                self.types[k] = both(self.types[k], t)?;
+                return Option::Some(false);
+            }
+        }
+        self.slots.push(slot);
+        self.types.push(t);
+        return Option::Some(true);
+    }
+}
+
+/// The type of a word that is an `a` in one case and a `b` in another.
+fn both(Ty a, Ty b) -> Option<Ty> {
+    if a == b {
+        return Option::Some(a);
+    }
+    let ints = (a == Ty::I64 || a == Ty::MaybeObj) && (b == Ty::I64 || b == Ty::MaybeObj);
+    if ints {
+        return Option::Some(Ty::MaybeObj);
+    }
+    let numbers = is_number(a) && is_number(b);
+    if numbers {
+        return Option::Some(Ty::I64);
+    }
+    let words = (a == Ty::HeapRef || a == Ty::NicheOpt) && (b == Ty::HeapRef || b == Ty::NicheOpt);
+    if words {
+        return Option::Some(Ty::NicheOpt);
+    }
+    return Option::None;
+}
+
+fn is_number(Ty t) -> bool {
+    return t == Ty::I64 || t == Ty::F64 || t == Ty::Bool;
+}
+
+/// The type of a word that is a `t`, or 0 in a case that does not have it.
+fn or_zero(Ty t) -> Option<Ty> {
+    return match t {
+        Ty::HeapRef => Option::Some(Ty::NicheOpt),
+        Ty::NicheRes => Option::None,
+        Ty::Bottom => Option::None,
+        Ty::Value => Option::None,
+        default => Option::Some(t),
+    };
+}
+
+/// Whether an owner of a word of this type has a count of it.
+fn is_counted(Ty t) -> bool {
+    return is_heap_word(t) || t == Ty::MaybeObj;
+}
+
+/// Whether the bits of a `from` may be taken for a `to` by `as_type`.
+fn can_be(Ty from, Ty to) -> bool {
+    return from == to || from == Ty::I64 || to == Ty::I64 || from == Ty::MaybeObj ||
+           to == Ty::MaybeObj ||
+           is_heap_word(from) && is_heap_word(to);
+}
+
+/// The value `v` as a `to`, with what makes it in `out`.
+fn as_type(Func f, Vec<Inst> out, int v, Ty to) -> int {
+    let from = f.ty(v);
+    if from == to {
+        return v;
+    }
+    let direct = from == Ty::I64 || to == Ty::I64 ||
+                 (from == Ty::MaybeObj || to == Ty::MaybeObj || from == Ty::HeapRef ||
+                  to == Ty::HeapRef);
+    if !direct {
+        v = as_type(f, out, v, Ty::I64);
+    }
+    let w = f.value(to);
+    out.push(new Inst(w, Op::Cast { kind: CastKind::Word, to: to, src: v }));
+    return w;
+}
+
+/// A 0 of type `t`.
+fn zero_of(Func f, Vec<Inst> out, Ty t) -> int {
+    let c = match t {
+        Ty::F64 => Const::F64(0),
+        Ty::Bool => Const::Bool(false),
+        default => Const::I64(0),
+    };
+    let own = match t {
+        Ty::F64 => t,
+        Ty::Bool => t,
+        default => Ty::I64,
+    };
+    let v = f.value(own);
+    out.push(new Inst(v, Op::Const { value: c }));
+    return as_type(f, out, v, t);
+}
+
+fn number_of(Func f, Vec<Inst> out, int n) -> int {
+    let v = f.value(Ty::I64);
+    out.push(new Inst(v, Op::Const { value: Const::I64(n) }));
+    return v;
+}
+
+/// Reads `words`, by their numbers, in `f` in place of `x`. `owned` is whether
+/// `f` owns it and with it the words. Whether nothing else reads it.
+fn read_words(Func f, Sum x, HashMap<int, int> words, bool owned) -> bool {
+    let s = Seen::of(f);
+    let homes: HashMap<int, int> = HashMap::new();
+    let counted: Vec<int> = [];
+    if owned {
+        // In the order of the words, `PLAIN` first.
+        let last = PLAIN;
+        for slot in words.keys() {
+            if slot > last {
+                last = slot;
+            }
+        }
+        for slot in PLAIN..last + 1 {
+            if let Option::Some(v) = words.get(slot) {
+                if (slot >= 0 || x.kind != Kind::Pair) && is_counted(f.ty(v)) {
+                    counted.push(slot);
+                }
+            }
+        }
+    }
+    let new_homes: Vec<int> = [];
+    if counted.len() > 0 && f.cleanup.is_some() {
+        for n in x.names {
+            for i in s.readers[n] {
+                if let Act::Home(_) = x.act(s, n, i) {
+                    for slot in counted {
+                        if !homes.contains(slot) {
+                            homes.insert(slot, f.homes.len());
+                            new_homes.push(f.homes.len());
+                            f.homes.push(Ty::I64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let to: Vec<int> = [];
+    for v in 0..f.types.len() {
+        to.push(v);
+    }
+    for b in 0..f.blocks.len() {
+        let some = false;
+        for i in f.blocks[b].insts {
+            for v in reads(i.op) {
+                some = some || holds(x.names, v);
+            }
+        }
+        if !some {
+            continue;
+        }
+        let out: Vec<Inst> = [];
+        for i in f.blocks[b].insts {
+            let n = -1;
+            for v in reads(i.op) {
+                if holds(x.names, v) {
+                    n = v;
+                }
+            }
+            if n < 0 {
+                out.push(i);
+                continue;
+            }
+            match x.act(s, n, i) {
+                Act::Word(slot) => {
+                    let v = if let Option::Some(w) = words.get(slot) {
+                        w
+                    } else {
+                        zero_of(f, out, f.ty(i.dest))
+                    };
+                    to[i.dest] = as_type(f, out, v, f.ty(i.dest));
+                },
+                Act::Plain => {
+                    let w = words.get(PLAIN).unwrap_or(x.v);
+                    let change = themselves_but(f, x.v, as_type(f, out, w, f.ty(x.v)));
+                    out.push(new Inst(i.dest, renamed(i.op, change)));
+                },
+                Act::Is(n, same) => {
+                    let op = Op::Cmp {
+                        op: if same {
+                            CmpOp::Eq
+                        } else {
+                            CmpOp::Ne
+                        },
+                        ty: Ty::I64,
+                        lhs: words.get(CASE).unwrap_or(0),
+                        rhs: number_of(f, out, n),
+                    };
+                    out.push(new Inst(i.dest, op));
+                },
+                Act::More(guard) => {
+                    for slot in counted {
+                        let v = words.get(slot).unwrap_or(0);
+                        let op = Op::RcInc { src: v, guard: guard };
+                        out.push(new Inst(f.value(Ty::Bool), op));
+                    }
+                },
+                Act::Less(guard, moved) => {
+                    for slot in counted {
+                        if let Option::Some(h) = homes.get(slot) {
+                            let op = Op::HomeStore { home: h, value: number_of(f, out, 0) };
+                            out.push(new Inst(f.value(Ty::Bool), op));
+                        }
+                    }
+                    for slot in counted {
+                        if slot >= 0 && slot < 62 && moved & (1 << slot) != 0 {
+                            continue;
+                        }
+                        let v = words.get(slot).unwrap_or(0);
+                        let op = Op::RcDec { src: v, guard: guard };
+                        out.push(new Inst(f.value(Ty::Bool), op));
+                    }
+                    if let Op::RcReuse { src: _, moved: _ } = i.op {
+                        out.push(new Inst(i.dest, Op::Const { value: Const::I64(0) }));
+                    }
+                },
+                Act::Home(home) => {
+                    let zero = number_of(f, out, 0);
+                    out.push(new Inst(i.dest, Op::HomeStore { home: home, value: zero }));
+                    for slot in counted {
+                        if let Option::Some(h) = homes.get(slot) {
+                            let v = as_type(f, out, words.get(slot).unwrap_or(0), Ty::I64);
+                            let op = Op::HomeStore { home: h, value: v };
+                            out.push(new Inst(f.value(Ty::Bool), op));
+                        }
+                    }
+                },
+                Act::No => {
+                    return false;
+                },
+                Act::Pass => {
+                    return false;
+                },
+                default => {},
+            }
+        }
+        f.blocks[b].insts = out;
+    }
+    for v in to.len()..f.types.len() {
+        to.push(v);
+    }
+    for b in 0..f.blocks.len() {
+        let out: Vec<Inst> = [];
+        for i in f.blocks[b].insts {
+            out.push(new Inst(i.dest, renamed(i.op, to)));
+        }
+        let end = renamed_term(f.blocks[b].end(), to);
+        if let Term::JumpIfMatch {
+            scrutinee,
+            tag,
+            payloads: _,
+            taken,
+            not_taken,
+        } = end {
+            if holds(x.names, scrutinee) {
+                let cond = f.value(Ty::Bool);
+                let op = Op::Cmp {
+                    op: CmpOp::Eq,
+                    ty: Ty::I64,
+                    lhs: words.get(CASE).unwrap_or(0),
+                    rhs: number_of(f, out, tag),
+                };
+                out.push(new Inst(cond, op));
+                end = Term::Br { cond: cond, taken: taken, not_taken: not_taken };
+            }
+        } else if x.kind == Kind::Pair && x.is_plain(b) && holds(end.uses(), x.v) {
+            let w = words.get(PLAIN).unwrap_or(x.v);
+            end = renamed_term(end, themselves_but(f, x.v, as_type(f, out, w, f.ty(x.v))));
+        }
+        f.blocks[b].insts = out;
+        f.blocks[b].term = Option::Some(end);
+    }
+    clean_up(f, new_homes);
+    return true;
+}
+
+fn themselves_but(Func f, int v, int w) -> Vec<int> {
+    let to: Vec<int> = [];
+    for x in 0..f.types.len() {
+        to.push(x);
+    }
+    to[v] = w;
+    return to;
+}

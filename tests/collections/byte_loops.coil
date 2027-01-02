@@ -1,0 +1,140 @@
+// Loops over arrays of bytes, and over arrays of numbers of which only a byte is used.
+use tests::assert;
+use task::{scope, Scope, TaskError};
+
+fn bytes_to(int n) -> Vec<byte> {
+    let out: Vec<byte> = [];
+    for i in 0..n {
+        out.push((i * 7 & 255) as byte);
+    }
+    return out;
+}
+
+#[inline(never)]
+fn mixed(Vec<byte> data, int n) -> int {
+    let h = 0;
+    for i in 0..n {
+        h = ((h << 3) ^ (data[i] as int)) + (data[i + 1] as int);
+        h = h & 65535;
+    }
+    return h;
+}
+
+test("bytes next to each other") {
+    let by_hand = 0;
+    for i in 0..299 {
+        by_hand = (((by_hand << 3) ^ (i * 7 & 255)) + ((i + 1) * 7 & 255)) & 65535;
+    }
+    assert!(mixed(bytes_to(300), 299) == by_hand);
+    assert!(mixed(bytes_to(1), 0) == 0);
+}
+
+
+// The elements are numbers: the last byte of each is used, or that and the number.
+#[inline(never)]
+fn last_bytes(Vec<int> xs) -> int {
+    let h = 0;
+    for i in 0..xs.len() {
+        h += xs[i] & 255;
+    }
+    return h;
+}
+
+#[inline(never)]
+fn with_rest(Vec<int> xs) -> int {
+    let h = 0;
+    for i in 0..xs.len() {
+        let x = xs[i];
+        h += (x & 255) * 1000 + x / 256;
+    }
+    return h;
+}
+
+test("numbers of which a byte is used") {
+    let xs: Vec<int> = [1, 256, 511, -1, 70000, 255];
+    assert!(last_bytes(xs) == 1 + 0 + 255 + 255 + 112 + 255);
+    assert!(with_rest(xs) == 878000 + 0 + 1 + 1 + 0 + 273 + 0);
+    assert!(last_bytes([]) == 0);
+}
+
+#[inline(never)]
+fn turned(Vec<byte> from, int by) -> Vec<byte> {
+    let to = from;
+    let n = from.len();
+    for i in 0..n {
+        to[(i + by) % n] = ((from[i] as int) + 200 & 255) as byte;
+    }
+    return to;
+}
+
+#[inline(never)]
+fn cut_in_place(Vec<int> xs) {
+    for i in 0..xs.len() {
+        xs[i] = xs[i] * 3 & 255;
+    }
+    for i in 1..xs.len() {
+        xs[i] = xs[i - 1] + 300;
+    }
+}
+
+test("stores") {
+    let t = turned(bytes_to(100), 3);
+    for i in 0..100 {
+        assert!((t[(i + 3) % 100] as int) == ((i * 7 & 255) + 200 & 255));
+    }
+    let xs: Vec<int> = [100, 200, 300, 400];
+    cut_in_place(xs);
+    assert!(xs[0] == 44 && xs[1] == 344 && xs[2] == 644 && xs[3] == 944);
+}
+
+#[inline(never)]
+fn counted(int n) -> int {
+    let b = bytes_to(4);
+    for i in 0..n {
+        b[i] = (i & 255) as byte;
+    }
+    return b.len();
+}
+
+// The sum of a loop that cannot overflow, and of one that can.
+#[inline(never)]
+fn sums(Vec<byte> b, int from) -> int {
+    let s = from;
+    for i in 0..b.len() {
+        s += b[i] as int;
+    }
+    return s;
+}
+
+test("a sum up to the largest integer") {
+    assert!(sums(bytes_to(3), 9223372036854775807 - 21) == 9223372036854775807);
+}
+
+/// What the panic of one of these says, or "ok".
+fn message(int which, int n) -> string {
+    let r = scope(fn (Scope s) use (which, n) {
+        let _ = s
+            .spawn(
+                fn () use (which, n) => match which {
+                    0 => mixed(bytes_to(300), n),
+                    1 => counted(n),
+                    default => sums(bytes_to(3), 9223372036854775807 - n),
+                },
+            );
+        0
+    });
+    return match r {
+        Result::Ok(_) => "ok",
+        Result::Err(TaskError::Panicked(m)) => m,
+        Result::Err(_) => "other",
+    };
+}
+
+test("one element too far, and a sum that is too large") {
+    assert!(message(0, 299) == "ok");
+    assert!(message(0, 300) == "index out of bounds");
+    assert!(message(1, 4) == "ok");
+    assert!(message(1, 5) == "index out of bounds");
+    assert!(message(2, 21) == "ok");
+    assert!(message(2, 20) == "integer overflow");
+}

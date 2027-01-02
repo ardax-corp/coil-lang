@@ -1,0 +1,152 @@
+// A function that writes to an object of its caller's: what it wrote is there after the call,
+// whatever way the words went, and a second name of the object keeps what it had.
+use tests::assert;
+
+class Rng {
+    pub seed: int,
+    pub drawn: int,
+}
+
+impl Rng {
+    #[inline(never)]
+    pub fn next() -> int {
+        self.seed = (self.seed * 1103515245 + 12345) & 2147483647;
+        self.drawn += 1;
+        return self.seed;
+    }
+
+    #[inline(never)]
+    pub fn twice() -> int {
+        let a = self.next();
+        return a ^ self.next();
+    }
+}
+
+fn drawn(int n) -> Rng {
+    let r = new Rng(42, 0);
+    let x = 0;
+    for i in 0..n {
+        if i % 2 == 0 {
+            x ^= r.next();
+        } else {
+            x ^= r.twice();
+        }
+    }
+    r.seed ^= x;
+    return r;
+}
+
+test("a method that writes, alone and by another") {
+    let same = new Rng(42, 0);
+    let x = same.next();
+    x ^= same.next();
+    x ^= same.next();
+    let r = drawn(2);
+    assert!(r.drawn == 3 && same.drawn == 3);
+    assert!(r.seed == same.seed ^ x);
+}
+
+class Point {
+    pub x: float,
+    pub y: float,
+    pub name: string,
+    pub on: bool,
+}
+
+#[inline(never)]
+fn moved(Point p, float by, bool turn) {
+    if by < 0.0 {
+        return;
+    }
+    p.x += by;
+    if turn {
+        p.on = !p.on;
+        p.y = p.x;
+    }
+}
+
+fn path(int n) -> float {
+    let p = new Point(0.0, 0.5, "p", false);
+    for i in 0..n {
+        moved(p, i as float - 1.0, i % 3 == 0);
+    }
+    return if p.on {
+        p.x + p.y + p.name.len() as float
+    } else {
+        -(p.x + p.y)
+    };
+}
+
+test("only some ways write") {
+    assert!(path(0) == -0.5);
+    assert!(path(1) == -0.5);
+    assert!(path(3) == -1.5);
+    assert!(path(4) == 3.0 + 3.0 + 1.0);
+    assert!(path(7) == -(15.0 + 15.0));
+}
+
+#[inline(never)]
+fn both(Rng a, Rng b) -> int {
+    a.seed += 1;
+    b.seed += 10;
+    return a.seed + b.seed;
+}
+
+test("one object as two arguments, and a second name") {
+    let r = new Rng(1, 0);
+    assert!(both(r, r) == 24);
+    assert!(r.seed == 12);
+    let a = new Rng(1, 0);
+    let b = new Rng(2, 0);
+    assert!(both(a, b) == 14);
+    assert!(a.seed == 2 && b.seed == 12);
+    let c = a;
+    assert!(both(c, b) == 25);
+    assert!(a.seed == 2 && c.seed == 3 && b.seed == 22);
+}
+
+// It writes and gives an object of its own.
+#[inline(never)]
+fn split(Rng r, int by) -> (int, int, int) {
+    r.seed -= by;
+    r.drawn += 1;
+    return (r.seed / by, r.seed % by, by);
+}
+
+#[inline(never)]
+fn maybe(Rng r) -> Option<(int, int)> {
+    if r.seed < 5 {
+        return None;
+    }
+    r.seed -= 5;
+    return Some((r.seed, r.drawn));
+}
+
+test("a result of several words and what is written") {
+    let r = new Rng(50, 0);
+    let s = 0;
+    while let Some(t) = maybe(r) {
+        let (a, b, c) = split(r, 3);
+        s += t[0] + t[1] * 100 + a + b + c;
+    }
+    assert!(r.seed == 2 && r.drawn == 6);
+    assert!(s == (45 + 37 + 29 + 21 + 13 + 5) + 1500 + (14 + 0 + 3) + (11 + 1 + 3) + (8 + 2 + 3) +
+                 (6 + 0 + 3) + (3 + 1 + 3) + (0 + 2 + 3));
+}
+
+#[inline(never)]
+fn down(Rng r, int n) -> int {
+    if n == 0 {
+        return r.seed;
+    }
+    r.seed += n;
+    let x = down(r, n - 1);
+    r.drawn += x;
+    return x + 1;
+}
+
+test("a function that calls itself with it") {
+    let r = new Rng(0, 0);
+    assert!(down(r, 4) == 14);
+    assert!(r.seed == 10 && r.drawn == 10 + 11 + 12 + 13);
+}
