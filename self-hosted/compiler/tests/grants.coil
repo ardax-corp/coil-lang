@@ -37,7 +37,11 @@ fn find(string path) -> Option<string> {
 }
 
 fn compiled(string source, string flags) -> Program {
-    return compile_for(source, find, machine_of(flags.split(" "), source));
+    return compile_for(
+        source,
+        find,
+        machine_of(("--prelude ../../compiler/src/prelude " + flags).split(" "), source),
+    );
 }
 
 /// `CODE message` of each error of `source` where `flags` are given, those of a module
