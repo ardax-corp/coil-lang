@@ -1,0 +1,21 @@
+// @expected E0413
+// A `pure` function that gives an impure one to a function value it was given: what
+// the value calls is not known, so the effects of what goes to it count (#3865).
+use io::sync::println;
+
+fn loud(int x) -> int {
+    let _ = println("x");
+    return x;
+}
+
+fn apply(int -> int f) -> int {
+    return f(1);
+}
+
+pure fn g((int -> int) -> int f) -> int {
+    return f(loud);
+}
+
+fn main() {
+    let _ = g(apply);
+}
