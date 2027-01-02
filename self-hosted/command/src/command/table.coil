@@ -134,6 +134,13 @@ fn making() -> Vec<Flag> {
         ),
         switch("opt", "", "Make faster code, which takes longer").repeated(),
         valued(
+            "fold-calls",
+            "",
+            "WHEN",
+            "values:on,off",
+            "Compute calls whose arguments are known while compiling (default: on)",
+        ),
+        valued(
             "link",
             "",
             "FILE",

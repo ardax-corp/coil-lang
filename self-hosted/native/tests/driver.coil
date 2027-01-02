@@ -50,6 +50,12 @@ test("package takes a file, flags and the name of the program") {
     assert!(why(["package", "a.coil", "-o"]).contains("a value is required"));
 }
 
+test("fold-calls is on or off") {
+    let p = from(["package", "--fold-calls=off", "a.coil"])?;
+    assert!(p.file == "a.coil" && p.flags.join(" ") == "--fold-calls off");
+    assert!(why(["package", "--fold-calls", "no", "a.coil"]).contains("on, off"));
+}
+
 test("each machine has its own C compiler") {
     let (cc, _) = linker("x86_64", "linux", true, "")?;
     assert!(cc == "cc");

@@ -3,83 +3,50 @@
 use armature::image::Plan;
 use armature::image_memory::link_into;
 use collections::map::HashMap;
-use mem::raw::{load64, store64, store8};
+use mem::raw::{load64, store64};
 use native::code::said;
 use native::counters::COUNTERS;
-use string::to_bytes;
-
-/// What `mmap` and `mprotect` take, the same on Linux for every processor.
-const READ: int = 1;
-
-const WRITE: int = 2;
-
-const RUN: int = 4;
-
-const PRIVATE_ANONYMOUS: int = 0x22;
-
-const PAGE_SIZE: int = 30;
-
-/// `RTLD_NOW | RTLD_GLOBAL`.
-const OPEN_FOR_ALL: int = 0x102;
+use native::counts::Counters;
+use native::stubs::SYNC;
+use native::system::count_for_main;
+use native::system::function;
+use native::system::open_library;
+use native::system::pages;
+use native::system::publish;
+use native::system::stack;
+use native::system::words_for_c;
 
 extern "c" {
-    fn mmap(int at, int n, int32 access, int32 flags, int32 file, int from) -> int;
-    fn mprotect(int at, int n, int32 access) -> int32;
-    fn sysconf(int32 name) -> int;
-    fn malloc(int n) -> int;
-    fn dlopen(int name, int32 how) -> int;
-    fn dlsym(int library, int name) -> int;
     fn bsearch(int key, int base, int n, int size, int compare) -> int;
-}
-
-fn page_size() -> int {
-    return sysconf(PAGE_SIZE);
 }
 
 /// A program that is ready to run.
 shared class Loaded {
     base: int,
-    size: int,
-    plan: Plan,
-}
-
-/// Bytes for C, with a 0 behind them. They stay until the process ends.
-fn text_for_c(string text) -> int {
-    let bytes = to_bytes(text);
-    let at = malloc(bytes.len() + 1);
-    for i in 0..bytes.len() {
-        store8(at + i, bytes[i] as int);
-    }
-    store8(at + bytes.len(), 0);
-    return at;
+    find: fn(string) -> int,
+    /// What it was made from, here.
+    pub plan: Option<Plan>,
+    /// The file that has it for another process, or "" (`native::carried`).
+    pub file: string,
+    /// Where its probes count.
+    pub counters: Option<Counters>,
 }
 
 /// Opens the libraries a program is linked with, so that `loaded` finds their functions.
 fn open_libraries(Vec<string> names) -> Result<unit, string> {
     for name in names {
-        if dlopen(text_for_c(name), OPEN_FOR_ALL) == 0 {
+        if !open_library(name) {
             raise "cannot open the library " + name;
         }
     }
     return Result::Ok(());
 }
 
-/// Where everything is that the image has not itself.
-fn found(Plan plan) -> Result<HashMap<string, int>, string> {
+/// Where the functions `names` are, which the image has not itself.
+fn found(Vec<string> names) -> Result<HashMap<string, int>, string> {
     let out: HashMap<string, int> = HashMap::new();
-    for name in plan.imports() {
-        // `atexit` is in what `cc` puts in a program, not in the library. `on_exit` is, and
-        // calls the function with two arguments more than it reads.
-        let at = dlsym(
-            0,
-            text_for_c(
-                if name == "atexit" {
-                    "on_exit"
-                } else {
-                    name
-                },
-            ),
-        );
+    for name in names {
+        let at = function(name);
         if at == 0 {
             raise "nothing has the function `" + name + "`";
         }
@@ -91,65 +58,56 @@ fn found(Plan plan) -> Result<HashMap<string, int>, string> {
 /// Puts the image in memory: first to write, then its code to run and its constants to
 /// read.
 fn loaded(Plan plan) -> Result<Loaded, string> {
-    if target::os() != "linux" || target::arch() != "x86_64" {
-        // Elsewhere other calls give memory, and ARM asks for its caches to be emptied.
-        raise "programs run from memory only on x86-64 Linux yet, `coil package` makes one";
-    }
-    let imports = found(plan)?;
-    let base = mmap(0, plan.size, READ | WRITE, PRIVATE_ANONYMOUS, -1, 0);
-    if base <= 0 {
+    let imports = found(plan.imports())?;
+    let base = pages(plan.size);
+    if base == 0 {
         raise "no memory for the program's code";
     }
     if let Result::Err(why) = link_into(plan, base, imports, base, plan.size) {
         raise "the program's code in memory: " + said(why);
     }
-    if mprotect(base, plan.writable, READ) != 0 || mprotect(base, plan.readonly, READ | RUN) != 0 {
+    let find = fn (string symbol) use (plan) => plan.offset(symbol).unwrap_or(-1);
+    let program = ready(base, plan.readonly, plan.writable, find)?;
+    program.plan = Option::Some(plan);
+    return Result::Ok(program);
+}
+
+/// The program whose image is at `base`, with `code` bytes of code and then constants up to
+/// `end`. `find` gives where in it a symbol is, or -1.
+fn ready(int base, int code, int end, string -> int find) -> Result<Loaded, string> {
+    if !publish(base, code, end) {
         raise "this system lets no program run code it has made";
     }
-    return Result::Ok(new Loaded(base, plan.size, plan));
+    let program = new Loaded(base, find, Option::None, "", Option::None);
+    if let Result::Ok(sync) = program.at(SYNC) {
+        let _ = call_at(sync, base, base + code);
+    }
+    return Result::Ok(program);
 }
 
 /// The end of `n` bytes of memory for a stack.
 fn stack_of(int n) -> Result<int, string> {
-    let at = mmap(0, n, READ | WRITE, PRIVATE_ANONYMOUS, -1, 0);
-    if at <= 0 {
+    let end = stack(n);
+    if end == 0 {
         raise "no memory for a stack";
     }
-    return Result::Ok(at + n);
-}
-
-/// The texts as C has the arguments of `main`.
-fn words_for_c(Vec<string> argv) -> int {
-    let words = malloc(8 * (argv.len() + 1));
-    for i in 0..argv.len() {
-        store64(words + 8 * i, text_for_c(argv[i]));
-    }
-    store64(words + 8 * argv.len(), 0);
-    return words;
-}
-
-/// Zeros, which stay until the process ends.
-fn zeros_for_c(int n) -> int {
-    let at = malloc(n);
-    for i in 0..n {
-        store8(at + i, 0);
-    }
-    return at;
+    return Result::Ok(end);
 }
 
 /// Calls the code at `code` on two words. Gives whether the result is another than 0.
 fn call_at(int code, int a, int b) -> bool {
     // `bsearch` calls what it gets on its first argument and an element. It finds its one
-    // element, at `b`, when that gives 0.
+    // element, at `b`, when that gives 0. Windows does not call it for one at 0.
     return bsearch(a, b, 1, 8, code) == 0;
 }
 
 impl Loaded {
     pub fn at(string symbol) -> Result<int, string> {
-        return match self.plan.offset(symbol) {
-            Result::Ok(offset) => Result::Ok(self.base + offset),
-            Result::Err(_) => Result::Err("the image has no `" + symbol + "`"),
-        };
+        let offset = self.find(symbol);
+        if offset < 0 {
+            raise "the image has no `" + symbol + "`";
+        }
+        return Result::Ok(self.base + offset);
     }
 
     /// Makes `main` run test `n` alone, of a program that `link` made with its tests.
@@ -158,9 +116,10 @@ impl Loaded {
         return Result::Ok(());
     }
 
-    /// Has the probes of the program count in the memory at `at` (`native::counters`).
-    pub fn count_at(int at) -> Result<unit, string> {
-        store64(self.at(COUNTERS)?, at);
+    /// Has the probes of the program count there (`native::counters`).
+    pub fn count_in(Counters counters) -> Result<unit, string> {
+        store64(self.at(COUNTERS)?, counters.at);
+        self.counters = Option::Some(counters);
         return Result::Ok(());
     }
 
@@ -172,6 +131,6 @@ impl Loaded {
         // `bsearch` calls what it gets on its first argument and an element: here on the
         // count of the arguments and on where they are, as C calls `main`. It finds its
         // one element when that gives 0.
-        return Result::Ok(bsearch(argv.len(), words, 1, 8, main) != 0);
+        return Result::Ok(bsearch(count_for_main(argv.len()), words, 1, 8, main) != 0);
     }
 }

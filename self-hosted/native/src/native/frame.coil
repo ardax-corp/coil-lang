@@ -37,6 +37,8 @@ use prelude::num::{wrapping_add, wrapping_mul, wrapping_sub};
 /// Where a value is that has no place in memory yet, but gets one.
 const IN_MEMORY: int = -2;
 
+const LEAST: int = 1 << 63;
+
 static let WRAPPING_ADD: int = host_id("num_wrapping_add");
 
 static let WRAPPING_SUB: int = host_id("num_wrapping_sub");
@@ -727,7 +729,8 @@ impl Frame {
                 if op == UnaryOp::Neg {
                     if !float {
                         if let Option::Some(n) = self.number(src) {
-                            if n != -n {
+                            // The least number has no opposite: the program panics.
+                            if n > LEAST {
                                 self.fix(x.dest, -n);
                                 return true;
                             }

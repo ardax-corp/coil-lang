@@ -4,8 +4,9 @@
 
 use command::model::Command;
 use command::parse::Parsed;
+use compiler::outside::slashed;
 use io::fs::is_dir;
-use text::{Joined, Searchable};
+use text::{Joined, Searchable, Text};
 
 /// `argv` with what is beside the program `own`, unless it names a `--prelude`: the folder
 /// `prelude` with the text of the runtime, and the folder `runtime` for `--runtime`, which is
@@ -33,6 +34,28 @@ fn with_folders(Vec<string> argv, string own) -> Vec<string> {
         out.push(home + "/runtime");
     }
     return out;
+}
+
+/// `argv` with a `--jobs` for a computer with so many cores, unless it has one: 8 at most, as
+/// what one thread does first is not enough work for more.
+fn with_jobs(Vec<string> argv, int cores) -> Vec<string> {
+    for a in argv {
+        if a == "--jobs" {
+            return argv;
+        }
+    }
+    argv.push("--jobs");
+    argv.push(
+        (if cores < 1 {
+            1
+        } else if cores > 8 {
+            8
+        } else {
+            cores
+        })
+            .show(),
+    );
+    return argv;
 }
 
 /// What was asked for.
@@ -73,7 +96,7 @@ fn asked(Command root, Parsed p) -> Result<Package, string> {
         name == "run",
         tests,
         name == "mutate",
-        p.words,
+        Vec::new(),
         name == "debug",
         p.get("x").unwrap_or(""),
         p.has("batch"),
@@ -84,12 +107,15 @@ fn asked(Command root, Parsed p) -> Result<Package, string> {
         p.rest,
         p.flag_words(root),
     );
+    for w in p.words {
+        out.paths.push(slashed(w));
+    }
     if tests {
         return Result::Ok(out);
     }
-    let named = p.get("entry").unwrap_or("");
-    out.file = if p.words.len() > 0 {
-        p.words[0]
+    let named = slashed(p.get("entry").unwrap_or(""));
+    out.file = if out.paths.len() > 0 {
+        out.paths[0]
     } else {
         named
     };
