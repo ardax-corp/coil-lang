@@ -220,7 +220,7 @@ test("the code is the same whether the locals are noted or not") {
             }
             let (g, along) = noted.taken(sample(t), t.rows);
             let how = new Orders(machine.spec, true, 1, "", true);
-            let made = match made_marked(how, isolate(g), along) {
+            let made = match made_marked(how, machine.native()?, isolate(g), along) {
                 Result::Ok(m) => m,
                 Result::Err(_) => panic "no code",
             };
