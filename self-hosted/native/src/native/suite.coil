@@ -28,11 +28,13 @@ use native::contracts::has_contracts;
 use native::examples::Example;
 use native::examples::Mode;
 use native::examples::examples_of;
+use native::headers::budgets;
 use native::headers::codes;
 use native::headers::for_cell;
 use native::headers::has_issue;
 use native::headers::has_needs;
 use native::headers::old_spelling;
+use native::headers::past;
 use native::headers::told;
 use native::headers::unescaped;
 use native::coverage::Coverage;
@@ -60,6 +62,7 @@ use native::runtimes::Runtimes;
 use native::system::page_size;
 use native::system::scratch;
 use string::{format, from_bytes, slice_bytes, to_bytes};
+use syntax::ast::Item;
 use target;
 use text::{Joined, Searchable, Text};
 
@@ -690,14 +693,17 @@ impl Suite {
     /// The program of `file` with this text, and with tests of its contracts.
     pub fn made(string file, string source) -> Result<Linked, string> {
         let make = self.make;
+        let tries = self.tries;
         let find = fn (string path) use (make, file) => make.text_at(file, path);
-        let more = contract_tests(source, find, self.tries);
-        let made = self.make.linked_text(file, source + more);
-        if made.is_err() && more != "" {
-            // A macro may have changed the functions: the file's own tests still run.
-            return self.make.linked_text(file, source);
-        }
-        return made;
+        make.behind = Option::Some(
+            fn (Vec<Item> items, fn(int, int) -> string said) use (find, tries) => contract_tests(
+                items,
+                said,
+                find,
+                tries,
+            ),
+        );
+        return make.linked_text(file, source);
     }
 
     /// Compiles `file` and runs its tests. `at` is what the names of its files in the
@@ -768,6 +774,24 @@ impl Suite {
         return loaded(self.runtimes.image(l, self.make.faster, page_size())?);
     }
 
+    /// The same, where the functions have no more values on the stack than the `// @spills` of
+    /// `source` allow. Those are for the code as it is made without other wishes.
+    fn within(Linked l, string source) -> Result<Loaded, string> {
+        let most = budgets(source)?;
+        if most.len() == 0 ||
+           !self.make.faster ||
+           !self.make.is_plain() ||
+           self.cells.len() > 0 ||
+           !self.runtimes.counts() {
+            return self.ready(l);
+        }
+        let (plan, counts) = self.runtimes.counted(l, true, page_size())?;
+        if let Option::Some(why) = past(most, counts) {
+            raise why;
+        }
+        return loaded(plan);
+    }
+
     /// Whether `file` is not below what was named: one of the project that a test uses, of
     /// which only the contracts and the examples are tried.
     pub fn is_used(string file) -> bool {
@@ -795,7 +819,7 @@ impl Suite {
         if used && l.titles.len() == 0 {
             return out;
         }
-        let program = match self.ready(l) {
+        let program = match self.within(l, source) {
             Result::Ok(program) => program,
             Result::Err(why) => {
                 return as_a_whole(false, why, "");

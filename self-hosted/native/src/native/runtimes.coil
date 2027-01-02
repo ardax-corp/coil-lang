@@ -16,6 +16,7 @@ use native::crew::Orders;
 use native::kept::Kept;
 use native::kept::written;
 use native::machine::Machine;
+use native::program::program_counted;
 use native::program::program_debugged;
 use native::program::program_image;
 use native::program::program_object;
@@ -113,6 +114,24 @@ impl Runtimes {
         );
     }
 
+    /// The same, and how many values each function has on the stack.
+    pub fn counted(Linked l, bool opt, int page) -> Result<(Plan, Vec<(string, int)>), string> {
+        return program_counted(
+            self.orders(opt),
+            self.machine,
+            page,
+            l,
+            self.of(l.memory, Vec::new())?,
+            self.keeper(l, opt, "")?,
+        );
+    }
+
+    /// Whether that is known for its machine, and the numbers are those that `// @spills` is
+    /// written for: others have other registers.
+    pub fn counts() -> bool {
+        return self.machine.facts.arch == "x86_64" && self.machine.spec.linux_abi().is_some();
+    }
+
     /// The same that a debugger can stop (`native::stops`).
     pub fn watched(Linked l, int page, Stops stops) -> Result<Plan, string> {
         return program_watched(
@@ -127,7 +146,7 @@ impl Runtimes {
     }
 
     fn orders(bool opt) -> Orders {
-        return new Orders(self.machine.spec, opt, self.threads, self.folder, false);
+        return new Orders(self.machine.spec, opt, self.threads, self.folder, false, false);
     }
 
     /// What gives the code kept for programs like `l` under a name that ends with `end`.
