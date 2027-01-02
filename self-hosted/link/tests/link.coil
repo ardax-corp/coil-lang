@@ -2,6 +2,8 @@
 // Links small programs and looks at what comes out. That they run is checked by
 // `tools/compare.py`.
 use compiler::compile::compile;
+use compiler::compile::compile_for;
+use compiler::target::machine_of;
 use link::archive::VERSION;
 use link::exports::exported;
 use link::link::Linked;
@@ -19,7 +21,9 @@ use text::Searchable;
 
 /// The program `source`, which needs nothing of the runtime.
 fn linked(string source) -> Result<Linked, string> {
-    return link([new Piece(compile(source), "", ["a.coil"], false, [])], false, Memory::counting());
+    let machine = machine_of(["--prelude", "../../compiler/src/prelude"], source);
+    let program = compile_for(source, fn (string _) => Option::None, machine);
+    return link([new Piece(program, "", ["a.coil"], false, [])], false, Memory::counting());
 }
 
 fn names(Linked l) -> string {

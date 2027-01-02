@@ -28,6 +28,8 @@ use native::code::Code;
 use native::frame::Frame;
 use native::homes::Due;
 use native::homes::Held;
+use native::layout::CTX_RESUME;
+use native::layout::CTX_RESUME_WORD;
 use native::layout::CTX_BAIL;
 use native::layout::CTX_CALLS;
 use native::layout::CTX_GC_DUE;
@@ -77,6 +79,15 @@ use native::names::VIEW;
 use native::names::VIEW_LOAD;
 use native::names::VIEW_STORE;
 use native::names::WITH_HOW;
+use native::waits::AGAIN;
+use native::waits::BACK;
+use native::waits::BEFORE;
+use native::waits::DROP;
+use native::waits::HOW;
+use native::waits::KEPT;
+use native::waits::LEAVING;
+use native::waits::RECORD;
+use native::waits::Waits;
 use native::whole::waits_with_release;
 use opt::shape::holds;
 use string::format;
@@ -185,6 +196,15 @@ static let CORO_CLOSE: int = host_id("coro_close");
 
 static let UNWIND_RESUME: int = host_id("unwind_resume");
 
+/// What a call that may wait is of: a function of the program, a native, a generator to
+/// go on, or a value to give to what goes on with this one.
+enum How {
+    Calls,
+    Runs,
+    Resumes,
+    Yields,
+}
+
 /// A way out: its label, and what it says.
 class Way {
     pub label: int,
@@ -278,6 +298,8 @@ fn body_code(Whole w, int index, Func f, bool pad) -> Result<(Code, Width), stri
         Ranges::new(m),
         0,
         -1,
+        Option::None,
+        [],
     );
     b.write()?;
     return Result::Ok((c, result_width(f)));
@@ -324,6 +346,10 @@ shared class Maker {
     block_now: int,
     /// The address of the record that a debugger has of the frame (`native::stops`), or -1.
     note: int,
+    /// Where it has to leave to wait: its calls that may, and for each the label of the way
+    /// back and that of the call.
+    waits: Option<Waits>,
+    backs: Vec<(int, int)>,
 }
 
 impl Caller for Maker {
@@ -399,6 +425,16 @@ impl Maker {
         }
         if places > 0 {
             m.spill(self.base, at);
+        }
+        if !self.pad && self.w.leaves(self.index, f) {
+            let own = if self.block_at < 0 {
+                bytes
+            } else {
+                0
+            };
+            self.waits = Option::Some(new Waits(self.index, 0, own, -1));
+            c.waits = self.waits;
+            self.back(own);
         }
         self.clear_locals();
         self.begin_stops();
@@ -519,6 +555,146 @@ impl Maker {
                 default => lo,
             },
         );
+    }
+
+    /// Where the function is called again after a wait, in which it kept `own` bytes of its
+    /// memory, goes back to the call it was in.
+    fn back(int own) {
+        let m = self.m;
+        let c = m.c;
+        let f = m.f;
+        let back = c.label();
+        let go = c.label();
+        let more = if f.ret_more.len() > 0 {
+            1 + f.params.len()
+        } else {
+            -1
+        };
+        if let Option::Some(w) = self.waits {
+            w.more = more;
+        }
+        c.branch(c.with(Binary::Ne, c.load32(0, CTX_RESUME), 0), back, go);
+        m.at(back);
+        let given: Vec<int> = [
+            0,
+            if own > 0 {
+                self.base
+            } else {
+                c.int(0)
+            },
+            if more >= 0 {
+                more
+            } else {
+                c.int(0)
+            },
+        ];
+        let _ = c.call(BACK, given);
+        // `native::waits` has the code of this block.
+        c.stop();
+        m.at(go);
+    }
+
+    /// Before a call that may wait if `yes`: the function may come back to it. Gives
+    /// its number for `waited`, -1 where it does not leave to wait.
+    fn may_wait(bool yes) -> int {
+        let c = self.m.c;
+        if let Option::Some(w) = self.waits {
+            if yes {
+                let n = w.count;
+                w.count += 1;
+                let back = c.label();
+                let call = c.label();
+                let at = c.push(Node::Const(Width::I64, n));
+                c.branch(c.push(Node::Direct(BEFORE, [at], Width::I32)), back, call);
+                self.backs.push((back, call));
+                self.m.at(call);
+                return n;
+            }
+        }
+        return -1;
+    }
+
+    /// After call `n` that gave `r`: where it waits, the function leaves, and with a panic
+    /// too if `leaves`. Another `call` goes on by the same call again. What the
+    /// runtime did goes on with the word it waited for. Gives the result.
+    fn waited(int n, int r, How how, int record) -> int {
+        let c = self.m.c;
+        let m = self.m;
+        let leaves = how != How::Yields;
+        if n < 0 {
+            if leaves {
+                self.leave();
+            }
+            return r;
+        }
+        let (back, call) = self.backs[n];
+        let keep = c.label();
+        let next = c.label();
+        let on = if record >= 0 {
+            c.label()
+        } else {
+            next
+        };
+        // A call of the program comes back to the call itself, so its result is the only one.
+        let again = how == How::Calls;
+        let out: Vec<int> = if again {
+            []
+        } else {
+            [r]
+        };
+        let bail = c.with(Binary::Ne, c.load(0, CTX_BAIL), 0);
+        let given: Vec<int> = if record >= 0 {
+            []
+        } else {
+            out
+        };
+        c.branch_with(bail, keep, Vec::new(), on, given);
+        m.at(keep);
+        let own = if self.block_at < 0 && self.base >= 0 {
+            self.base
+        } else {
+            c.int(0)
+        };
+        let with = if record >= 0 {
+            record
+        } else {
+            c.int(0)
+        };
+        let _ = c.call(LEAVING, [c.push(Node::Const(Width::I64, n)), with, 0, own]);
+        if leaves {
+            c.jump(self.way(TRAP_HELPER), Vec::new());
+        } else {
+            c.jump(on, given);
+        }
+        if record >= 0 {
+            // It did not wait.
+            m.at(on);
+            let _ = c.call(DROP, [record]);
+            c.jump(next, out);
+        }
+        m.at(back);
+        if again {
+            c.jump(call, Vec::new());
+            m.at(next);
+            return r;
+        }
+        let kind = c.call(HOW, [0]);
+        let value = c.label();
+        c.branch(c.with(Binary::Eq, kind, AGAIN), call, value);
+        m.at(value);
+        if how == How::Runs {
+            c.store(0, CTX_RET_HI, c.int(0));
+        }
+        let word = c.load(0, CTX_RESUME_WORD);
+        if leaves {
+            let bail = c.with(Binary::Ne, c.load(0, CTX_BAIL), 0);
+            c.branch_with(bail, self.way(TRAP_HELPER), Vec::new(), next, [word]);
+        } else {
+            c.jump(next, [word]);
+        }
+        let first = c.start(next, [Width::I64]);
+        m.block += 1;
+        return first;
     }
 
     /// The first block: where things are, and whether there is stack left.
@@ -844,6 +1020,9 @@ impl Maker {
             }
             if let Op::Phi { ty: _, args: _ } = x.op {} else {
                 self.ask(b, many - 1);
+            }
+            if many == f.blocks[b].insts.len() && self.ends_with(b, x) {
+                return Result::Ok(());
             }
             if is_one_of(handed, x.dest) {
                 continue;
@@ -1424,11 +1603,11 @@ impl Maker {
                 if let Option::Some(v) = send {
                     given = [m.word(handle), m.word(v), c.int(1)];
                 }
+                let n = self.may_wait(self.w.tasks);
                 let before = self.say();
                 let r = self.run("coil_native_resume", given);
                 self.unsay(before);
-                self.leave();
-                self.put(x.dest, r);
+                self.put(x.dest, self.waited(n, r, How::Resumes, -1));
             },
             Op::DoneCoro { handle } => {
                 self.put(x.dest, self.run("coil_native_coro_done", [m.word(handle)]));
@@ -1797,6 +1976,19 @@ impl Maker {
 
     /// One owner more of `src`, or with `how` 1 one less.
     fn count_word(int src, int how) -> Result<unit, string> {
+        if self.w.program.machine.is_wasm() {
+            // A module is downloaded and compiled before it runs, and written in place the
+            // counts are a third of it.
+            let word = self.m.word(src);
+            let _ = if !self.counted(src) {
+                self.run("coil_native_rc", [word, self.m.c.int(how)])
+            } else if how == 0 {
+                self.run("coil_hook_retain", [word])
+            } else {
+                self.run("coil_hook_release", [word])
+            };
+            return Result::Ok(());
+        }
         if self.counted(src) {
             let name = if how == 0 {
                 "coil_hook_retain"
@@ -1970,15 +2162,16 @@ impl Maker {
                     given.push(m.word(args[k]));
                 }
             }
-            self.put(dest, c.call(own, given));
-            self.leave();
+            let n = self.may_wait(self.w.tasks && self.w.enters(id));
+            self.put(dest, self.waited(n, c.call(own, given), How::Runs, -1));
             if let Option::Some(v) = hi {
                 self.put(v, c.load(0, CTX_RET_HI));
             }
             return Result::Ok(());
         }
-        let at = self.words(args, Vec::new());
         let far = self.w.enters(id);
+        let n = self.may_wait(self.w.tasks && far);
+        let at = self.words(args, Vec::new());
         let before = if far {
             self.say()
         } else {
@@ -1988,8 +2181,7 @@ impl Maker {
         if far {
             self.unsay(before);
         }
-        self.leave();
-        self.put(dest, r);
+        self.put(dest, self.waited(n, r, How::Runs, -1));
         if let Option::Some(v) = hi {
             self.put(v, c.load(0, CTX_RET_HI));
         }
@@ -2221,14 +2413,21 @@ impl Maker {
         let m = self.m;
         let c = m.c;
         let to = self.w.of(target);
-        let to_params = self.w.callee(to).params;
         if self.w.is_drop[to] {
             self.drop_of(dest, to, target, args[0]);
             return Result::Ok(());
         }
+        self.direct(dest, hi, more, to, self.given(to, args));
+        return Result::Ok(());
+    }
+
+    /// The words for the function with number `to`, of the values `args`.
+    fn given(int to, Vec<int> args) -> Vec<int> {
+        let m = self.m;
+        let c = m.c;
         let given: Vec<int> = [];
         let k = 0;
-        for ty in to_params {
+        for ty in self.w.callee(to).params {
             given
                 .push(
                     if k >= args.len() {
@@ -2245,8 +2444,47 @@ impl Maker {
                 );
             k += 1;
         }
-        self.direct(dest, hi, more, to, given);
-        return Result::Ok(());
+        return given;
+    }
+
+    /// Whether `x`, the last of block `b`, is a call that ends the function: one among those
+    /// that call each other so, which would take more of the host's stack than there is.
+    /// Elsewhere that stack has room for them. Nobody reads the frame any more, so it tells
+    /// of no panic below it.
+    fn ends_with(int b, Inst x) -> bool {
+        let f = self.m.f;
+        if !self.w.program.machine.is_wasm() ||
+           self.pad ||
+           f.homes.len() > 0 ||
+           self.block_at >= 0 ||
+           self.note >= 0 ||
+           self.waits.is_some() {
+            return false;
+        }
+        if let Op::Call { hi, more, target, args } = x.op {
+            if let Term::Return { lo, hi: high, more: rest } = f.blocks[b].end() {
+                let to = self.w.of(target);
+                let callee = self.w.callee(to);
+                if lo != Option::Some(x.dest) ||
+                   hi != high ||
+                   more.len() > 0 ||
+                   rest.len() > 0 ||
+                   !holds(f.tail_targets, target) ||
+                   self.w.is_drop[to] ||
+                   callee.more ||
+                   callee.width != result_width(f) {
+                    return false;
+                }
+                let all: Vec<int> = [0];
+                for v in self.given(to, args) {
+                    all.push(v);
+                }
+                let c = self.m.c;
+                c.ret(c.push(Node::Direct(body_name(to), all, callee.width)));
+                return true;
+            }
+        }
+        return false;
     }
 
     /// The same on the words `given`.
@@ -2254,6 +2492,7 @@ impl Maker {
         let m = self.m;
         let c = m.c;
         let f = self.w.callee(to);
+        let n = self.may_wait(self.w.waits[to]);
         let all: Vec<int> = [0];
         for v in given {
             all.push(v);
@@ -2272,7 +2511,7 @@ impl Maker {
         if far {
             self.unsay(before);
         }
-        self.leave();
+        let _ = self.waited(n, r, How::Calls, -1);
         if width == Width::I64Pair {
             self.put(dest, c.push(Node::Word(r, 0)));
             if let Option::Some(v) = hi {
@@ -2307,17 +2546,18 @@ impl Maker {
         c.branch(c.with(Binary::Ne, mine, 0), go, next);
         m.at(go);
         let given: Vec<int> = [0, m.word(of)];
+        let n = self.may_wait(self.w.waits[to]);
         let far = self.w.reach[to];
         let before = if far {
             self.say()
         } else {
             -1
         };
-        let _ = c.call(body_name(to), given);
+        let r = c.call(body_name(to), given);
         if far {
             self.unsay(before);
         }
-        self.leave();
+        let _ = self.waited(n, r, How::Calls, -1);
         c.jump(next, Vec::new());
         m.at(next);
         m.fix(dest, 0);
@@ -2333,14 +2573,16 @@ impl Maker {
     ) -> Result<unit, string> {
         let m = self.m;
         let c = m.c;
+        let n = self.may_wait(self.w.tasks);
         let end = c.label();
         let results: Vec<Width> = [Width::I64];
         if pair.is_some() {
             results.push(Width::I64);
         }
         let before = self.say();
-        // A word that is no object names the code of a method, which has no value.
-        if m.f.ty(callee) != Ty::I64 && dicts == 0 && args.len() <= MOST_GIVEN {
+        // A word that is no object names the code of a method, which has no value. Where the call
+        // may wait the runtime makes it, so that there is one to come back to.
+        if n < 0 && m.f.ty(callee) != Ty::I64 && dicts == 0 && args.len() <= MOST_GIVEN {
             let value = m.word(callee);
             let all: Vec<int> = [0];
             let widths: Vec<Width> = [Width::I64];
@@ -2374,6 +2616,11 @@ impl Maker {
             "coil_native_call_value",
             [m.word(callee), at, c.int(args.len()), c.int(dicts)],
         );
+        if n >= 0 {
+            self.unsay(before);
+            let _ = self.waited(n, r, How::Calls, -1);
+            before = self.say();
+        }
         if let Option::Some(p) = pair {
             // Its two words are in an object.
             self.unsay(before);
@@ -2609,13 +2856,25 @@ impl Maker {
     fn gives(int word) -> int {
         let c = self.m.c;
         let mask = counted_homes(self.m.f);
+        let n = self.may_wait(true);
+        let homes = self.homes;
+        let record = -1;
+        if n >= 0 && homes >= 0 && self.block_at < 0 && mask.is_some() {
+            // The memory of the function is gone as it waits: the record has what the
+            // runtime may look at.
+            record = c.call(RECORD, [c.push(Node::Const(Width::I64, n))]);
+            homes = c.with(Binary::Add, record, KEPT);
+            for h in 0..self.m.f.homes.len() {
+                c.store(homes, 8 * h, c.load(self.homes, 8 * h));
+            }
+        }
         if let Option::Some(bits) = mask {
             if self.homes >= 0 || bits == 0 {
                 c.store(
                     0,
                     CTX_GEN_HOMES,
-                    if self.homes >= 0 {
-                        self.homes
+                    if homes >= 0 {
+                        homes
                     } else {
                         c.int(EMPTY_FRAME)
                     },
@@ -2626,7 +2885,7 @@ impl Maker {
         let before = self.say();
         let r = self.run("coil_native_yield", [word]);
         self.unsay(before);
-        return r;
+        return self.waited(n, r, How::Yields, record);
     }
 
     /// Yields what generator `from` yields, and sends it what this one is sent.
@@ -2640,10 +2899,11 @@ impl Maker {
         c.jump(again, [zero, zero]);
         let send = c.start(again, [Width::I64, Width::I64]);
         m.block += 1;
+        let n = self.may_wait(self.w.tasks);
         let before = self.say();
-        let r = self.run("coil_native_resume", [m.word(from), send, send + 1]);
+        let given = self.run("coil_native_resume", [m.word(from), send, send + 1]);
         self.unsay(before);
-        self.leave();
+        let r = self.waited(n, given, How::Resumes, -1);
         let over = self.run("coil_native_coro_done", [m.word(from)]);
         c.branch(c.with(Binary::Ne, over, 0), done, more);
         m.at(more);
@@ -2673,13 +2933,14 @@ impl Maker {
         m.at(go);
         c.store(0, CTX_BAIL, c.int(0));
         c.store(0, CTX_TRAP, c.int(0));
+        let n = self.may_wait(self.w.tasks && self.w.enters(CORO_CLOSE));
         let slot = c.push(Node::StackSlot(8));
         c.store(slot, 0, m.word(from));
         let before = self.say();
         let given: Vec<int> = [c.int(CORO_CLOSE), c.int(0), slot, c.int(1)];
-        let _ = self.run(self.w.family(CORO_CLOSE), given);
+        let r = self.run(self.w.family(CORO_CLOSE), given);
         self.unsay(before);
-        self.leave();
+        let _ = self.waited(n, r, How::Runs, -1);
         c.store(0, CTX_BAIL, c.int(BAIL_PANIC));
         c.store(0, CTX_TRAP, c.int(TRAP_CLOSE));
         c.jump(next, Vec::new());

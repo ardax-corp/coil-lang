@@ -19,6 +19,8 @@ use armature::ssa::Procedure;
 use armature::ssa::scheduled_graph;
 use collections::map::HashMap;
 use native::trail::Trail;
+use native::waits::Waits;
+use native::waits::paused;
 use string::format;
 
 shared class Code {
@@ -41,6 +43,8 @@ shared class Code {
     numbers: Vec<(int, int)>,
     /// Where in the source all of it comes from, if one is to know.
     pub trail: Option<Trail>,
+    /// The calls of it that may wait, where a function has to leave for that.
+    pub waits: Option<Waits>,
 }
 
 impl Code {
@@ -57,6 +61,7 @@ impl Code {
             HashMap::new(),
             HashMap::new(),
             Vec::new(),
+            Option::None,
             Option::None,
         );
     }
@@ -354,6 +359,9 @@ impl Code {
             if let Result::Err(why) = t.settle(blocks) {
                 raise said(why);
             }
+        }
+        if let Option::Some(w) = self.waits {
+            return paused(g, w);
         }
         return Result::Ok(g);
     }

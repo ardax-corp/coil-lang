@@ -1,6 +1,7 @@
-// What the compiler makes of a file: dump [--root DIR]... FILE prints the HIR
+// What the compiler makes of a file: dump [--root DIR]... [FLAGS] FILE prints the HIR
 // and MIR of each function it takes and why it refuses the others.
-use compiler::compile::compile_with;
+use compiler::compile::compile_for;
+use compiler::target::machine_of;
 use env::args;
 use io::file::read_text;
 use io::sync::print;
@@ -17,7 +18,11 @@ fn main() {
         }
         i += 1;
     }
-    let program = compile_with(source, fn (string path) use (roots) => find(roots, path));
+    let program = compile_for(
+        source,
+        fn (string path) use (roots) => find(roots, path),
+        machine_of(argv, source),
+    );
     print(program.errors(file))?;
     print(program.report())?;
 }

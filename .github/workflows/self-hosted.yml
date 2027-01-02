@@ -58,9 +58,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [packages, corpus]
+        what: [packages, corpus, corpus --wasm]
     steps:
       - uses: actions/checkout@v4
+      - if: contains(matrix.what, '--wasm')
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: actions/download-artifact@v4
         with:
           name: coil-self-hosted-x86_64-linux
