@@ -19,6 +19,14 @@ inputs:
   stdlib-ref:
     description: coil-stdlib branch, tag or commit to clone (empty = default branch).
     default: ""
+  windows:
+    description: >-
+      Also install the Windows toolkit and Wine (`true` or `false`; x86-64
+      Linux runners only). `coil-windows` is then that coil on PATH:
+      `coil-windows test` compiles for Windows and runs the tests as Windows
+      programs, without a Windows runner. See docs/internals/ci-emulation.md
+      for what Wine does not show.
+    default: "false"
 
 outputs:
   coil:
@@ -30,6 +38,12 @@ outputs:
   stdlib:
     description: The coil-stdlib `src` directory (empty unless `stdlib` is true).
     value: ${{ steps.stdlib.outputs.src }}
+  windows-current:
+    description: >-
+      `true` when `coil-windows` was built from the same compiler as `coil`.
+      The edge release gets its Linux toolkit on every push and the Windows
+      one every six hours, so a failure of an older one is not the package's.
+    value: ${{ steps.windows.outputs.current }}
 
 runs:
   using: composite
@@ -130,3 +144,23 @@ runs:
         git -C "$dir" checkout -q --detach FETCH_HEAD
         echo "coil-stdlib $(git -C "$dir" rev-parse --short HEAD)"
         echo "src=$dir/src" >> "$GITHUB_OUTPUT"
+
+    - name: Install coil for Windows, and Wine
+      id: windows
+      if: inputs.windows == 'true'
+      shell: bash
+      env:
+        CHANNEL: ${{ inputs.channel }}
+        COIL: ${{ steps.install.outputs.coil }}
+        BIN_DIR: ${{ steps.install.outputs.bin-dir }}
+      run: |
+        set -euo pipefail
+        "$GITHUB_ACTION_PATH/windows.sh" "$CHANNEL" "$RUNNER_TEMP/coil-windows" "$BIN_DIR"
+        ours="$("$COIL" targets --build-id | tr -d '\r')"
+        theirs="$("$BIN_DIR/coil-windows" targets --build-id | tr -d '\r')"
+        if [[ -n "$ours" && "$ours" == "$theirs" ]]; then
+          echo "current=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "current=false" >> "$GITHUB_OUTPUT"
+          echo "::notice::setup-coil: the Windows toolkit ($theirs) is not built from the compiler of the Linux one ($ours)"
+        fi
