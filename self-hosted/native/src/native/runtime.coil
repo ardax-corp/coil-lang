@@ -18,6 +18,7 @@ use native::names::LAYOUT_VALUES;
 use native::names::MAIN_BODIES;
 use native::names::TEXTS;
 use native::names::THREAD_BODIES;
+use native::wasm::own_names;
 use opt::optimize::optimize_program;
 use string::slice_bytes;
 use text::{Joined, Searchable};
@@ -89,6 +90,11 @@ fn runtime_section(string source, Target machine, Vec<string> more) -> Result<Se
         raise program.errors("<coil>/coil_rt.coil");
     }
     let from_outside = called(source);
+    if machine.arch == "wasm32" {
+        for body in own_names(source) {
+            add(from_outside, body);
+        }
+    }
     for body in more {
         add(from_outside, body);
     }

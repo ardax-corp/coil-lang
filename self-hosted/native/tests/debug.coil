@@ -165,11 +165,11 @@ test("the code with places is the code without") {
             } else {
                 pair(t)
             };
-            let made = match marked(machine.spec, isolate(g), t.rows) {
+            let made = match marked(machine.native()?, isolate(g), t.rows) {
                 Result::Ok(m) => m,
                 Result::Err(_) => panic "no code",
             };
-            let plain = match compile(machine.spec, true, g) {
+            let plain = match compile(machine.native()?, true, g) {
                 Result::Ok(b) => b,
                 Result::Err(_) => panic "no plain code",
             };

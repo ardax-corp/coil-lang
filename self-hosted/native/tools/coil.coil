@@ -26,6 +26,8 @@
 // for `--runtime`. `--link` names an object or a library for `cc`. With `--target TRIPLE`
 // `package` makes a program for another machine, which the C compiler that CC names links, or
 // else the usual one for that machine, and `--strip-symbols none` puts debug information in it.
+// `test --target wasm32-wasip1 --host "COMMAND"` runs the tests as modules of WebAssembly with
+// that command, which gets the name of the module.
 // `--runtime DIR` keeps the runtime's code in a folder, which is for this program and this
 // prelude alone, and `--cache DIR` that of the programs. `--jobs N` threads make code, one for
 // each core without it.
@@ -76,6 +78,15 @@ fn main() {
     }
 }
 
+fn has(Vec<string> argv, string flag) -> bool {
+    for a in argv {
+        if a == flag {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn run(Vec<string> argv) -> Result<unit, string> {
     let what = asked(argv)?;
     if what.args.len() > 0 {
@@ -91,17 +102,17 @@ fn run(Vec<string> argv) -> Result<unit, string> {
     let machine = Machine::asked(argv)?;
     let own = Machine::here()?;
     let here = machine.name() == own.name();
-    if (what.run || what.test) && !here {
+    let hosted = what.test && !what.mutate && machine.is_wasm() && has(argv, "--host");
+    if (what.run || what.test) && !here && !hosted {
         raise "`coil " + argv[0] +
               "` runs programs on this machine: `coil package --target` makes one for " +
               machine.name();
     }
-    let (cc, libraries) = linker(
-        machine.facts.arch,
-        machine.facts.os,
-        here,
-        var("CC").unwrap_or(""),
-    )?;
+    let (cc, libraries) = if machine.is_wasm() {
+        ("", Vec::new())
+    } else {
+        linker(machine.facts.arch, machine.facts.os, here, var("CC").unwrap_or(""))?
+    };
     if what.test {
         // Each file has flags of its own in its header.
         argv.push("--file-flags");
@@ -152,6 +163,19 @@ fn run(Vec<string> argv) -> Result<unit, string> {
         });
     }
     let code = runtimes.object(l, make.faster)?;
+    if machine.is_wasm() {
+        // It is whole as it is.
+        if what.linked.len() > 0 {
+            raise "a module of WebAssembly with C libraries is not possible yet";
+        }
+        if !what.out.ends_with(".wasm") {
+            what.out = what.out + ".wasm";
+        }
+        return match write_bytes(what.out, code) {
+            Result::Ok(_) => Result::Ok(()),
+            Result::Err(_) => Result::Err("cannot write " + what.out),
+        };
+    }
     if machine.is_windows() && !what.out.ends_with(".exe") {
         what.out = what.out + ".exe";
     }
