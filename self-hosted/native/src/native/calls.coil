@@ -464,7 +464,8 @@ trait Caller<T> {
     fn float_of(T x, int value) -> int {}
     /// Leaves the function when the context says so (`CTX_BAIL`).
     fn check(T x) {}
-    /// The number of the body whose address a value is, where a `CodePtr` made it.
+    /// The label of the function that a value names, where a `CodePtr` made it: the runtime
+    /// finds it by that.
     fn body_of(T x, int value) -> Option<int> {}
     /// Before and after a call in which code of the program may run: what the function
     /// does around any call of its own (its record for a trace, what it has read of

@@ -1,0 +1,28 @@
+// @needs ffi
+// @flags --allow-libc
+// A C function calls a function of the program. What the program had been before its
+// functions went into each other is enough to call another one, or none: `format` leaves
+// several behind.
+use string::format;
+
+extern "c" {
+    fn qsort(ptr items, int n, int size, fn(ptr a, ptr b) -> int order);
+    fn calloc(int n, int size) -> ptr;
+    fn free(ptr p);
+}
+
+static let seen = 0;
+
+fn order(ptr a, ptr b) -> int {
+    seen = seen + format("%i-%i", seen, 1).len();
+    return 0;
+}
+
+test("C calls a function that formats text") {
+    let items = calloc(2, 8);
+    qsort(items, 2, 8, order);
+    free(items);
+    if seen != 3 {
+        raise format("the callback counted %i", seen);
+    }
+}
