@@ -280,28 +280,31 @@ impl Folder {
             for b in 0..f.blocks.len() {
                 let insts: Vec<Inst> = Vec::with_capacity(f.blocks[b].insts.len());
                 for x in f.blocks[b].insts {
-                    let words: Vec<Value> = match x.op {
+                    let words: Vec<Value> = [];
+                    match x.op {
                         Op::Call {
                             hi: _,
                             more: _,
                             target,
                             args,
-                        } => if self.pure.contains(target) && all_known(known, args) {
-                            let given: Vec<Value> = [];
-                            for a in args {
-                                given.push(known[a]);
+                        } => {
+                            if self.pure.contains(target) && all_known(known, args) {
+                                let given: Vec<Value> = [];
+                                for a in args {
+                                    given.push(known[a]);
+                                }
+                                words = self.called(f, x, target, given);
                             }
-                            self.called(f, x, target, given)
-                        } else {
-                            []
+                            ();
                         },
-                        Op::LoadStatic { slot } => if let Option::Some(v) = self.constants.get(slot) {
-                            [v]
-                        } else {
-                            []
+                        Op::LoadStatic { slot } => {
+                            if let Option::Some(v) = self.constants.get(slot) {
+                                words.push(v);
+                            }
+                            ();
                         },
-                        default => [],
-                    };
+                        default => {},
+                    }
                     if words.len() == 0 {
                         known[x.dest] = known_of(f, x.op, known, self.program.strings);
                         insts.push(x);
@@ -360,7 +363,7 @@ impl Folder {
         if self.long.contains(key) {
             self.note(f, x.dest);
         }
-        return self.done.get(key).unwrap_or([]);
+        return self.done.get(key).unwrap_or(Vec::new());
     }
 
     fn run(Func f, Inst x, int target, Vec<Value> args, string key) -> Vec<Value> {
