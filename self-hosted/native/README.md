@@ -108,8 +108,15 @@ runtime's functions have their names and nothing else.
     ./coil package --prelude ../../compiler/src/prelude --strip-symbols none hello.coil -o hello
     gdb -ex 'break hello.coil:3' -ex run -ex bt -ex 'info locals' hello
 
-A debugger can print the locals of a program made without `--opt`, in the terms of C++. With
-`--opt` there are none. A value is freed after its last use, and then shows what is there now.
+A debugger can print the locals in the terms of C++. A value is freed after its last use, and then
+shows what is there now.
+
+With `--opt` the code is the same as without debug information, so a local is only there while its
+register or its word of the frame holds it, mostly up to its last use, and after that a debugger
+calls it optimized out. `native::noted` says which values they are and `native::places` follows
+those through the passes. What has several words is listed in parts, `pair._0` and `pair._1`, which
+gdb prints as `print 'pair._0'`. CodeView has no numbers for a part of a function, so on Windows a
+local that became a number is missing.
 
 | Of this | it prints |
 |---|---|
@@ -120,9 +127,10 @@ A debugger can print the locals of a program made without `--opt`, in the terms 
 | an `Option` or a `Result` of objects | the object or 0, and `r.Ok` and `r.Err`, of which one is there (the lowest bit is set for the second) |
 | a string | `text->is` says where its bytes are: `text->as.Inside.text` up to 30, else `text->as.Elsewhere.text` |
 
-`native::described` says it to Armature. `../check.py debugger` looks at such values with the
-debugger of the system. GNU ld 2.42 makes a `.pdb` in which Wine's debugger finds no fields; that of
-lld (`CC=clang` with `-fuse-ld=lld`) has them.
+`native::described` says it to Armature. `../check.py debugger` looks at such values, and at
+the locals of an optimized program, with the debugger of the system. GNU ld 2.42 makes a `.pdb` in
+which Wine's debugger finds no fields and no locals in registers; that of lld (`CC=clang` with
+`-fuse-ld=lld`) has them.
 
 ## `coil debug`
 
@@ -199,6 +207,5 @@ no such program.
 
 What is missing:
 
-- Locals in the debug information of programs made with `--opt`.
 - A generator always has a stack of its own.
 - `#[memory(MarkSweep)]` does not collect in one test of pressure (`tests/mem/marksweep_collect.coil`).
