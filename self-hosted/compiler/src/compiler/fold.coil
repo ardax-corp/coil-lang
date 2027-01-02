@@ -1,0 +1,476 @@
+// What is known when compiling takes the place of what computes it: the call of a function
+// that does nothing but give a result, where its arguments are known, and the read of a
+// constant that is a number or a string.
+//
+// The program is optimized after that, so what follows from a result is found there. A call
+// that panics, runs long or needs what only a running program has stays as it is.
+use collections::map::HashMap;
+use compiler::heap::is_object;
+use compiler::heap::TEXT;
+use compiler::natives::bits_of;
+use compiler::natives::float_of;
+use compiler::program::Program;
+use compiler::run::Machine;
+use compiler::run::arith;
+use compiler::run::float_arith;
+use compiler::run::machine;
+use mir::func::Func;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::UnaryOp;
+use mir::inst::defines;
+use mir::inst::is_numeric;
+use syntax::diagnostic::{Diagnostic, Severity};
+use text::{Joined, Text};
+
+/// How many jumps back and calls one call may take, and all of them.
+const ONE: int = 1000000;
+
+const ALL: int = 20000000;
+
+/// What a call that fails counts as of them.
+const FAILED: int = 10000;
+
+/// What is known of a value: the word it is, or the text of the string.
+enum Value {
+    No,
+    Word(int),
+    Text(string),
+    /// It is known once a call was computed.
+    Later,
+}
+
+fn is_known(Value v) -> bool {
+    return match v {
+        Value::No => false,
+        default => true,
+    };
+}
+
+/// The results of the calls made so far, and the machine that makes them.
+class Folder {
+    pub program: Program,
+    /// Which functions may be run.
+    pure: HashMap<int, bool>,
+    machine: Machine,
+    /// The words of the constants that are numbers or strings.
+    constants: HashMap<int, Value>,
+    /// By the function and its arguments. None for a call that stays.
+    done: HashMap<string, Vec<Value>>,
+    /// The calls that took too long.
+    long: HashMap<string, bool>,
+    left: int,
+    /// Where each string is in the program's.
+    strings: HashMap<string, int>,
+    pub told: Vec<(int, Diagnostic)>,
+}
+
+/// Puts what is known in its place in the functions of `program`. `pure` gets the functions
+/// that are called with known arguments and says which may be run. Gives the notes on calls
+/// that took too long, each with its module.
+fn fold(Program program, Vec<int> -> HashMap<int, bool> pure) -> Vec<(int, Diagnostic)> {
+    let constants = constants_of(program);
+    let asked: Vec<int> = [];
+    let met: HashMap<int, bool> = HashMap::new();
+    let some: Vec<int> = [];
+    for i in 0..program.functions.len() {
+        if let Result::Ok(c) = program.functions[i].code {
+            let known = nothing_of(c.mir);
+            let any = false;
+            for b in c.mir.blocks {
+                for x in b.insts {
+                    match x.op {
+                        Op::Call {
+                            hi: _,
+                            more: _,
+                            target,
+                            args,
+                        } => {
+                            if all_known(known, args) {
+                                known[x.dest] = Value::Later;
+                                any = true;
+                                if !met.contains(target) {
+                                    met.insert(target, true);
+                                    asked.push(target);
+                                }
+                            }
+                        },
+                        Op::LoadStatic { slot } => {
+                            known[x.dest] = constants.get(slot).unwrap_or(Value::No);
+                            any = any || is_known(known[x.dest]);
+                        },
+                        default => {
+                            known[x.dest] = known_of(c.mir, x.op, known, program.strings);
+                        },
+                    }
+                }
+            }
+            if any {
+                some.push(i);
+            }
+        }
+    }
+    if some.len() == 0 {
+        return [];
+    }
+    let strings: HashMap<string, int> = HashMap::new();
+    for s in program.strings {
+        if !strings.contains(s) {
+            strings.insert(s, strings.len());
+        }
+    }
+    let f = new Folder(
+        program,
+        pure(asked),
+        machine(program, ONE),
+        constants,
+        HashMap::new(),
+        HashMap::new(),
+        ALL,
+        strings,
+        [],
+    );
+    for i in some {
+        f.function(i);
+    }
+    program.functions = f.program.functions;
+    program.strings = f.program.strings;
+    return f.told;
+}
+
+fn nothing_of(Func f) -> Vec<Value> {
+    let out: Vec<Value> = Vec::with_capacity(f.types.len());
+    for _ in f.types {
+        out.push(Value::No);
+    }
+    return out;
+}
+
+fn all_known(Vec<Value> known, Vec<int> args) -> bool {
+    for a in args {
+        if !is_known(known[a]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The words of the constants that the program starts with as one number or string, by slot.
+fn constants_of(Program program) -> HashMap<int, Value> {
+    let out: HashMap<int, Value> = HashMap::new();
+    for s in program.made {
+        if !s.constant || s.words != 1 {
+            continue;
+        }
+        if let Result::Ok(c) = program.functions[s.made_by].code {
+            if c.mir.blocks.len() != 1 {
+                continue;
+            }
+            if let Term::Return { lo, hi: _, more: _ } = c.mir.blocks[0].end() {
+                for x in c.mir.blocks[0].insts {
+                    if x.dest != lo.unwrap_or(-1) {
+                        continue;
+                    }
+                    let v = match x.op {
+                        Op::Const { value } => Value::Word(word_of(value)),
+                        Op::String { index } => Value::Text(program.strings[index]),
+                        default => Value::No,
+                    };
+                    if is_known(v) {
+                        out.insert(s.slot, v);
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn word_of(Const c) -> int {
+    return match c {
+        Const::I64(n) => n,
+        Const::F64(bits) => bits,
+        Const::Bool(b) => b as int,
+    };
+}
+
+/// `word` as a value of type `t`.
+fn const_of(int word, Ty t) -> Const {
+    return match t {
+        Ty::F64 => Const::F64(word),
+        Ty::Bool => Const::Bool(word == 1),
+        default => Const::I64(word),
+    };
+}
+
+/// What `op` of `f` gives for what is known of other values.
+fn known_of(Func f, Op op, Vec<Value> known, Vec<string> strings) -> Value {
+    return match op {
+        Op::Const { value } => Value::Word(word_of(value)),
+        Op::String { index } => Value::Text(strings[index]),
+        Op::Unary { op: how, src } => match known[src] {
+            Value::Word(w) => if how == UnaryOp::Not {
+                Value::Word(1 - w)
+            } else if f.types[src] == Ty::F64 {
+                Value::Word(bits_of(-float_of(w)))
+            } else {
+                number(arith(1, 0, w))
+            },
+            default => known[src],
+        },
+        Op::Bin {
+            op: how,
+            ty,
+            lhs,
+            rhs,
+        } => computed(how, ty == Ty::F64, known[lhs], known[rhs]),
+        Op::Cast { kind, to, src } => match known[src] {
+            Value::Word(w) => if kind == CastKind::IntToFloat {
+                Value::Word(bits_of(w as float))
+            } else if kind == CastKind::Word && is_numeric(to) && is_numeric(f.types[src]) {
+                Value::Word(w)
+            } else {
+                Value::No
+            },
+            Value::Later => Value::Later,
+            default => Value::No,
+        },
+        default => Value::No,
+    };
+}
+
+fn number(Result<int, string> r) -> Value {
+    return match r {
+        Result::Ok(n) => Value::Word(n),
+        Result::Err(_) => Value::No,
+    };
+}
+
+fn computed(BinOp op, bool float, Value a, Value b) -> Value {
+    let how: int = op;
+    if let Value::Word(x) = a {
+        if let Value::Word(y) = b {
+            return if float {
+                Value::Word(bits_of(float_arith(how, float_of(x), float_of(y))))
+            } else {
+                number(arith(how, x, y))
+            };
+        }
+    }
+    return if is_known(a) && is_known(b) {
+        Value::Later
+    } else {
+        Value::No
+    };
+}
+
+impl Folder {
+    /// Puts what is known in its place in function `i`.
+    pub fn function(int i) {
+        let code = self.program.functions[i].code;
+        if let Result::Ok(c) = code {
+            let f = c.mir;
+            let known = nothing_of(f);
+            let changed = false;
+            for b in 0..f.blocks.len() {
+                let insts: Vec<Inst> = Vec::with_capacity(f.blocks[b].insts.len());
+                for x in f.blocks[b].insts {
+                    let words: Vec<Value> = [];
+                    match x.op {
+                        Op::Call {
+                            hi: _,
+                            more: _,
+                            target,
+                            args,
+                        } => {
+                            if self.pure.contains(target) && all_known(known, args) {
+                                let given: Vec<Value> = [];
+                                for a in args {
+                                    given.push(known[a]);
+                                }
+                                words = self.called(f, x, target, given);
+                            }
+                            ();
+                        },
+                        Op::LoadStatic { slot } => {
+                            if let Option::Some(v) = self.constants.get(slot) {
+                                words.push(v);
+                            }
+                            ();
+                        },
+                        default => {},
+                    }
+                    if words.len() == 0 {
+                        known[x.dest] = known_of(f, x.op, known, self.program.strings);
+                        insts.push(x);
+                        continue;
+                    }
+                    changed = true;
+                    let k = 0;
+                    for d in defines(x) {
+                        known[d] = words[k];
+                        insts.push(new Inst(d, self.made(words[k], f.types[d])));
+                        k += 1;
+                    }
+                }
+                f.blocks[b].insts = insts;
+            }
+            if changed {
+                c.mir = f;
+                self.program.functions[i].code = Result::Ok(c);
+            }
+        }
+    }
+
+    /// What makes `v`, a value of type `t`.
+    fn made(Value v, Ty t) -> Op {
+        return match v {
+            Value::Word(w) => Op::Const { value: const_of(w, t) },
+            Value::Text(s) => {
+                if !self.strings.contains(s) {
+                    self.strings.insert(s, self.program.strings.len());
+                    self.program.strings.push(s);
+                }
+                Op::String { index: self.strings.get(s).unwrap_or(0) }
+            },
+            default => panic "a value that is not known",
+        };
+    }
+
+    /// The words that the call `x` in `f` of `target` gives for `args`, none if it stays.
+    fn called(Func f, Inst x, int target, Vec<Value> args) -> Vec<Value> {
+        let parts: Vec<string> = [target.show()];
+        for a in args {
+            parts
+                .push(
+                    match a {
+                        Value::Word(w) => w.show(),
+                        Value::Text(s) => "\"" + s.len().show() + ":" + s,
+                        default => "",
+                    },
+                );
+        }
+        let key = parts.join(" ");
+        if !self.done.contains(key) {
+            let words = self.run(f, x, target, args, key);
+            self.done.insert(key, words);
+        }
+        if self.long.contains(key) {
+            self.note(f, x.dest);
+        }
+        return self.done.get(key).unwrap_or(Vec::new());
+    }
+
+    fn run(Func f, Inst x, int target, Vec<Value> args, string key) -> Vec<Value> {
+        let m = self.machine;
+        let given: Vec<int> = [];
+        for a in args {
+            given
+                .push(
+                    match a {
+                        Value::Word(w) => w,
+                        Value::Text(s) => m.heap.literal(s),
+                        default => 0,
+                    },
+                );
+        }
+        if self.left <= 0 {
+            return [];
+        }
+        let most = if self.left < ONE {
+            self.left
+        } else {
+            ONE
+        };
+        m.steps = most;
+        m.seeded = false;
+        m.heap.starts();
+        let out: Vec<Value> = [];
+        match m.call(target, given) {
+            Result::Ok(words) => {
+                self.left -= most - m.steps;
+                let to = defines(x);
+                if words.len() == to.len() {
+                    for k in 0..to.len() {
+                        let v = value_of(words[k], f.types[to[k]], m);
+                        if is_known(v) {
+                            out.push(v);
+                        }
+                    }
+                }
+                if out.len() != to.len() || m.seeded {
+                    out = [];
+                }
+                for w in words {
+                    m.heap.dec(w);
+                }
+                if m.heap.due.len() > 0 {
+                    out = [];
+                    m.dropped = true;
+                }
+            },
+            Result::Err(_) => {
+                // How far it came is not told.
+                self.left -= FAILED;
+                if m.steps < 0 {
+                    self.left -= most - FAILED;
+                    // What is left for all of them may be less than one of them may take.
+                    if most == ONE {
+                        self.long.insert(key, true);
+                    }
+                }
+                m.recover();
+            },
+        }
+        if m.dropped || m.heap.broken || m.heap.full {
+            // What a `drop` does counts where the program runs.
+            self.machine = machine(self.program, ONE);
+            return [];
+        }
+        return out;
+    }
+
+    /// Says that `comptime` would compute the call that makes `dest`.
+    fn note(Func f, int dest) {
+        for l in f.value_locs {
+            if l.key != dest {
+                continue;
+            }
+            let source = self.program.found[l.loc.file].source;
+            // What a macro wrote stands behind it.
+            if let Option::Some(call) = source.slice(l.loc.start, l.loc.end).ok() {
+                let d = Diagnostic::error(
+                    "E0138",
+                    "`" + call + "` could be computed while compiling, but it runs longer than automatic folding allows",
+                    l.loc.start,
+                    l.loc.end,
+                );
+                d.severity = Severity::Note;
+                d.help = Option::Some(
+                    "write `comptime " + call +
+                    "` to compute it while compiling; that makes compilation take longer",
+                );
+                self.told.push((l.loc.file, d));
+            }
+        }
+    }
+}
+
+/// What the word `w` of type `t` is, if the program can have it from the start.
+fn value_of(int w, Ty t, Machine m) -> Value {
+    if is_numeric(t) && !is_object(w) {
+        return Value::Word(w);
+    }
+    if t == Ty::HeapRef && is_object(w) {
+        let o = m.heap.at(w);
+        if o.kind == TEXT {
+            return Value::Text(o.text);
+        }
+    }
+    return Value::No;
+}

@@ -956,6 +956,18 @@ impl Maker {
         // The look at what a release left due waits until the counts are right.
         let owed = false;
         let many = 0;
+        // The test at the end loads them, where it holds: an object of another case may
+        // end before them.
+        let handed: Vec<int> = [];
+        if let Term::JumpIfMatch {
+            scrutinee: _,
+            tag: _,
+            payloads,
+            taken: _,
+            not_taken: _,
+        } = f.blocks[b].end() {
+            handed = payloads;
+        }
         for x in f.blocks[b].insts {
             many += 1;
             if many % LONG == 0 {
@@ -971,6 +983,9 @@ impl Maker {
             }
             if many == f.blocks[b].insts.len() && self.ends_with(b, x) {
                 return Result::Ok(());
+            }
+            if is_one_of(handed, x.dest) {
+                continue;
             }
             if !m.plain(x) {
                 self.op(x)?;
@@ -2851,6 +2866,15 @@ fn entry_graph(Whole w, int index) -> Result<Graph, string> {
     }
     c.ret(r);
     return c.finish(Width::I64);
+}
+
+fn is_one_of(Vec<int> all, int v) -> bool {
+    for x in all {
+        if x == v {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn least(int a, int b) -> int {

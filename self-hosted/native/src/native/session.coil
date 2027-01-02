@@ -1,6 +1,7 @@
 // One program under a debugger: its breakpoints, where it stands, and what its locals are.
 // What `coil-debug` has in `session.rs`. `native::repl` is for a person at a terminal.
 use conv::parse_int;
+use compiler::outside::{is_absolute, slashed};
 use env::cwd;
 use io::sync::eprintln;
 use link::link::Linked;
@@ -21,6 +22,7 @@ use native::watch::Reason;
 use native::watch::Task;
 use native::watch::Watch;
 use string::format;
+use target;
 use text::{Joined, Searchable, Text};
 
 /// `if NAME OP NUMBER` at a breakpoint.
@@ -913,12 +915,13 @@ fn digits(string text) -> bool {
     return text != "";
 }
 
-/// `path` from the root of the file system.
+/// `path` from the root of the file system, to compare: for Windows `C:` and `c:` are the same.
 fn absolute(string path) -> string {
-    let all = if path.starts_with("/") {
+    path = slashed(path);
+    let all = if is_absolute(path) {
         path
     } else {
-        cwd().unwrap_or("") + "/" + path
+        slashed(cwd().unwrap_or("")) + "/" + path
     };
     let out: Vec<string> = [];
     for part in all.split("/") {
@@ -928,7 +931,11 @@ fn absolute(string path) -> string {
             out.push(part);
         }
     }
-    return "/" + out.join("/");
+    return if target::os() == "windows" {
+        out.join("/").to_lower()
+    } else {
+        "/" + out.join("/")
+    };
 }
 
 /// `a.b[1]` as the name of a local and the steps from there.

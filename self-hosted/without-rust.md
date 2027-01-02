@@ -19,7 +19,7 @@ About 318,000 lines of our own, 53,000 of them tests, and 82,000 of Cranelift in
 
 | In Rust | Lines | In Coil |
 |---|---:|---|
-| `parser`, `compiler`, `comptime` | 217,000 | `syntax`, `compiler`, `opt`, `mir`, `link`. Not there: fork-join of loops (`--auto-par`), `--contracts`, `--fold-calls`, `--cow-report`, `--package` and `--dep`, `compiler::verify`, the facts that the language server asks for |
+| `parser`, `compiler`, `comptime` | 217,000 | `syntax`, `compiler`, `opt`, `mir`, `link`. Not there: fork-join of loops (`--auto-par`), `--contracts`, `--cow-report`, `--package` and `--dep`, `compiler::verify`, the facts that the language server asks for |
 | `coil-native`, `coil-runtime`, `coil-host`, `third_party` | 105,000 | `native`, for `package` on all desktop systems and `run` on x86-64 Linux |
 | `coil-wasm`, `coil-wasm-interp` | 13,000 | nothing makes wasm. Code that runs while compiling has `compiler::run` |
 | `src` (`coil`), `coil-args`, `coil-cli`, `reporting`, `common` | 23,000 | `native::driver` has `run`, `package`, `test`, `mutate` and `debug` with some of their flags |
@@ -89,8 +89,7 @@ file says the same as today's.
 
 ### G. What the compiler does not do yet
 
-Fork-join of loops and calls (`--auto-par`), calls with known arguments computed while compiling,
-`--cow-report`, and the programs that run slower than through Cranelift (#3912).
+Fork-join of loops and calls (`--auto-par`), `--cow-report`, and the programs that run slower than through Cranelift (#3912).
 
 ### H. Tests and scripts
 

@@ -13,6 +13,7 @@ use native::order::hex;
 use native::order::number_of;
 use native::order::seed_in;
 use tests::assert;
+use target;
 use text::Searchable;
 
 test("what the header says") {
@@ -30,11 +31,18 @@ test("what the header says") {
 }
 
 test("what a file needs, and the old spelling") {
-    assert!(has_needs("// @needs unix sockets\n", false)?);
-    assert!(!has_needs("// @needs unix sockets\n", true)?);
-    assert!(has_needs("// @needs word64\n", true)?);
-    assert!(!has_needs("// @needs wasm\n", false)?);
-    assert!(has_needs("// @needs wings\n", false).is_err());
+    assert!(has_needs("// @needs ffi sockets
+", false)?);
+    assert!(!has_needs("// @needs unix sockets
+", true)?);
+    assert!(has_needs("// @needs word64
+", true)?);
+    assert!(has_needs("// @needs unix
+", false)? == (target::os() != "windows"));
+    assert!(!has_needs("// @needs wasm
+", false)?);
+    assert!(has_needs("// @needs wings
+", false).is_err());
     assert!(old_spelling("// Output: 3\n").is_some());
     assert!(old_spelling("// The output: 3\n").is_none());
 }

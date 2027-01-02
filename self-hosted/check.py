@@ -13,6 +13,7 @@ what `known_failures_wasm.txt` lists must fail too.
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -125,7 +126,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("what", nargs="?", choices=("packages", "corpus"))
     ap.add_argument("paths", nargs="*", help="files or folders of the corpus")
-    ap.add_argument("--coil", type=Path, default=REPO / "target/self-hosted/coil")
+    ap.add_argument("--coil", type=Path, default=REPO / "target/self-hosted" / ("coil.exe" if os.name == "nt" else "coil"))
     ap.add_argument("--armature", type=Path, metavar="DIR", help="a checkout of Armature")
     ap.add_argument("--stdlib", type=Path, metavar="DIR", help="a checkout of coil-stdlib")
     ap.add_argument("--wasm", action="store_true", help="the corpus as WebAssembly")

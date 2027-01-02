@@ -3,18 +3,18 @@
 // they pass counted. Then a copy of this process compiles each change, and runs the tests
 // that pass its line until one of them fails.
 use clock::{mono_nanos, wall_nanos};
+use compiler::outside::real_path;
 use conv::parse_float;
-use env::var;
 use io::file::read_bytes;
 use io::file::read_text;
 use io::file::write_bytes;
 use io::fs::create_dir_all;
-use io::fs::realpath;
 use io::fs::remove_dir_all;
 use io::sync::eprintln;
 use io::sync::println;
 use link::build::load;
 use native::children::Ended;
+use native::children::Work;
 use native::children::ended;
 use native::children::started;
 use native::coverage::Counted;
@@ -22,15 +22,19 @@ use native::coverage::Coverage;
 use native::coverage::percent;
 use native::json::or_null;
 use native::json::quoted;
+use native::kept::put_int;
+use native::kept::put_text;
 use native::order::seed_in;
 use native::sites::KINDS;
 use native::sites::Site;
 use native::sites::cut;
 use native::sites::kinds_in;
 use native::sites::sites_of;
+use native::suite::Reader;
 use native::suite::Suite;
 use native::suite::is_run;
 use native::suite::many;
+use native::system::scratch;
 use string::{format, from_bytes, to_bytes};
 use text::{Joined, Searchable, Text};
 
@@ -184,6 +188,41 @@ class Plan {
     pub source: int,
     pub site: Site,
     pub watchers: Vec<Watcher>,
+}
+
+/// A source with a change, for the process that tries it.
+class Changed {
+    pub known: Vec<string>,
+    pub text: string,
+    pub watchers: Vec<Watcher>,
+    pub seconds: int,
+}
+
+impl Changed {
+    pub fn packed() -> Vec<byte> {
+        let out: Vec<byte> = [];
+        put_int(out, self.seconds);
+        put_text(out, to_bytes(self.known.join("\n")));
+        put_text(out, to_bytes(self.text));
+        put_int(out, self.watchers.len());
+        for w in self.watchers {
+            put_text(out, to_bytes(w.file));
+            put_text(out, to_bytes(w.name));
+            put_int(out, w.millis);
+        }
+        return out;
+    }
+
+    /// What `packed` wrote to the file at `path`.
+    pub static fn read(string path) -> Changed {
+        let r = new Reader(read_bytes(path).unwrap_or(Vec::new()), 0);
+        let seconds = r.number();
+        let out = new Changed(r.names(), r.text(), [], seconds);
+        for _ in 0..r.number() {
+            out.watchers.push(new Watcher(r.text(), r.text(), r.number()));
+        }
+        return out;
+    }
 }
 
 /// What became of a change, and the test that says so, or "".
@@ -340,7 +379,7 @@ fn root_of(string path) -> string {
             parts.join("/")
         };
     }
-    let real = realpath(path).unwrap_or(path);
+    let real = real_path(path).unwrap_or(path);
     return if real.ends_with("/") {
         real
     } else {
@@ -356,7 +395,7 @@ fn chosen(Coverage c, Vec<string> patterns, Vec<string> tests) -> Vec<int> {
         let name = c.files[at].name;
         let yes = patterns.len() == 0;
         if yes {
-            let real = realpath(c.files[at].known[0]).unwrap_or("");
+            let real = real_path(c.files[at].known[0]).unwrap_or("");
             for path in tests {
                 yes = yes && !real.starts_with(root_of(path));
             }
@@ -484,10 +523,11 @@ fn run_all(
     int seconds,
     Tally tally,
 ) -> Result<unit, string> {
-    let folder = format("%s/coil-mutate-%i", var("TMPDIR").unwrap_or("/tmp"), wall_nanos());
+    let folder = format("%s/coil-mutate-%i", scratch(), wall_nanos());
     if create_dir_all(folder).is_err() {
         raise "cannot make the folder " + folder;
     }
+    suite.keep_in(folder + "/runtime");
     let done: Vec<Option<Verdict>> = [];
     for p in plans {
         done.push(
@@ -509,11 +549,21 @@ fn run_all(
                 let plan = plans[next];
                 let source = sources[plan.source];
                 let at = format("%s/%i", folder, next);
-                let work = fn () use (suite, source, plan, seconds, at) {
-                    let v = tried(suite, source, plan, seconds, at + ".case");
-                    let _ = write_bytes(at + ".told", to_bytes(v.status + "\n" + v.by));
-                    return 0;
-                };
+                let change = new Changed(
+                    source.known,
+                    plan.site.applied(source.text),
+                    plan.watchers,
+                    seconds,
+                );
+                let work = new Work(
+                    fn () use (suite, change, at) => work_on(suite, change, at),
+                    fn () use (suite, change, at) {
+                        if write_bytes(at + ".change", change.packed()).is_err() {
+                            raise "cannot write " + at + ".change";
+                        }
+                        return Result::Ok(suite.words_for(["change", at]));
+                    },
+                );
                 ids.push(started(at + ".out", at + ".err", 1000 * seconds + GRACE, work)?);
                 theirs.push(next);
             }
@@ -555,7 +605,7 @@ fn verdict(string at, Ended how, Plan plan, int seconds) -> Verdict {
             return new Verdict(status, by);
         }
     }
-    if how.late() {
+    if how.late {
         return new Verdict(TIMED_OUT, format("wall clock (%is)", seconds));
     }
     let first = plan.watchers[0];
@@ -569,13 +619,19 @@ fn verdict(string at, Ended how, Plan plan, int seconds) -> Verdict {
     );
 }
 
+/// The work of a process for one change: tries it, and writes what became of it.
+fn work_on(Suite suite, Changed change, string at) -> int {
+    let v = tried(suite, change, at + ".case");
+    let _ = write_bytes(at + ".told", to_bytes(v.status + "\n" + v.by));
+    return 0;
+}
+
 /// Compiles the files of the tests that run the change, and runs those until one fails.
-fn tried(Suite suite, Source source, Plan plan, int seconds, string at) -> Verdict {
-    let until = mono_nanos() / 1000000 + 1000 * seconds;
-    let text = plan.site.applied(source.text);
-    suite.make.changed = Option::Some((source.known, text));
+fn tried(Suite suite, Changed change, string at) -> Verdict {
+    let until = mono_nanos() / 1000000 + 1000 * change.seconds;
+    suite.make.changed = Option::Some((change.known, change.text));
     let files: Vec<string> = [];
-    for w in plan.watchers {
+    for w in change.watchers {
         if files.len() == 0 || files[files.len() - 1] != w.file {
             files.push(w.file);
         }
@@ -603,7 +659,7 @@ fn tried(Suite suite, Source source, Plan plan, int seconds, string at) -> Verdi
         if !any {
             return new Verdict(UNVIABLE, "");
         }
-        for w in plan.watchers {
+        for w in change.watchers {
             if w.file != file {
                 continue;
             }
