@@ -3,6 +3,7 @@
 // first evaluation; reads at a constant index fold to the element. What
 // each read sees is the same as for an array built at every evaluation.
 use tests::assert;
+use task::{scope, Scope, TaskError};
 
 const SQUARES = readonly [0, 1, 4, 9, 16, 25, 36, 49];
 
@@ -122,4 +123,101 @@ test("a local table of strings") {
 
 test("a local table declared inside a loop") {
     assert!(pick_in_loop(10) == 2 * (3 + 1 + 4 + 1 + 5));
+}
+
+fn scaled(int i, bool up) -> float {
+    const BY = readonly [0.5, 0.25, 0.125];
+    const TURN = readonly [true, false, true];
+    return if TURN[i] == up {
+        BY[i]
+    } else {
+        -BY[i]
+    };
+}
+
+test("local tables of floats and bools read with a variable index") {
+    assert!(scaled(0, true) == 0.5);
+    assert!(scaled(1, true) == -0.25);
+    assert!(scaled(2, false) == -0.125);
+}
+
+#[inline(never)]
+fn outside(int i) -> int {
+    const T = readonly [1, 2, 3];
+    return T[i];
+}
+
+// What the panic of reading element `i` says, or "ok".
+fn message(int i) -> string {
+    let r = scope(fn (Scope s) use (i) {
+        let _ = s.spawn(fn () use (i) => outside(i));
+        0
+    });
+    return match r {
+        Result::Ok(_) => "ok",
+        Result::Err(TaskError::Panicked(m)) => m,
+        Result::Err(_) => "other",
+    };
+}
+
+test("a local table read past its end or before its start") {
+    assert!(message(2) == "ok");
+    assert!(message(3) == "index out of bounds");
+    assert!(message(-1) == "index out of bounds");
+}
+
+// A module table, and a `Vec` that is one until a function writes to its argument.
+const GIVEN = readonly [1, 2, 3];
+
+const OWN: Vec<int> = [4, 5, 6];
+
+#[inline(never)]
+fn changed(Vec<int> v) -> Vec<int> {
+    v.push(7);
+    v[0] = 9;
+    return v;
+}
+
+test("a function writes to a module's `Vec`") {
+    let w = changed(OWN);
+    let want: Vec<int> = [9, 5, 6, 7];
+    assert!(w == want);
+    let sum = 0;
+    for i in 0..3 {
+        sum += OWN[i] * 10 + GIVEN[i];
+    }
+    assert!(sum == 206);
+}
+
+static let MOVING: Vec<int> = [1, 2, 3];
+
+fn move_it(int by) {
+    MOVING[1] = MOVING[1] + by;
+}
+
+test("a static that changes is read anew") {
+    let i = 1;
+    assert!(MOVING[i] == 2);
+    move_it(5);
+    assert!(MOVING[i] == 7);
+}
+
+// A table that a generic function hands on as a word and takes back.
+fn kept<T>([T; 3] a, T k) -> [T; 3] {
+    return a;
+}
+
+fn at<T>(Option<[T; 3]> o, int i, T d) -> T {
+    return match o {
+        Some(a) => a[i],
+        None => d,
+    };
+}
+
+test("a table that is a word in between") {
+    let sum = 0;
+    for i in 0..3 {
+        sum += at(Some(kept([3, 5, 7], 1)), i, 0);
+    }
+    assert!(sum == 15);
 }
