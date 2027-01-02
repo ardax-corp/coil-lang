@@ -23,6 +23,7 @@ use native::calls::Caller;
 use native::calls::extern_call;
 use native::calls::ffi_op;
 use native::code::Code;
+use native::copies::{count_copy, count_name};
 use native::frame::Frame;
 use native::homes::Due;
 use native::homes::Held;
@@ -794,7 +795,11 @@ impl Maker {
                 self.ask(b, many - 1);
             }
             if !m.plain(x) {
-                self.op(x)?;
+                if self.w.program.copies {
+                    self.op_counted(x)?;
+                } else {
+                    self.op(x)?;
+                }
             }
             if m.c.trail.is_some() {
                 for v in defines(x) {
@@ -815,6 +820,34 @@ impl Maker {
         }
         self.ask(b, many);
         self.end(b, f.blocks[b].end());
+        return Result::Ok(());
+    }
+
+    /// `op` where the program counts what it copies.
+    fn op_counted(Inst x) -> Result<unit, string> {
+        let c = self.m.c;
+        match x.op {
+            Op::Cow { src, unique: _, field: Option::Some(i) } => {
+                let was = self.fast("fast_was_field", [self.arg(src), Arg::Is(i)])?;
+                self.op(x)?;
+                let now = self.fast("fast_was_field", [self.arg(src), Arg::Is(i)])?;
+                count_copy(c, self.numbered(self.here()), was, now);
+            },
+            Op::Cow { src, unique, field: Option::None } => {
+                self.op(x)?;
+                if unique {
+                    count_copy(c, self.numbered(self.here()), self.m.word(src), self.m.word(x.dest));
+                } else {
+                    count_name(c);
+                }
+            },
+            Op::CowIndex { array, index } => {
+                let was = self.fast("fast_was_index", [self.arg(array), self.arg(index)])?;
+                self.op(x)?;
+                count_copy(c, self.numbered(self.here()), was, self.m.word(x.dest));
+            },
+            default => self.op(x)?,
+        }
         return Result::Ok(());
     }
 

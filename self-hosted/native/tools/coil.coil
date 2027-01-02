@@ -37,6 +37,8 @@ use io::sync::eprintln;
 use io::sync::println;
 use link::build::Builder;
 use native::debugger::debug_command;
+use native::copies::COPIES_START;
+use native::copies::Copies;
 use native::driver::Package;
 use native::driver::apart;
 use native::driver::asked;
@@ -140,12 +142,26 @@ fn run(Vec<string> argv) -> Result<unit, string> {
     let runtimes = Runtimes::asked(argv, machine)?;
     if what.run {
         open_libraries(what.linked)?;
-        let program = loaded(runtimes.image(l, make.faster, page_size())?)?;
+        let copies = Copies::new();
+        let program = loaded(
+            if what.copies {
+                runtimes.counted(l, make.faster, page_size(), copies)?
+            } else {
+                runtimes.image(l, make.faster, page_size())?
+            },
+        )?;
+        if what.copies {
+            copies.start(program.at(COPIES_START)?);
+        }
         let given: Vec<string> = [what.file];
         for a in what.args {
             given.push(a);
         }
-        exit(if program.run(given)? {
+        let well = program.run(given)?;
+        if what.copies {
+            copies.tell();
+        }
+        exit(if well {
             0
         } else {
             1

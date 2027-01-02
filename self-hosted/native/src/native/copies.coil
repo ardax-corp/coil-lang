@@ -1,0 +1,218 @@
+// How often a program copies an object before a write, since others name it too, and how
+// often an object gets another name, which costs nothing: `coil run --cow-report`. Each
+// place that may copy has a count, and so have all the names together.
+use armature::graph::Graph;
+use armature::ir::Binary;
+use armature::ir::Node;
+use armature::ir::Width;
+use collections::map::HashMap;
+use collections::sort_by;
+use io::sync::eprintln;
+use link::link::Linked;
+use mem::raw::load64;
+use native::code::Code;
+use native::jit::zeros_for_c;
+use native::out::Module;
+use native::tables::Data;
+use native::tables::Site;
+use native::tables::Teller;
+use native::tables::done;
+use string::format;
+use text::{Joined, Searchable};
+
+extern "c" {
+    // `bsearch` calls its last argument with its first one and the second, one element
+    // here. So it can give the function `tell` as C has it.
+    #[symbol("bsearch")]
+    fn with_function(fn() -> int tell, int counts, int n, int size, int start) -> int;
+}
+
+/// The word of a program that says where its counts are: that of the names, then one for
+/// each site.
+const COPIES: string = "coil_cow_counts";
+
+/// What a program is told before it runs: `coil_cow_start(tell, counts)` has it count at
+/// `counts`, and call `tell` when it ends the process.
+const COPIES_START: string = "coil_cow_start";
+
+/// `tell`, and where the stack is that `main` was called on.
+const TELL: string = "coil_cow_tell";
+
+const STACK: string = "coil_cow_stack";
+
+const ENDED: string = "coil_cow_ended";
+
+/// What a function may have below the end of its stack.
+const BELOW: int = 1024;
+
+/// A line that copies this often writes to something shared in a loop.
+const OFTEN: int = 100;
+
+/// Counts one more name.
+fn count_name(Code c) {
+    let at = c.load(c.push(Node::Address(COPIES)), 0);
+    c.store(at, 0, c.with(Binary::Add, c.load(at, 0), 1));
+}
+
+/// Counts a copy at site `site`, a value, if what was `was` is `now` another object. Threads
+/// that copy at one place at the same time may count one for both.
+fn count_copy(Code c, int site, int was, int now) {
+    let other = c.op(Binary::Ne, was, now);
+    let some = c.with(Binary::Ne, was, 0);
+    let one = c.word(c.op(Binary::And, other, some));
+    let table = c.load(c.push(Node::Address(COPIES)), 0);
+    let at = c.op(Binary::Add, table, c.with(Binary::Shl, site, 3));
+    c.store(at, 8, c.op(Binary::Add, c.load(at, 8), one));
+}
+
+/// Puts what counts and tells in a program.
+fn put_copies(Module m) -> Result<unit, string> {
+    for name in [COPIES, TELL, STACK] {
+        let word = Data::new();
+        word.word(0);
+        word.define(m, name, 8)?;
+    }
+    done(ENDED, m.graph(ENDED, ended_graph()?))?;
+    return done(COPIES_START, m.graph(COPIES_START, start_graph()?));
+}
+
+/// `record`, which `coil_rt_fiber_start` gets in `main`, has where that stack is.
+fn keep_stack(Code c, int record) {
+    c.store(c.push(Node::Address(STACK)), 0, record);
+}
+
+fn start_graph() -> Result<Graph, string> {
+    let c = Code::new([Width::I64, Width::I64]);
+    c.store(c.push(Node::Address(TELL)), 0, 0);
+    c.store(c.push(Node::Address(COPIES)), 0, 1);
+    let _ = c.call("atexit", [c.push(Node::Address(ENDED))]);
+    c.ret(c.int(0));
+    return c.finish(Width::I64);
+}
+
+/// Calls `tell` on the stack it knows. The program runs on another.
+fn ended_graph() -> Result<Graph, string> {
+    let c = Code::new(Vec::new());
+    let record = c.load(c.push(Node::Address(STACK)), 0);
+    let some = c.label();
+    let out = c.label();
+    c.branch(c.with(Binary::Ne, record, 0), some, out);
+    c.at(some);
+    let top = c.with(Binary::And, c.with(Binary::Sub, c.load(record, 0), BELOW), -16);
+    let tell = c.load(c.push(Node::Address(TELL)), 0);
+    let here = c.push(Node::StackSlot(32));
+    let _ = c.call("coil_rt_fiber_start", [here, top, tell, c.int(0), c.int(0)]);
+    c.jump(out, Vec::new());
+    c.at(out);
+    c.ret(c.int(0));
+    return c.finish(Width::I64);
+}
+
+/// Where a program copies, and how often it did.
+shared class Copies {
+    /// The place of each site, as a panic tells it.
+    places: Vec<string>,
+    at: int,
+    told: bool,
+}
+
+/// The one of the program that runs.
+static let RUNS: Option<Copies> = Option::None;
+
+fn ended() -> int {
+    if let Option::Some(c) = RUNS {
+        c.tell();
+    }
+    return 0;
+}
+
+impl Copies {
+    pub static fn new() -> Copies {
+        return new Copies([], 0, false);
+    }
+
+    /// The program `l` with these sites is the one to count in.
+    pub fn of(Linked l, Vec<Site> sites) {
+        let teller = Teller::of(l);
+        self.places = [];
+        for s in sites {
+            self.places.push(teller.told(s).place);
+        }
+    }
+
+    /// Has the program count, whose `COPIES_START` is at `start` in memory. Should it end
+    /// this process itself, that prints the counts.
+    pub fn start(int start) {
+        self.at = zeros_for_c(8 * (self.places.len() + 1));
+        RUNS = Option::Some(self);
+        let _ = with_function(ended, self.at, 1, 8, start);
+    }
+
+    /// Prints the counts, once.
+    pub fn tell() {
+        if !self.told {
+            let _ = eprintln(self.text());
+        }
+    }
+
+    /// What `tell` would print, which then prints nothing.
+    pub fn text() -> string {
+        self.told = true;
+        let counts: Vec<int> = [];
+        for i in 0..self.places.len() {
+            counts.push(load64(self.at + 8 * (i + 1)));
+        }
+        return report(load64(self.at), self.places, counts);
+    }
+}
+
+/// The copies of each line, those with the most first. `names` is how often an object got
+/// another name, and `counts` has the copies at each of the `places`.
+fn report(int names, Vec<string> places, Vec<int> counts) -> string {
+    let lines: HashMap<string, int> = HashMap::new();
+    let all = 0;
+    for i in 0..places.len() {
+        if counts[i] == 0 {
+            continue;
+        }
+        let line = line_of(places[i]);
+        lines.insert(line, lines.get(line).unwrap_or(0) + counts[i]);
+        all += counts[i];
+    }
+    let rows: Vec<(string, int)> = [];
+    for x in lines {
+        rows.push((x.key, x.value));
+    }
+    let by_line = sort_by(rows, fn ((string, int) r) => r[0]);
+    let out: Vec<string> = [
+        format(
+            "cow-report: %i copies for %i shares (each share is a copy a copy-on-assign design makes)",
+            all,
+            names,
+        ),
+    ];
+    for (line, n) in sort_by(by_line, fn ((string, int) r) => -r[1]) {
+        let number = n.show();
+        while number.len() < 10 {
+            number = " " + number;
+        }
+        out.push(
+            "  " + number + "  " + line + if n >= OFTEN {
+                "  <- copied repeatedly: borrow with `let x = mut …` or share through a `Ref<T>`"
+            } else {
+                ""
+            },
+        );
+    }
+    return out.join("\n");
+}
+
+/// `path:line` of `path:line:column`.
+fn line_of(string place) -> string {
+    let parts = place.split(":");
+    if parts.len() < 3 {
+        return "in code with no source line";
+    }
+    let _ = parts.pop();
+    return parts.join(":");
+}

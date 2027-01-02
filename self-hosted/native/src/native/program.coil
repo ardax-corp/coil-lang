@@ -19,6 +19,7 @@ use native::calls::Outside;
 use native::calls::put_exports;
 use native::calls::put_ffi_tables;
 use native::code::said;
+use native::copies::Copies;
 use native::crew::Crew;
 use native::crew::Orders;
 use native::crew::tidied;
@@ -107,7 +108,7 @@ fn program_object(
     string -> Kept keep,
 ) -> Result<Vec<byte>, string> {
     let m = Module::object(machine)?;
-    put_program(how, m, l, runtime, keep, Option::None, Option::None)?;
+    put_program(how, m, l, runtime, keep, Option::None, Option::None, Option::None)?;
     return m.finish();
 }
 
@@ -139,6 +140,7 @@ fn program_debugged(
         fn (string _) => Kept::nowhere(),
         Option::Some(debug),
         Option::None,
+        Option::None,
     )?;
     return m.finish_told(debug.lines, debug.scopes, debug.sites);
 }
@@ -153,7 +155,7 @@ fn program_image(
     string -> Kept keep,
 ) -> Result<Plan, string> {
     let m = Module::image(machine)?;
-    put_program(how, m, l, runtime, keep, Option::None, Option::None)?;
+    put_program(how, m, l, runtime, keep, Option::None, Option::None, Option::None)?;
     return m.plan(page);
 }
 
@@ -168,7 +170,22 @@ fn program_watched(
     Stops stops,
 ) -> Result<Plan, string> {
     let m = Module::image(machine)?;
-    put_program(how, m, l, runtime, keep, Option::None, Option::Some(stops))?;
+    put_program(how, m, l, runtime, keep, Option::None, Option::Some(stops), Option::None)?;
+    return m.plan(page);
+}
+
+/// The same that counts what it copies, where `copies` tells of it.
+fn program_counted(
+    Orders how,
+    Machine machine,
+    int page,
+    Linked l,
+    Section runtime,
+    string -> Kept keep,
+    Copies copies,
+) -> Result<Plan, string> {
+    let m = Module::image(machine)?;
+    put_program(how, m, l, runtime, keep, Option::None, Option::None, Option::Some(copies))?;
     return m.plan(page);
 }
 
@@ -183,8 +200,10 @@ fn put_program(
     string -> Kept keep,
     Option<Debug> debug,
     Option<Stops> stops,
+    Option<Copies> copies,
 ) -> Result<unit, string> {
     let facts = facts_of(l);
+    facts.copies = copies.is_some();
     let outside = Outside::of(l, m.machine);
     // C may call back on a thread of its own.
     facts.threads = facts.threads || outside.calls_back;
@@ -267,6 +286,9 @@ fn put_program(
     crew.finish()?;
     needs.put(m)?;
     facts.sites = needs.sites;
+    if let Option::Some(c) = copies {
+        c.of(l, needs.sites);
+    }
     put_hooks(
         m,
         l,

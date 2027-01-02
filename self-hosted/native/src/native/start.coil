@@ -1,6 +1,8 @@
 // The code that starts a program and what is not made from MIR: `main`, the functions
 // that run the program or one of its tests, and the few functions that the runtime calls.
 // `tables.coil` has their data, `stubs.coil` what is machine code.
+use native::copies::keep_stack;
+use native::copies::put_copies;
 use native::counters::put_counters;
 use native::out::Module;
 use armature::graph::Graph;
@@ -57,7 +59,10 @@ fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
     if l.probes.len() > 0 {
         put_counters(m)?;
     }
-    return put(m, "main", main_graph(facts.threads, l.cases.len() > 0)?);
+    if facts.copies {
+        put_copies(m)?;
+    }
+    return put(m, "main", main_graph(facts.threads, l.cases.len() > 0, facts.copies)?);
 }
 
 fn put(Module m, string name, Graph g) -> Result<unit, string> {
@@ -105,7 +110,7 @@ fn start_graph(Linked l, int last) -> Result<Graph, string> {
 
 /// `main(argc, argv)`: sets the runtime up, runs the program on a deep stack where there
 /// is one, tells of its panic and frees what is left. Gives 1 after a panic.
-fn main_graph(bool threads, bool cases) -> Result<Graph, string> {
+fn main_graph(bool threads, bool cases, bool copies) -> Result<Graph, string> {
     let c = Code::new([Width::I32, Width::I64]);
     let ctx = c.push(Node::Address("coil_rt_ctx"));
     let argc = c.push(Node::Convert(Conversion::SignExtend, 0));
@@ -137,6 +142,9 @@ fn main_graph(bool threads, bool cases) -> Result<Graph, string> {
     c.at(deep);
     c.store(ctx, CTX_STACK_LIMIT, c.with(Binary::Add, base, STACK_ROOM));
     let top = c.with(Binary::Add, base, DEEP_STACK);
+    if copies {
+        keep_stack(c, record);
+    }
     let _ = c.call("coil_rt_fiber_start", [record, top, code, ctx, c.int(0)]);
     c.jump(ran, Vec::new());
     c.at(ran);

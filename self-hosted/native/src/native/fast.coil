@@ -581,6 +581,29 @@ fn fast_cow_field(int ctx, int addr, int slot) -> int {
     return coil_native_cow_field(ctx, addr, slot);
 }
 
+// What `fast_cow_field` looks at, or 0 where the runtime has to.
+#[no_alloc]
+fn fast_was_field(int ctx, int addr, int slot) -> int {
+    let at = fast_place(addr, slot);
+    if at == 0 {
+        return 0;
+    }
+    return load64(at);
+}
+
+// What `fast_cow_index` looks at, or 0 where the runtime has to.
+#[no_alloc]
+fn fast_was_index(int ctx, int addr, int at) -> int {
+    if addr != 0 && load8(addr) == KIND_ARRAY &&
+       load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT)) == LAYOUT_ARRAY_WORDS_TAG &&
+       at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT)) {
+        return load64(
+            wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(at, 8)),
+        );
+    }
+    return 0;
+}
+
 #[no_alloc]
 fn fast_cow_index(int ctx, int addr, int at) -> int {
     if addr != 0 && load8(addr) == KIND_ARRAY &&

@@ -277,6 +277,8 @@ class Facts {
     pub born: int,
     /// The tables for the calls of C functions.
     pub ffi: FfiTables,
+    /// Whether it counts what it copies (`native::copies`).
+    pub copies: bool,
 }
 
 /// A record of the table of functions (`common::rt_layout::entry`).
@@ -373,6 +375,7 @@ fn facts_of(Linked l) -> Facts {
             default => 0,
         },
         new FfiTables(false, 0, 0),
+        false,
     );
 }
 

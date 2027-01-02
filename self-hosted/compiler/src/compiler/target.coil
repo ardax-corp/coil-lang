@@ -54,7 +54,8 @@ class Target {
     /// Whether a function also says where its blocks end and where what cannot go wrong is,
     /// which a count of the lines that run needs (`link::probes`).
     pub ends: bool,
-    /// Whether to note the statement that each operation is for, as debuggers want it.
+    /// Whether to note the statement that each operation is for, as debuggers and the
+    /// report on copies want it.
     pub marks: bool,
     /// Whether calls with known arguments are computed (`compiler::fold`).
     pub folds: bool,
@@ -162,12 +163,13 @@ impl Target {
         for w in words {
             self.ends = self.ends || w == "--coverage";
             self.folds = self.folds || w == "--opt";
+            self.marks = self.marks || w == "--cow-report";
         }
         for i in 0..words.len() - 1 {
             if words[i] == "--define" {
                 self.defines.push(define(words[i + 1]));
             } else if words[i] == "--strip-symbols" {
-                self.marks = words[i + 1] == "none";
+                self.marks = self.marks || words[i + 1] == "none";
             } else if words[i] == "--fold-calls" {
                 self.folds = self.folds && words[i + 1] != "off";
             } else if words[i] == "--comptime-steps" {

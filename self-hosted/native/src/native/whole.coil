@@ -62,6 +62,8 @@ class Program {
     /// The types with a `drop`.
     pub dropped: HashMap<int, bool>,
     pub kit: Kit,
+    /// Whether it counts what it copies.
+    pub copies: bool,
 }
 
 /// What the code of one function turned out to need.
@@ -136,6 +138,7 @@ impl Program {
             outside.calls_back,
             facts.dropped,
             kit,
+            facts.copies,
         );
         let (reach, makes) = settled(l, Whole::seen(p));
         p.reach = reach;
