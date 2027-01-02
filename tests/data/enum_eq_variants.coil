@@ -77,7 +77,11 @@ test("a variant named in the comparison") {
     assert!(!(Kind::Whole != Kind::Whole));
 }
 
-enum Level { Low, Mid, High }
+enum Level {
+    Low,
+    Mid,
+    High,
+}
 
 fn outer(Level l) -> bool {
     return l == Level::Low || l != Level::Mid && Level::High == l;
