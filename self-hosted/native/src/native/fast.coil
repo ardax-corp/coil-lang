@@ -533,14 +533,33 @@ fn fast_count(int ctx, int word, int how) -> int {
     return 0;
 }
 
+// Whether a write may go to object `word`, which is a class or an array, or 0. One that had
+// another name once and has none any more loses its mark, so the next write need not ask, and
+// who only holds it for a while is no reason to copy it.
+#[no_alloc]
+fn fast_sole(int word) -> bool {
+    if word == 0 || word & 6 != 0 {
+        return true;
+    }
+    let at = wrapping_add(word & -2, LAYOUT_HEADER_FLAGS);
+    let flags = load8(at);
+    if flags & LAYOUT_FLAG_SHARED == 0 {
+        return true;
+    }
+    if flags & LAYOUT_FLAG_XHEAP != 0 ||
+       load32(wrapping_add(word & -2, LAYOUT_HEADER_COUNT)) != 1 {
+        return false;
+    }
+    store8(at, flags ^ LAYOUT_FLAG_SHARED);
+    return true;
+}
+
 // What a write to object `word` goes to: it, or a copy where others name it too.
 #[no_alloc]
 fn fast_cow(int ctx, int word) -> int {
     if fast_named(ctx, word) {
-        let o = word & -2;
-        let kind = load8(o);
-        if (kind == KIND_INSTANCE || kind == KIND_ARRAY) &&
-           load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_SHARED != 0 {
+        let kind = load8(word & -2);
+        if (kind == KIND_INSTANCE || kind == KIND_ARRAY) && !fast_sole(word) {
             return coil_native_cow(ctx, word, 1);
         }
     }
@@ -572,9 +591,7 @@ fn fast_share(int ctx, int word) -> int {
 fn fast_cow_field(int ctx, int addr, int slot) -> int {
     let at = fast_place(addr, slot);
     if at != 0 {
-        let word = load64(at);
-        if word == 0 || word & 6 != 0 ||
-           load8(wrapping_add(word & -2, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_SHARED == 0 {
+        if fast_sole(load64(at)) {
             return addr;
         }
     }
@@ -589,8 +606,7 @@ fn fast_cow_index(int ctx, int addr, int at) -> int {
         let word = load64(
             wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(at, 8)),
         );
-        if word == 0 || word & 6 != 0 ||
-           load8(wrapping_add(word & -2, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_SHARED == 0 {
+        if fast_sole(word) {
             return word;
         }
     }
