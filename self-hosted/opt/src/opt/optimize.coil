@@ -17,6 +17,7 @@ use opt::inline::Callees;
 use opt::homes::quiet_homes;
 use opt::inline::inline;
 use opt::joins::joined;
+use opt::late::made_late;
 use opt::known::by_label;
 use opt::known::called_by_name;
 use opt::known::made_of;
@@ -206,7 +207,7 @@ fn on_its_own(Func f, World world) -> bool {
     let less = owners(f, world);
     // The words of one may say which case another is.
     for _ in 0..MOST_ROUNDS {
-        let cut = cuts_in_place(f);
+        let cut = cuts_in_place(f) || made_late(f, world);
         let apart_now = apart(f, world);
         if !joined(f, world) && !apart_now && !cut {
             break;
