@@ -608,7 +608,7 @@ impl Maker {
         } else {
             out
         };
-        c.branch_with(bail, keep, [], on, given);
+        c.branch_with(bail, keep, Vec::new(), on, given);
         m.at(keep);
         let own = if self.block_at < 0 && self.base >= 0 {
             self.base
@@ -622,7 +622,7 @@ impl Maker {
         };
         let _ = c.call(LEAVING, [c.push(Node::Const(Width::I64, n)), with, 0, own]);
         if leaves {
-            c.jump(self.way(TRAP_HELPER), []);
+            c.jump(self.way(TRAP_HELPER), Vec::new());
         } else {
             c.jump(on, given);
         }
@@ -634,7 +634,7 @@ impl Maker {
         }
         m.at(back);
         if again {
-            c.jump(call, []);
+            c.jump(call, Vec::new());
             m.at(next);
             return r;
         }
@@ -648,7 +648,7 @@ impl Maker {
         let word = c.load(0, CTX_RESUME_WORD);
         if leaves {
             let bail = c.with(Binary::Ne, c.load(0, CTX_BAIL), 0);
-            c.branch_with(bail, self.way(TRAP_HELPER), [], next, [word]);
+            c.branch_with(bail, self.way(TRAP_HELPER), Vec::new(), next, [word]);
         } else {
             c.jump(next, [word]);
         }

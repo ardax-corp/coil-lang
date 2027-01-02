@@ -630,7 +630,7 @@ impl Pausing {
         let go = b.push(Node::Apply(Binary::Add, n, int(b, 1)));
         let at = self.blocks.len();
         self.blocks.push(b);
-        let b = Block::new([]);
+        let b = Block::new(Vec::new());
         b.exit = Exit::Return(nothing(b, self.result)?);
         self.blocks.push(b);
         let fan = self.fan(all, 0, all.len(), 0, backs);
