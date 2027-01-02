@@ -1498,7 +1498,7 @@ impl Maker {
                 m.fix(x.dest, 0);
             },
             Op::CodePtr { target } => {
-                self.codes.insert(x.dest, target);
+                self.codes.insert(x.dest, self.w.of(target));
                 m.fix(x.dest, target);
             },
             default => {
@@ -2580,7 +2580,8 @@ impl Maker {
             results.push(Width::I64);
         }
         let before = self.say();
-        // A word that is no object names the code of a method, which has no value.
+        // A word that is no object names the code of a method, which has no value. Where the call
+        // may wait the runtime makes it, so that there is one to come back to.
         if n < 0 && m.f.ty(callee) != Ty::I64 && dicts == 0 && args.len() <= MOST_GIVEN {
             let value = m.word(callee);
             let all: Vec<int> = [0];
