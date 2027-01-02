@@ -1,0 +1,776 @@
+// Functions that wait in a module of WebAssembly, where nothing can switch to another
+// stack. A generator that yields and a task that waits leave all their functions instead,
+// and each function keeps what it still needs in a record of the runtime (`wasm_park_…` in
+// `rt.coil`). To go on, the same functions are called again: each finds its record, takes
+// back what it kept and goes straight to the call it was in.
+//
+// The code of a function (`body.coil`) marks each call that may wait. Here are the ways
+// out and back in, which need to know all values that are live at the call. Those are what
+// its block takes, once the code is a graph. The way back goes through the head of each loop
+// around the call, so an engine still sees loops.
+use armature::flow::analyze_flow;
+use armature::graph::Block;
+use armature::graph::Edge;
+use armature::graph::Exit;
+use armature::graph::Graph;
+use armature::graph::remap_exit;
+use armature::ir::Binary;
+use armature::ir::Node;
+use armature::ir::Width;
+use armature::ir::is_comparison;
+use armature::loops::layout;
+use armature::passes::remap_node;
+use native::layout::CTX_BAIL;
+use string::format;
+
+/// Calls that only mark a place: before call `n` that may wait, for a condition that leads
+/// to where the function goes on with it; where the function leaves after it, on `n`,
+/// the record for it or 0, the context and the address of the function's memory or 0; and
+/// where the function goes on, on the context, that address and the one for more results.
+const BEFORE: string = "wait before";
+
+const LEAVING: string = "wait leaving";
+
+const BACK: string = "wait back";
+
+/// A new record for call `n`.
+const RECORD: string = "wait record";
+
+const NEW: string = "coil_rt::wasm_park_new";
+
+const FRAME: string = "coil_rt::wasm_park_frame";
+
+const TAKE: string = "coil_rt::wasm_park_take";
+
+const DROP: string = "coil_rt::wasm_park_drop";
+
+const HOW: string = "coil_rt::wasm_park_how";
+
+const COPY: string = "coil_rt::wasi_memcpy";
+
+/// What the context says while functions leave to wait (`PK_BAILED`), and how one goes on:
+/// with its call once more, not with a word for it.
+const WAITS: int = 3;
+
+const AGAIN: int = 2;
+
+/// In a record: the number of the call, what the next record is, a word without a use here,
+/// and what is kept (`PK_HEAD`). A record that was taken is the function's own, so these say
+/// where its context, its memory and the words for more results are now.
+const AT: int = 16;
+
+const NEXT: int = 32;
+
+const SPARE: int = 40;
+
+const KEPT: int = 48;
+
+const TRAP_STACK: int = 6;
+
+const NO_SITE: int = 0xffffffff;
+
+/// What the code of a function says of its calls that may wait.
+shared class Waits {
+    /// The number of the function in the program.
+    pub body: int,
+    pub count: int,
+    /// How many bytes it has in the frame, all at one address.
+    pub bytes: int,
+    /// Which argument of the function is the address for more results, or -1.
+    pub more: int,
+}
+
+/// What is known of a value: nothing yet, that it is the same after a wait, or what it is
+/// some bytes after: the address in this word of a record. Others are of the frame too, so
+/// there is no way to say them again.
+enum Is {
+    Unseen,
+    Plain,
+    From(int, int),
+    Frame,
+}
+
+/// A call that may wait: the blocks before it, of it, where the function leaves and where it
+/// goes on. `-1` where the code does not get to it.
+class Place {
+    pub before: int,
+    pub call: int,
+    pub leaves: int,
+    pub back: int,
+    /// The value of the call's block that each value is which `back` takes.
+    pub takes: Vec<int>,
+    /// Where each value of the call's block is in the record.
+    pub at: Vec<int>,
+    /// The heads of the loops around it, the inner one last.
+    pub loops: Vec<int>,
+}
+
+fn paused(Graph g, Waits w) -> Result<Graph, string> {
+    if w.count == 0 {
+        return Result::Ok(g);
+    }
+    let m = new Pausing(g.blocks, g.result, w, [], []);
+    return m.run();
+}
+
+class Pausing {
+    blocks: Vec<Block>,
+    result: Width,
+    w: Waits,
+    places: Vec<Place>,
+    /// What is known of the values that each block takes.
+    known: Vec<Vec<Is>>,
+}
+
+/// Number `n` in block `b`.
+fn int(Block b, int n) -> int {
+    return b.push(Node::Const(Width::I64, n));
+}
+
+fn said_int(Block b, int id) -> int {
+    if id >= b.params.len() {
+        if let Node::Const(_, n) = b.nodes[id - b.params.len()] {
+            return n;
+        }
+    }
+    return -1;
+}
+
+/// The result of a function that leaves to wait, which nobody looks at.
+fn nothing(Block b, Width w) -> Result<int, string> {
+    return match w {
+        Width::I64 => Result::Ok(int(b, 0)),
+        Width::F64 => Result::Ok(b.push(Node::Const(w, 0))),
+        Width::I64Pair => {
+            let zero = int(b, 0);
+            Result::Ok(b.push(Node::Words(zero, zero)))
+        },
+        default => Result::Err("a result no function has that waits"),
+    };
+}
+
+fn same_is(Is a, Is b) -> bool {
+    return match a {
+        Is::Unseen => match b {
+            Is::Unseen => true,
+            default => false,
+        },
+        Is::Plain => match b {
+            Is::Plain => true,
+            default => false,
+        },
+        Is::From(at, x) => match b {
+            Is::From(to, y) => at == to && x == y,
+            default => false,
+        },
+        Is::Frame => match b {
+            Is::Frame => true,
+            default => false,
+        },
+    };
+}
+
+/// What a value is that is one or the other.
+fn either(Is a, Is b) -> Is {
+    if let Is::Unseen = a {
+        return b;
+    }
+    if let Is::Unseen = b {
+        return a;
+    }
+    return if same_is(a, b) {
+        a
+    } else {
+        Is::Frame
+    };
+}
+
+fn moved(Is x, int by) -> Is {
+    return match x {
+        Is::From(at, n) => Is::From(at, n + by),
+        default => x,
+    };
+}
+
+fn plain(Is x) -> bool {
+    return match x {
+        Is::Unseen => true,
+        Is::Plain => true,
+        default => false,
+    };
+}
+
+impl Pausing {
+    pub fn run() -> Result<Graph, string> {
+        for _ in 0..self.w.count {
+            self.places.push(new Place(-1, -1, -1, -1, [], [], []));
+        }
+        self.look()?;
+        self.follow();
+        let back = self.find()?;
+        for n in 0..self.places.len() {
+            if self.places[n].call >= 0 {
+                self.leave(n)?;
+            }
+        }
+        self.loops()?;
+        self.enter(back)?;
+        return Result::Ok(new Graph(self.blocks, self.result));
+    }
+
+    /// What is known of all values, from what the blocks before each give it.
+    fn follow() {
+        let changed = true;
+        for b in self.blocks {
+            let row: Vec<Is> = [];
+            for _ in b.params {
+                row.push(Is::Unseen);
+            }
+            self.known.push(row);
+        }
+        for k in 0..self.known[0].len() {
+            self.known[0][k] = if k == 0 {
+                Is::From(AT, 0)
+            } else if k == self.w.more {
+                Is::From(SPARE, 0)
+            } else {
+                Is::Plain
+            };
+        }
+        while changed {
+            changed = false;
+            for i in 0..self.blocks.len() {
+                let row = self.values(i);
+                let edges: Vec<Edge> = match self.blocks[i].exit {
+                    Exit::Jump(e) => [e],
+                    Exit::Branch(_, yes, no) => [yes, no],
+                    default => [],
+                };
+                for e in edges {
+                    for k in 0..e.args.len() {
+                        let was = self.known[e.target][k];
+                        let now = either(was, row[e.args[k]]);
+                        // It goes from unseen to one address, then to any: that ends.
+                        if !same_is(was, now) {
+                            self.known[e.target][k] = now;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn values(int i) -> Vec<Is> {
+        let b = self.blocks[i];
+        let row: Vec<Is> = [];
+        for x in self.known[i] {
+            row.push(x);
+        }
+        for node in b.nodes {
+            row.push(
+                match node {
+                    Node::StackSlot(n) => if i == 0 && n == self.w.bytes {
+                        Is::From(NEXT, 0)
+                    } else {
+                        Is::Frame
+                    },
+                    Node::AlignedSlot(_, _) => Is::Frame,
+                    Node::Apply(op, x, y) => {
+                        if is_comparison(op) || plain(row[x]) && plain(row[y]) {
+                            Is::Plain
+                        } else if op == Binary::Add && plain(row[y]) && said_const(b, y).is_some() {
+                            moved(row[x], said_int(b, y))
+                        } else {
+                            Is::Frame
+                        }
+                    },
+                    Node::Select(_, x, y) => either(row[x], row[y]),
+                    Node::Store(_, v) => row[v],
+                    Node::StoreAt(_, _, v) => row[v],
+                    default => Is::Plain,
+                },
+            );
+        }
+        return row;
+    }
+
+    /// Where the marks are, and takes those before a call away.
+    fn look() -> Result<unit, string> {
+        for i in 0..self.blocks.len() {
+            let b = self.blocks[i];
+            for k in 0..b.nodes.len() {
+                if let Node::Direct(name, args, _) = b.nodes[k] {
+                    if name == LEAVING {
+                        self.places[said_int(b, args[0])].leaves = i;
+                    } else if name == BEFORE {
+                        let n = said_int(b, args[0]);
+                        let (yes, no) = match b.exit {
+                            Exit::Branch(_, yes, no) => (yes, no),
+                            default => {
+                                raise "a call that may wait has no way back";
+                            },
+                        };
+                        let takes: Vec<int> = [];
+                        for v in yes.args {
+                            let found = -1;
+                            for j in 0..no.args.len() {
+                                if no.args[j] == v {
+                                    found = j;
+                                }
+                            }
+                            if found < 0 {
+                                raise "a value is lost in a call that waits";
+                            }
+                            takes.push(found);
+                        }
+                        self.places[n].before = i;
+                        self.places[n].call = no.target;
+                        self.places[n].back = yes.target;
+                        self.places[n].takes = takes;
+                        self.blocks[i].nodes[k] = Node::Const(Width::I32, 0);
+                        self.blocks[i].exit = Exit::Jump(no);
+                    }
+                }
+            }
+        }
+        return Result::Ok(());
+    }
+
+    /// The block where the function goes on.
+    fn find() -> Result<int, string> {
+        for i in 0..self.blocks.len() {
+            for x in self.blocks[i].nodes {
+                if let Node::Direct(name, _, _) = x {
+                    if name == BACK {
+                        return Result::Ok(i);
+                    }
+                }
+            }
+        }
+        raise "a function that waits has no way back in";
+    }
+
+    /// Call `n`: after it, where the context says that it waits, the function keeps all that
+    /// the block of the call takes and returns.
+    fn leave(int n) -> Result<unit, string> {
+        let p = self.places[n];
+        let call = self.blocks[p.call];
+        let at: Vec<int> = [];
+        let next = KEPT + self.w.bytes;
+        for w in call.params {
+            at.push(next);
+            next += match w {
+                Width::I64Pair => 16,
+                Width::I64 => 8,
+                Width::F64 => 8,
+                Width::I32 => 8,
+                Width::Bool => 8,
+                default => {
+                    raise "a value that cannot wait";
+                },
+            };
+        }
+        self.places[n].at = at;
+        let words = (next - KEPT) / 8;
+        self.record(p.call, n, words);
+        // The block where it leaves takes those values too.
+        let given: Vec<int> = [];
+        for k in 0..call.params.len() {
+            given.push(k);
+        }
+        self.blocks[p.call].exit = match call.exit {
+            Exit::Branch(cond, yes, no) => {
+                if yes.target != p.leaves {
+                    raise "a call that may wait has no way out";
+                }
+                for v in given {
+                    yes.args.push(v);
+                }
+                Exit::Branch(cond, yes, no)
+            },
+            default => {
+                raise "a call that may wait has no end";
+            },
+        };
+        let old = self.blocks[p.leaves];
+        let had = old.params.len();
+        let b = Block::new(old.params);
+        for w in call.params {
+            b.params.push(w);
+        }
+        let ids: Vec<int> = [];
+        for k in 0..had {
+            ids.push(k);
+        }
+        let marks: Vec<int> = [];
+        for node in old.nodes {
+            let x = remap_node(node, ids);
+            if let Node::Direct(name, args, _) = x {
+                if name == LEAVING {
+                    marks = args;
+                    x = Node::Const(Width::I64, 0);
+                }
+            }
+            ids.push(b.push(x));
+        }
+        let on = match remap_exit(old.exit, ids) {
+            Exit::Jump(e) => e,
+            default => {
+                raise "a call that may wait leaves in two ways";
+            },
+        };
+        let (_, record, ctx, own) = (marks[0], marks[1], marks[2], marks[3]);
+        let waits = b.push(
+            Node::Apply(Binary::Eq, b.push(Node::LoadAt(Width::I64, ctx, CTX_BAIL)), int(b, WAITS)),
+        );
+        let args: Vec<int> = [ctx, record, own];
+        for k in 0..call.params.len() {
+            args.push(had + k);
+        }
+        b.exit = Exit::Branch(waits, new Edge(self.blocks.len(), args), on);
+        self.blocks[p.leaves] = b;
+        // And this one keeps them.
+        let k = Block::new([Width::I64, Width::I64, Width::I64]);
+        for w in call.params {
+            k.params.push(w);
+        }
+        let r = k.push(
+            Node::Direct(FRAME, [0, 1, int(k, words), int(k, n), int(k, self.w.body)], Width::I64),
+        );
+        if self.w.bytes > 0 {
+            let to = k.push(Node::Apply(Binary::Add, r, int(k, KEPT)));
+            let _ = k.push(Node::Direct(COPY, [to, 2, int(k, self.w.bytes)], Width::I64));
+        }
+        for j in 0..call.params.len() {
+            if call.params[j] == Width::I64Pair {
+                let _ = k.push(Node::StoreAt(r, at[j], k.push(Node::Word(3 + j, 0))));
+                let _ = k.push(Node::StoreAt(r, at[j] + 8, k.push(Node::Word(3 + j, 1))));
+            } else {
+                let _ = k.push(Node::StoreAt(r, at[j], 3 + j));
+            }
+        }
+        k.exit = Exit::Return(nothing(k, self.result)?);
+        self.blocks.push(k);
+        return Result::Ok(());
+    }
+
+    /// Makes the record for call `n` in block `i` one of `words`, if there is one.
+    fn record(int i, int n, int words) {
+        for k in 0..self.blocks[i].nodes.len() {
+            if let Node::Direct(name, args, _) = self.blocks[i].nodes[k] {
+                if name == RECORD && said_int(self.blocks[i], args[0]) == n {
+                    // The number of the call is nowhere else.
+                    let at = args[0] - self.blocks[i].params.len();
+                    self.blocks[i].nodes[at] = Node::Const(Width::I64, words);
+                    self.blocks[i].nodes[k] = Node::Direct(NEW, args, Width::I64);
+                }
+            }
+        }
+    }
+
+    fn loops() -> Result<unit, string> {
+        let flow = match analyze_flow(self.blocks) {
+            Result::Ok(flow) => flow,
+            Result::Err(_) => {
+                raise "the blocks of a function that waits";
+            },
+        };
+        let plan = layout(flow);
+        for n in 0..self.places.len() {
+            let call = self.places[n].call;
+            if call < 0 || plan.position[call] < 0 {
+                self.places[n].call = -1;
+                continue;
+            }
+            let chain: Vec<int> = [];
+            let h = plan.header[call];
+            while h >= 0 {
+                chain.push(h);
+                h = plan.outer[h];
+            }
+            let list: Vec<int> = [];
+            let k = chain.len();
+            while k > 0 {
+                k -= 1;
+                list.push(chain[k]);
+            }
+            self.places[n].loops = list;
+        }
+        return Result::Ok(());
+    }
+
+    /// The way back in: block `i` takes the record, and from there the code goes to the call
+    /// it is of. A head of a loop takes two words more, the number of the call plus one, which
+    /// is 0 as long as nothing waited, and the record.
+    fn enter(int i) -> Result<unit, string> {
+        let old = self.blocks[i];
+        let marks: Vec<int> = [];
+        for x in old.nodes {
+            if let Node::Direct(name, args, _) = x {
+                if name == BACK {
+                    marks = args;
+                }
+            }
+        }
+        let heads: Vec<int> = [];
+        let all: Vec<int> = [];
+        for n in 0..self.places.len() {
+            if self.places[n].call >= 0 {
+                all.push(n);
+                for h in self.places[n].loops {
+                    if !has(heads, h) {
+                        heads.push(h);
+                    }
+                }
+            }
+        }
+        // The code there is comes to a head with nothing to go on with.
+        for k in 0..self.blocks.len() {
+            let b = self.blocks[k];
+            let exit = match b.exit {
+                Exit::Jump(e) => Exit::Jump(longer(b, e, heads)),
+                Exit::Branch(c, yes, no) => {
+                    let first = longer(b, yes, heads);
+                    Exit::Branch(c, first, longer(b, no, heads))
+                },
+                default => b.exit,
+            };
+            b.exit = exit;
+            self.blocks[k] = b;
+        }
+        let backs: Vec<int> = [];
+        for n in 0..self.places.len() {
+            backs
+                .push(
+                    if self.places[n].call >= 0 {
+                        self.again(n)?
+                    } else {
+                        -1
+                    },
+                );
+        }
+        // All heads take more before the way to one is made.
+        let bodies: Vec<int> = [];
+        for h in heads {
+            let own = self.blocks[h];
+            bodies.push(self.blocks.len());
+            self.blocks.push(own);
+            let front = Block::new(own.params);
+            front.params.push(Width::I64);
+            front.params.push(Width::I64);
+            self.blocks[h] = front;
+        }
+        for k in 0..heads.len() {
+            let h = heads[k];
+            let front = self.blocks[h];
+            let take = front.params.len() - 2;
+            let args: Vec<int> = [];
+            for v in 0..take {
+                args.push(v);
+            }
+            let on = front.push(Node::Apply(Binary::Ne, take, int(front, 0)));
+            let (within, depth) = self.within(h);
+            let fan = self.fan(within, 0, within.len(), depth, backs);
+            front.exit = Exit::Branch(
+                on,
+                new Edge(fan, [take, take + 1]),
+                new Edge(bodies[k], args),
+            );
+            self.blocks[h] = front;
+        }
+        // The first block: the record, and all it kept of the memory of the function.
+        let b = Block::new(old.params);
+        let zero = int(b, 0);
+        let ids: Vec<int> = [];
+        for k in 0..old.params.len() {
+            ids.push(k);
+        }
+        for x in old.nodes {
+            ids.push(
+                match x {
+                    Node::Direct(_, _, _) => zero,
+                    default => b.push(remap_node(x, ids)),
+                },
+            );
+        }
+        let (ctx, own, more) = (ids[marks[0]], ids[marks[1]], ids[marks[2]]);
+        let r = b.push(Node::Direct(TAKE, [ctx, int(b, self.w.body)], Width::I64));
+        let none = b.push(Node::Apply(Binary::Eq, r, zero));
+        let next = self.blocks.len();
+        b.exit = Exit::Branch(none, new Edge(next, [ctx]), new Edge(next + 2, [ctx, own, more, r]));
+        self.blocks[i] = b;
+        // There is none: the function that leaves says why, or there is no stack left.
+        let b = Block::new([Width::I64]);
+        let bail = b.push(Node::LoadAt(Width::I64, 0, CTX_BAIL));
+        let zero = int(b, 0);
+        let zeros = nothing(b, self.result)?;
+        let _ = zeros;
+        b.exit = Exit::Branch(
+            b.push(Node::Apply(Binary::Eq, bail, zero)),
+            new Edge(next + 1, [0]),
+            new Edge(next + 3, []),
+        );
+        self.blocks.push(b);
+        let b = Block::new([Width::I64]);
+        let _ = b.push(
+            Node::Direct("coil_native_unwind", [0, int(b, TRAP_STACK), int(b, NO_SITE)], Width::I64),
+        );
+        b.exit = Exit::Jump(new Edge(next + 3, []));
+        self.blocks.push(b);
+        let b = Block::new([Width::I64, Width::I64, Width::I64, Width::I64]);
+        if self.w.bytes > 0 {
+            let from = b.push(Node::Apply(Binary::Add, 3, int(b, KEPT)));
+            let _ = b.push(Node::Direct(COPY, [1, from, int(b, self.w.bytes)], Width::I64));
+        }
+        let _ = b.push(Node::StoreAt(3, NEXT, 1));
+        let _ = b.push(Node::StoreAt(3, SPARE, 2));
+        let n = b.push(Node::LoadAt(Width::I64, 3, AT));
+        let _ = b.push(Node::StoreAt(3, AT, 0));
+        let go = b.push(Node::Apply(Binary::Add, n, int(b, 1)));
+        let at = self.blocks.len();
+        self.blocks.push(b);
+        let b = Block::new([]);
+        b.exit = Exit::Return(nothing(b, self.result)?);
+        self.blocks.push(b);
+        let fan = self.fan(all, 0, all.len(), 0, backs);
+        self.blocks[at].exit = Exit::Jump(new Edge(fan, [go, 3]));
+        return Result::Ok(());
+    }
+
+    /// The calls in the loop with head `h`, and how many loops are around what is in it.
+    fn within(int h) -> (Vec<int>, int) {
+        let out: Vec<int> = [];
+        let depth = 0;
+        for n in 0..self.places.len() {
+            if self.places[n].call >= 0 {
+                for k in 0..self.places[n].loops.len() {
+                    if self.places[n].loops[k] == h {
+                        out.push(n);
+                        depth = k + 1;
+                    }
+                }
+            }
+        }
+        return (out, depth);
+    }
+
+    /// A block that takes the number of a call plus one and the record, and goes to that one
+    /// of `list[from..to]`, or to the head of the loop it is in, if that is further in
+    /// than `depth`.
+    fn fan(Vec<int> list, int from, int to, int depth, Vec<int> backs) -> int {
+        let next = self.next(list[from], depth);
+        let same = true;
+        for k in from..to {
+            same = same && next >= 0 && self.next(list[k], depth) == next;
+        }
+        let b = Block::new([Width::I64, Width::I64]);
+        let at = self.blocks.len();
+        self.blocks.push(b);
+        if to - from == 1 || same {
+            if next < 0 {
+                b.exit = Exit::Jump(new Edge(backs[list[from]], [1]));
+            } else {
+                // What the head takes is of no use: the call takes what was kept.
+                let args: Vec<int> = [];
+                let takes = self.blocks[next].params;
+                for k in 0..takes.len() - 2 {
+                    args.push(
+                        if takes[k] == Width::I64Pair {
+                            let zero = int(b, 0);
+                            b.push(Node::Words(zero, zero))
+                        } else {
+                            b.push(Node::Const(takes[k], 0))
+                        },
+                    );
+                }
+                args.push(0);
+                args.push(1);
+                b.exit = Exit::Jump(new Edge(next, args));
+            }
+        } else {
+            let mid = (from + to) / 2;
+            let low = b.push(Node::Apply(Binary::LtS, 0, int(b, list[mid] + 1)));
+            let first = self.fan(list, from, mid, depth, backs);
+            let second = self.fan(list, mid, to, depth, backs);
+            b.exit = Exit::Branch(low, new Edge(first, [0, 1]), new Edge(second, [0, 1]));
+        }
+        self.blocks[at] = b;
+        return at;
+    }
+
+    /// The head of the next loop around call `n` inside of `depth` others, or -1.
+    fn next(int n, int depth) -> int {
+        let list = self.places[n].loops;
+        return if depth < list.len() {
+            list[depth]
+        } else {
+            -1
+        };
+    }
+
+    /// The block that takes the record of call `n` and goes on with what was kept.
+    fn again(int n) -> Result<int, string> {
+        let p = self.places[n];
+        let widths = self.blocks[p.call].params;
+        let b = Block::new([Width::I64]);
+        let args: Vec<int> = [];
+        for k in p.takes {
+            args.push(
+                match self.known[p.call][k] {
+                    Is::From(at, by) => {
+                        let v = b.push(Node::LoadAt(Width::I64, 0, at));
+                        if by == 0 {
+                            v
+                        } else {
+                            b.push(Node::Apply(Binary::Add, v, int(b, by)))
+                        }
+                    },
+                    Is::Frame => {
+                        raise format("call %i keeps an address of the frame", n);
+                    },
+                    default => if widths[k] == Width::I64Pair {
+                        let lo = b.push(Node::LoadAt(Width::I64, 0, p.at[k]));
+                        b.push(Node::Words(lo, b.push(Node::LoadAt(Width::I64, 0, p.at[k] + 8))))
+                    } else {
+                        b.push(Node::LoadAt(widths[k], 0, p.at[k]))
+                    },
+                },
+            );
+        }
+        let _ = b.push(Node::Direct(DROP, [0], Width::I64));
+        b.exit = Exit::Jump(new Edge(p.back, args));
+        // The head of a loop takes more.
+        self.blocks.push(b);
+        return Result::Ok(self.blocks.len() - 1);
+    }
+}
+
+/// The number that value `id` of block `b` is.
+fn said_const(Block b, int id) -> Option<int> {
+    if id >= b.params.len() {
+        if let Node::Const(Width::I64, n) = b.nodes[id - b.params.len()] {
+            return Option::Some(n);
+        }
+    }
+    return Option::None;
+}
+
+fn has(Vec<int> list, int x) -> bool {
+    for y in list {
+        if x == y {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Edge `e` of block `b`, which gives a head of a loop two zeros more.
+fn longer(Block b, Edge e, Vec<int> heads) -> Edge {
+    if has(heads, e.target) {
+        let zero = int(b, 0);
+        e.args.push(zero);
+        e.args.push(zero);
+    }
+    return e;
+}
