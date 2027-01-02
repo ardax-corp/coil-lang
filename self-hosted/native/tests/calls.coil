@@ -210,6 +210,8 @@ extern \"/a/libour.so.2\" { fn c_void(int x); }
 extern \"gone\" { fn nothing(Q q); }
 extern fn scale(int a, float b, bool c) -> float { return b; }
 extern fn quiet(string s) { }
+extern fn late(int a, int b, int c, int d, int e, int f, int g, int h, bool i, bool j, bool k,
+    bool l, bool m, int n, float o, bool p) -> float { return o; }
 fn more(int x) -> int { return x + 1; }
 fn both(int x, int y) -> int { return x + y; }
 fn main() {

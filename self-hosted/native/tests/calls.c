@@ -148,6 +148,7 @@ extern char coil_cb_thunk_4294967295_0[] __attribute__((weak));
 float t_callback(double, _Bool, float, int64_t);
 double scale(int64_t, double, _Bool);
 void quiet(const char *);
+double late(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, _Bool, _Bool, _Bool, _Bool, _Bool, int64_t, double, _Bool);
 
 extern int64_t *coil_rt_structs[], coil_aot_exports[];
 extern struct { const char *library, *symbol; void *address; } coil_rt_linked[];
@@ -230,11 +231,14 @@ int main(void) {
     floats = 1 << 1 | 1LL << 31;
     same("scale", scale(3, 0.25, 1), 3 + 0.5 + 3);
     same("scale", last_sig, 2 | 3 << 3 | 1 << 8 | 2 << 11 | 3 << 14);
+    /* Behind the registers. macOS on ARM has each `bool` in one byte there. */
+    floats = 1 << 14 | 1LL << 31;
+    same("late", late(1, 2, 3, 4, 5, 6, 7, 8, 1, 0, 1, 1, 1, 5, 0.5, 1), 204 + 9 + 11 + 12 + 13 + 70 + 7.5 + 16);
     floats = 0;
     quiet("x");
     same("quiet", last_sig, 1 << 3 | 5 << 8);
 
-    same("exports", coil_aot_exports[0], 2);
+    same("exports", coil_aot_exports[0], 3);
     same("the first", strcmp((char *)coil_aot_exports[1], "scale") || (void *)coil_aot_exports[2] != (void *)scale, 0);
     same("the second", strcmp((char *)coil_aot_exports[3], "quiet") || (void *)coil_aot_exports[4] != (void *)quiet, 0);
     /* extern struct Q { y: int32, name: string, x: float } */
