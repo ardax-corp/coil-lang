@@ -1114,7 +1114,7 @@ fn both_whole(Vec<Func> functions, Vec<int> args) -> Vec<Run> {
     let last = s.bodies.len() - 1;
     let was = Run::of(s);
     let expected = was.call(last, args);
-    optimize_program(s, [last]);
+    optimize_program(s, [last], false);
     for b in s.bodies {
         if let Result::Err(why) = verify(b.func) {
             panic why + "\n" + func_text(b.func);
@@ -1464,7 +1464,7 @@ test("a panic closes the region it leaves, and no other") {
         k += 1;
     }
     let s = new Section([], bodies);
-    optimize_program(s, [3]);
+    optimize_program(s, [3], false);
     let pad = Func::named("");
     for b in s.bodies {
         if b.name == "f" {

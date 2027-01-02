@@ -146,7 +146,7 @@ test("the optimizer's program has no counts either") {
     let l = linked(
         DROPS + "#[memory(NoFree)] fn main() { let r = new R(1); said(read(r)); keep(new R(2)); }",
     )?;
-    optimize_program(l.section, l.roots());
+    optimize_program(l.section, l.roots(), false);
     l.settle();
     let (n, _) = counts(l);
     assert!(n == 0);

@@ -96,7 +96,7 @@ test("each line that runs something has a probe, and a function nobody calls is 
 
 test("a program that is made faster keeps its probes") {
     let l = counted(SOURCE)?;
-    optimize_program(l.section, l.roots());
+    optimize_program(l.section, l.roots(), false);
     assert!(probes(l) == l.probes.len());
 }
 

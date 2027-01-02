@@ -49,7 +49,7 @@ test("a function whose every call was copied is gone") {
     let l = linked(
         "fn f(int x) -> int { return x + 1; } fn main() { let i = 0; while i < 9 { i = f(i); } }",
     )?;
-    optimize_program(l.section, l.roots());
+    optimize_program(l.section, l.roots(), false);
     assert!(names(l) == "main ");
 }
 
@@ -96,7 +96,7 @@ test("a file of tests gets a main that runs them") {
 test("each test gets a function that runs it alone") {
     let source = "test(\"one\") { } fn f() { } test(\"two\") { f(); }";
     let l = link([new Piece(compile(source), "", ["a.coil"], false, [])], true, Memory::counting())?;
-    optimize_program(l.section, l.roots());
+    optimize_program(l.section, l.roots(), false);
     let all = names(l);
     assert!(all.contains("__coil_case_0 __coil_case_1 "), all);
     assert!(l.cases.len() == 2 && l.main.is_some());
@@ -173,7 +173,7 @@ test("threads, tasks and handles are in the program") {
 test("a function for C is in the program though nothing calls it") {
     let source = "class C { pub n: int }\n/// Not extern.\nextern fn scale(int x, float f) -> float { return f; }\n" + "#[inline(never)] extern fn made(string s, C c, bool b) { } fn other() { } fn main() { }";
     let l = linked(source)?;
-    optimize_program(l.section, l.roots());
+    optimize_program(l.section, l.roots(), false);
     let all = names(l);
     assert!(all.contains("scale ") && all.contains("made ") && !all.contains("other"));
     // `ExportSig::encode`: the result, how many there are, and each.
