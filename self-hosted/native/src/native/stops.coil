@@ -29,6 +29,7 @@ use native::out::Module;
 use native::plain::symbol_of;
 use native::tables::Data;
 use native::tables::done;
+use native::tables::source_name;
 use native::trail::Trail;
 use text::Searchable;
 
@@ -194,7 +195,9 @@ impl Stops {
                 Option::None => Option::None,
             };
             out.at.insert(i, out.functions.len());
-            out.functions.push(new Stopped(b.name, i, first, blocks, known, yields(b.func)));
+            out
+                .functions
+                .push(new Stopped(source_name(b.name), i, first, blocks, known, yields(b.func)));
         }
         return out;
     }
