@@ -5,7 +5,6 @@ use conv::parse_int;
 use env::var;
 use io::file::read_text;
 use io::fs::is_file;
-use io::fs::read_link;
 use text::{Joined, Searchable, Text};
 
 const LETTERS: string = "abcdefghijklmnopqrstuvwxyz";
@@ -239,15 +238,23 @@ impl Reader {
     }
 }
 
+/// The folder of this program, once `looks_beside` was told of it.
+static let OWN_FOLDER: string = "";
+
+/// Kits are also looked for beside `program`, which is the path of this one.
+fn looks_beside(string program) {
+    let parts = program.split("/");
+    let _ = parts.pop();
+    OWN_FOLDER = parts.join("/");
+}
+
 /// The folders that have one for each machine, with what programs for it are linked with
 /// (`native::kits`), and `lld`: the first that has something wins.
 fn target_roots() -> Vec<string> {
     let out: Vec<string> = [];
-    let own = read_link("/proc/self/exe").unwrap_or("").split("/");
-    own.pop();
     for (folder, below) in [
         (var("COIL_TARGETS_DIR").unwrap_or(""), ""),
-        (own.join("/"), "/targets"),
+        (OWN_FOLDER, "/targets"),
         (var("COIL_HOME").unwrap_or(""), "/targets"),
         (var("HOME").unwrap_or(var("USERPROFILE").unwrap_or("")), "/.coil/targets"),
     ] {

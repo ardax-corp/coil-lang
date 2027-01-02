@@ -21,7 +21,7 @@ About 318,000 lines of our own, 53,000 of them tests, and 82,000 of Cranelift in
 |---|---:|---|
 | `parser`, `compiler`, `comptime` | 217,000 | `syntax`, `compiler`, `opt`, `mir`, `link`. Not there: fork-join of loops (`--auto-par`), `--cow-report`, `compiler::verify`, the facts that the language server asks for |
 | `coil-native`, `coil-runtime`, `coil-host`, `third_party` | 105,000 | `native`, on all desktop systems |
-| `coil-wasm`, `coil-wasm-interp` | 13,000 | nothing makes wasm. Code that runs while compiling has `compiler::run` |
+| `coil-wasm`, `coil-wasm-interp` | 13,000 | `native`, for WASI preview 1. Not there: C libraries, threads and emscripten. Code that runs while compiling has `compiler::run` |
 | `src` (`coil`), `coil-args`, `coil-cli`, `reporting`, `common` | 23,000 | `command` and `native::driver` |
 | `coil-test` | 7,000 | `native::suite`, `native::mutate` |
 | `coil-debug` | 5,000 | `native::debugger` |
@@ -83,7 +83,7 @@ information there (#3928). `bootstrap.py` has to work on each of them, as a rele
 
 ### E. WebAssembly
 
-`package --target wasm32-wasip1`, `-threads` and `wasm32-unknown-emscripten`, from the same MIR,
+(Done: `package --target wasm32-wasip1`.) `-threads` and `wasm32-unknown-emscripten`, from the same MIR,
 then `coil` itself as `coil.wasm`, which the playground of the website runs. The engine that runs
 wasm inside the compiler (`--engine wasm`) goes: the compiler has its own machine for code that
 runs while compiling, and a second answer to compare with comes from `-O0` and, until it is gone,

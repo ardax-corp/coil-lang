@@ -37,6 +37,7 @@ use command::front::read;
 use command::parse::Parsed;
 use command::table::VERSION;
 use command::table::coil;
+use compiler::described::looks_beside;
 use compiler::target::this_target;
 use env::{args, exit, var};
 use io::file::write_bytes;
@@ -130,6 +131,7 @@ fn run(Vec<string> given) -> Result<unit, string> {
     }
     let root = coil();
     let own = own_path();
+    looks_beside(own);
     let parsed = read(root, given)?;
     if let Option::Some(status) = answer(root, parsed, own, VERSION)? {
         exit(status);
