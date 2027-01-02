@@ -1,5 +1,5 @@
-// What a command of `coil` does with Armature: `package` makes a program, `run` runs
-// it from memory, `debug` runs it so under a debugger, `test` runs files of tests so, and
+// What a command of `coil` does with Armature: `package` makes a program, `compile` one for
+// another process to load, `run` runs it from memory, `debug` runs it so under a debugger, `test` runs files of tests so, and
 // `mutate` tests the tests.
 
 use command::model::Command;
@@ -9,6 +9,7 @@ use collections::vec::VecEq;
 use compiler::packages::Packages;
 use native::host::default_name;
 use native::libraries::Libraries;
+use native::module::is_module;
 use text::{Joined, Searchable};
 
 /// `argv` with what is beside the program `own`, unless it names a `--prelude`: the folder
@@ -114,6 +115,8 @@ fn settled(string name, Parsed p, Vec<string> flags) -> Vec<string> {
 class Package {
     /// Whether to run it at once.
     pub run: bool,
+    /// Whether to compile it for another process (`native::module`).
+    pub compile: bool,
     /// Whether to run tests: those in `paths`, once or for each change of the sources.
     pub test: bool,
     pub mutate: bool,
@@ -148,6 +151,7 @@ fn asked(Command root, Parsed p) -> Result<Package, string> {
     let tests = name == "test" || name == "mutate";
     let out = new Package(
         name == "run",
+        name == "compile",
         tests,
         name == "mutate",
         p.words,
@@ -185,7 +189,18 @@ fn asked(Command root, Parsed p) -> Result<Package, string> {
     if out.file == "" {
         raise "error: missing input file (pass a .coil file or `--entry`; see `coil --help`)";
     }
-    out.out = p.get("output").unwrap_or(default_name(without_end(out.file), out.emit));
+    if is_module(out.file) && !out.run {
+        raise "error: `" + out.file + "` is compiled already: name the `.coil` file it is from";
+    }
+    out.out = p
+        .get("output")
+        .unwrap_or(
+            if out.compile {
+                "out.ccoil"
+            } else {
+                default_name(without_end(out.file), out.emit)
+            },
+        );
     return Result::Ok(out);
 }
 

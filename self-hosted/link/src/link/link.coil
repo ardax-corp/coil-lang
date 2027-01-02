@@ -94,6 +94,8 @@ class Linked {
     pub libraries: Vec<string>,
     /// What the executable says of those that come with it (`native::natives`), or "".
     pub natives: string,
+    /// Whether it is for a file that a host loads (`native::module`), also with a `main`.
+    pub loads: bool,
 }
 
 /// What runs before `main`: it tells the runtime of the classes, and makes the
@@ -447,6 +449,7 @@ impl Linker {
                 false,
                 [],
                 "",
+                false,
             ),
         );
     }
@@ -1163,6 +1166,11 @@ impl Linked {
     /// Whether it has no `main`: a host starts it and calls its `extern fn`s.
     pub fn is_library() -> bool {
         return self.main.is_none();
+    }
+
+    /// Whether the runtime in it is one that a host starts.
+    pub fn has_host() -> bool {
+        return self.loads || self.is_library();
     }
 
     /// The labels of the functions the runtime or a host calls.

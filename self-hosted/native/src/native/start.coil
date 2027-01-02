@@ -12,8 +12,9 @@ use link::link::Linked;
 use native::code::Code;
 use native::layout::CTX_BAIL;
 use native::layout::CTX_STACK_LIMIT;
-use native::names::HOST_CALLS;
-use native::names::NEW_RUNTIME;
+use native::hosts::HOST_CALLS;
+use native::hosts::LOADER_CALLS;
+use native::hosts::NEW_RUNTIME;
 use native::stubs::put_stubs;
 use native::tables::HEAP_BYTES;
 use native::tables::Data;
@@ -51,16 +52,23 @@ const COMBINE: int = 0x517cc1b727220a95;
 fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
     put_stubs(m)?;
     put(m, "coil_hash_bytes", hash_graph()?)?;
-    if l.is_library() {
-        put(m, START, start_graph(l, Option::None)?)?;
+    put(m, START, start_graph(l, l.main)?)?;
+    if l.has_host() {
         put(m, "coil_runtime_new", new_graph()?)?;
         for (symbol, body, words) in HOST_CALLS {
             put(m, symbol, passing_graph(body, words)?)?;
         }
-        return Result::Ok(());
+        if l.loads {
+            for (symbol, body, words) in LOADER_CALLS {
+                put(m, symbol, passing_graph(body, words)?)?;
+            }
+        }
+        if l.is_library() {
+            return Result::Ok(());
+        }
+    } else {
+        put(m, "coil_runtime_new", nothing_graph()?)?;
     }
-    put(m, "coil_runtime_new", nothing_graph()?)?;
-    put(m, START, start_graph(l, l.main)?)?;
     if l.cases.len() > 0 {
         put_cases(m, l)?;
     }

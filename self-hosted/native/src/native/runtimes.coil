@@ -15,7 +15,7 @@ use native::crew::Orders;
 use native::kept::Kept;
 use native::kept::written;
 use native::machine::Machine;
-use native::names::for_hosts;
+use native::hosts::for_hosts;
 use native::program::program_debugged;
 use native::program::program_image;
 use native::program::program_object;
@@ -108,7 +108,7 @@ impl Runtimes {
 
     /// The same as an image for pages of so many bytes.
     pub fn image(Linked l, bool opt, int page) -> Result<Plan, string> {
-        if l.is_library() {
+        if l.is_library() && !l.loads {
             raise "the program has no `main`";
         }
         return program_image(
@@ -121,9 +121,20 @@ impl Runtimes {
         );
     }
 
+    /// An image for another process to load (`native::module`), with whatever pages it has.
+    pub fn module(Linked l, bool opt) -> Result<Plan, string> {
+        l.loads = true;
+        let page = if self.machine.facts.arch == "aarch64" {
+            65536
+        } else {
+            4096
+        };
+        return self.image(l, opt, page);
+    }
+
     /// The same that a debugger can stop (`native::stops`).
     pub fn watched(Linked l, int page, Stops stops) -> Result<Plan, string> {
-        if l.is_library() {
+        if l.is_library() && !l.loads {
             raise "the program has no `main`";
         }
         return program_watched(
@@ -149,7 +160,7 @@ impl Runtimes {
             named = format(
                 "%s/rt-%i-%s-%s%s%s",
                 self.kept,
-                sum(runtime_text(l.memory, l.is_library(), self.source)?),
+                sum(runtime_text(l.memory, l.has_host(), self.source)?),
                 self.machine.name(),
                 l.memory.name.replace_all(":", ""),
                 if opt {
@@ -171,11 +182,11 @@ impl Runtimes {
 
     /// The one for `l`, where something also calls the functions in `more`.
     fn of(Linked l, Vec<string> more) -> Result<Section, string> {
-        let key = runtime_flags(l.memory, l.is_library()).join(" ");
+        let key = runtime_flags(l.memory, l.has_host()).join(" ");
         if more.len() > 0 {
             key += " watched";
         }
-        if l.is_library() {
+        if l.has_host() {
             more = for_hosts();
         }
         for i in 0..self.flags.len() {
@@ -191,7 +202,7 @@ impl Runtimes {
 
     /// The runtime from the folder, or made and put there.
     fn fetched(Linked l, string key, Vec<string> more) -> Result<Section, string> {
-        let text = runtime_text(l.memory, l.is_library(), self.source)?;
+        let text = runtime_text(l.memory, l.has_host(), self.source)?;
         if self.kept == "" {
             return runtime_section(text, self.machine.facts, more);
         }

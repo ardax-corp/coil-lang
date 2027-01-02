@@ -12,7 +12,7 @@ use io::file::{read_bytes, write_bytes};
 use link::exports::Export;
 use link::link::Linked;
 use native::linker::Linker;
-use native::names::HOST_CALLS;
+use native::hosts::HOST_CALLS;
 use string::{from_bytes, slice_bytes, to_bytes};
 use text::{Joined, Searchable, Text};
 

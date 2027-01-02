@@ -192,14 +192,14 @@ fn put_program(
     let facts = facts_of(l);
     let outside = Outside::of(l, m.machine);
     // C may call back on a thread of its own.
-    facts.threads = facts.threads || outside.calls_back || l.is_library();
+    facts.threads = facts.threads || outside.calls_back || l.has_host();
     let kit = new Kit(
         HashMap::new(),
         facts.threads,
         facts.cycles && facts.born == 0,
         if l.memory.strategy == Strategy::MarkSweep {
             "gc_"
-        } else if l.is_library() || l.memory.has("alloc_bytes") {
+        } else if l.has_host() || l.memory.has("alloc_bytes") {
             "em_"
         } else {
             ""

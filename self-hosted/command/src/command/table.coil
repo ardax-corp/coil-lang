@@ -453,12 +453,12 @@ above a `fn` header) skips it.";
 }
 
 fn run_command() -> Command {
-    let c = Command::new("run", "Compile a file and run it");
+    let c = Command::new("run", "Run a file, or what `coil compile` made of one");
     c.flags = making();
     // For `native/tools/compare.py`, which runs the files of the tests.
     c.flags.push(switch("file-flags", "", "Take the flags in the header of the file").unseen());
     c.runs = true;
-    return entry(c, "The `.coil` file, which has `main`");
+    return entry(c, "The `.coil` file, which has `main`, or a `.ccoil`");
 }
 
 fn package_command() -> Command {
@@ -520,6 +520,30 @@ fn package_command() -> Command {
         ],
     );
     return entry(c, "The `.coil` file, which has `main`");
+}
+
+fn compile_command() -> Command {
+    let c = Command::new("compile", "Compile a file into a `.ccoil`, for `coil run` or a host");
+    c.flags = with_making(
+        [
+            valued("output", "o", "PATH", "file", "The compiled program (default: out.ccoil)"),
+            valued(
+                "target",
+                "",
+                "TRIPLE",
+                "",
+                "The machine to compile it for (`coil targets` lists them), `host` by default. It runs only there",
+            ),
+            valued(
+                "target-cpu",
+                "",
+                "CPU",
+                "",
+                "The processors to compile it for, as for `package`: `baseline` by default",
+            ),
+        ],
+    );
+    return entry(c, "The `.coil` file. Without a `main` only a host can run it");
 }
 
 fn debug_command() -> Command {
@@ -639,6 +663,7 @@ fn coil() -> Command {
         run_command(),
         test_command(),
         mutate_command(),
+        compile_command(),
         package_command(),
         debug_command(),
         dissect_command(),

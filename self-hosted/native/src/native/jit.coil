@@ -39,8 +39,8 @@ fn page_size() -> int {
 /// A program that is ready to run.
 shared class Loaded {
     base: int,
-    size: int,
-    plan: Plan,
+    /// Where in it a symbol is, or -1.
+    find: fn(string) -> int,
 }
 
 /// Bytes for C, with a 0 behind them. They stay until the process ends.
@@ -64,10 +64,10 @@ fn open_libraries(Vec<string> names) -> Result<unit, string> {
     return Result::Ok(());
 }
 
-/// Where everything is that the image has not itself.
-fn found(Plan plan) -> Result<HashMap<string, int>, string> {
+/// Where the functions `names` are, which the image has not itself.
+fn found(Vec<string> names) -> Result<HashMap<string, int>, string> {
     let out: HashMap<string, int> = HashMap::new();
-    for name in plan.imports() {
+    for name in names {
         // `atexit` is in what `cc` puts in a program, not in the library. `on_exit` is, and
         // calls the function with two arguments more than it reads.
         let at = dlsym(
@@ -91,22 +91,39 @@ fn found(Plan plan) -> Result<HashMap<string, int>, string> {
 /// Puts the image in memory: first to write, then its code to run and its constants to
 /// read.
 fn loaded(Plan plan) -> Result<Loaded, string> {
+    let imports = found(plan.imports())?;
+    let base = pages(plan.size)?;
+    if let Result::Err(why) = link_into(plan, base, imports, base, plan.size) {
+        raise "the program's code in memory: " + said(why);
+    }
+    return ready(
+        base,
+        plan.readonly,
+        plan.writable,
+        fn (string symbol) use (plan) => plan.offset(symbol).unwrap_or(-1),
+    );
+}
+
+/// `n` bytes of zeros for an image, in whole pages.
+fn pages(int n) -> Result<int, string> {
     if target::os() != "linux" || target::arch() != "x86_64" {
         // Elsewhere other calls give memory, and ARM asks for its caches to be emptied.
         raise "programs run from memory only on x86-64 Linux yet, `coil package` makes one";
     }
-    let imports = found(plan)?;
-    let base = mmap(0, plan.size, READ | WRITE, PRIVATE_ANONYMOUS, -1, 0);
+    let base = mmap(0, n, READ | WRITE, PRIVATE_ANONYMOUS, -1, 0);
     if base <= 0 {
         raise "no memory for the program's code";
     }
-    if let Result::Err(why) = link_into(plan, base, imports, base, plan.size) {
-        raise "the program's code in memory: " + said(why);
-    }
-    if mprotect(base, plan.writable, READ) != 0 || mprotect(base, plan.readonly, READ | RUN) != 0 {
+    return Result::Ok(base);
+}
+
+/// The program whose image is at `base`, with `code` bytes of code and then constants up to
+/// `end`. `find` gives where in it a symbol is, or -1.
+fn ready(int base, int code, int end, string -> int find) -> Result<Loaded, string> {
+    if mprotect(base, end, READ) != 0 || mprotect(base, code, READ | RUN) != 0 {
         raise "this system lets no program run code it has made";
     }
-    return Result::Ok(new Loaded(base, plan.size, plan));
+    return Result::Ok(new Loaded(base, find));
 }
 
 /// The end of `n` bytes of memory for a stack.
@@ -146,10 +163,11 @@ fn call_at(int code, int a, int b) -> bool {
 
 impl Loaded {
     pub fn at(string symbol) -> Result<int, string> {
-        return match self.plan.offset(symbol) {
-            Result::Ok(offset) => Result::Ok(self.base + offset),
-            Result::Err(_) => Result::Err("the image has no `" + symbol + "`"),
-        };
+        let offset = self.find(symbol);
+        if offset < 0 {
+            raise "the image has no `" + symbol + "`";
+        }
+        return Result::Ok(self.base + offset);
     }
 
     /// Makes `main` run test `n` alone, of a program that `link` made with its tests.

@@ -35,6 +35,12 @@ fn name_of(string path) -> string {
     return stem(file);
 }
 
+/// Why `library` may not be opened when no flag says which file it has to be.
+fn denied(string library) -> string {
+    return "FFI library `" + library + "` (stem `" + stem(library) +
+           "`) denied: stem has no `--dload-pin` and no `--dload-trusted`";
+}
+
 /// The SHA-256 of the file at `path`, or "" for one that cannot be read.
 fn sum_of(string path) -> string {
     return match read_bytes(path) {
@@ -211,8 +217,7 @@ impl Libraries {
         let pins = self.pins_of(name);
         let trusted = self.trusted.contains(name);
         if !trusted && pins.len() == 0 {
-            raise who + "(stem `" + name +
-                  "`) denied: stem has no `--dload-pin` and no `--dload-trusted`";
+            raise denied(library);
         }
         let other = false;
         let places = self.places(library, folder);
@@ -266,6 +271,67 @@ impl Libraries {
                 }
             }
             l.libraries.push(w.name);
+        }
+        return Result::Ok(out);
+    }
+
+    /// What a compiled program (`native::module`) says of the libraries that `l` is to get when
+    /// it runs: for each its name in the program, and what its file has to be, a line of words
+    /// with a tab between them.
+    pub fn to_say(Linked l) -> Result<Vec<string>, string> {
+        let out: Vec<string> = [];
+        for w in wanted(l) {
+            let pins = self.pins_of(w.name);
+            let trusted = self.trusted.contains(w.name) || self.is_linked(w.name);
+            if pins.len() == 0 && !trusted {
+                if w.called {
+                    raise denied(w.library);
+                }
+                continue;
+            }
+            out.push(
+                w.library + "\t" + if w.called {
+                    "called"
+                } else {
+                    "asked for"
+                } + "\t" + if trusted {
+                    "any"
+                } else {
+                    pins.join(" ")
+                },
+            );
+            l.libraries.push(w.name);
+        }
+        return Result::Ok(out);
+    }
+
+    /// What to open before the compiled program of `file`, which says this of its libraries,
+    /// runs in this process.
+    pub fn said(Vec<string> lines, string file) -> Result<Vec<string>, string> {
+        let out = self.files;
+        for line in lines {
+            let words = line.split("\t");
+            let name = stem(words[0]);
+            if self.is_linked(name) {
+                continue;
+            }
+            if words[2] == "any" {
+                self.trusted.push(name);
+            } else {
+                for sum in words[2].split(" ") {
+                    self.pins.push((name, sum));
+                }
+            }
+            match self.found(words[0], folder_of(file)) {
+                Result::Ok(at) => {
+                    out.push(at);
+                },
+                Result::Err(why) => {
+                    if words[1] == "called" {
+                        raise why;
+                    }
+                },
+            }
         }
         return Result::Ok(out);
     }
