@@ -28,8 +28,9 @@ docs/internals/link-kits.md):
       *-apple-darwin  libSystem.tbd: a text stub that names the C functions the
                       runtime declares and the symbols libcoil_load.a
                       imports (Rust's standard library's, for a static
-                      library written in Rust), plus Cranelift's libcalls
-                      and dyld_stub_binder (no Apple file is copied)
+                      library written in Rust), plus Cranelift's libcalls,
+                      `fmod`, `pow` and dyld_stub_binder (no Apple file is
+                      copied)
       *-linux-android libc.so libm.so libdl.so liblog.so: stub shared
                       libraries lld links a `--emit shared` library against,
                       naming what bionic exports at API level 28 and below,
@@ -71,6 +72,9 @@ CRANELIFT_LIBCALLS = [
     "ceil", "ceilf", "floor", "floorf", "trunc", "truncf", "nearbyint",
     "nearbyintf", "fma", "fmaf", "memcpy", "memset", "memmove", "memcmp",
 ]
+
+# What native code calls for `**` and `%` on floats (`rt_libm` in coil-native).
+LIBM_CALLS = ["fmod", "pow"]
 
 
 def run(cmd: list[str], **kw) -> str:
@@ -254,7 +258,7 @@ def coil_runtime_externs() -> set[str]:
 def darwin_inputs(kit: Path) -> dict:
     syms = set(undefined_symbols(kit / "libcoil_load.a"))
     syms.update("_" + s for s in coil_runtime_externs())
-    syms.update("_" + s for s in CRANELIFT_LIBCALLS)
+    syms.update("_" + s for s in CRANELIFT_LIBCALLS + LIBM_CALLS)
     # libiconv is its own dylib; everything else is in
     # libSystem (libc, libm, pthread, libunwind, dyld, libdispatch).
     iconv = sorted(s for s in syms if s.startswith(("_iconv", "_libiconv")))
