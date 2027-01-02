@@ -90,16 +90,21 @@ fn start_graph() -> Result<Graph, string> {
     return c.finish(Width::I64);
 }
 
-/// Calls `tell` on the stack it knows. The program runs on another.
+/// Calls `tell` on the stack it knows, or on the one where it is, which is then that of the
+/// command.
 fn ended_graph() -> Result<Graph, string> {
     let c = Code::new(Vec::new());
     let record = c.load(c.push(Node::Address(STACK)), 0);
-    let some = c.label();
-    let out = c.label();
-    c.branch(c.with(Binary::Ne, record, 0), some, out);
-    c.at(some);
-    let top = c.with(Binary::And, c.with(Binary::Sub, c.load(record, 0), BELOW), -16);
     let tell = c.load(c.push(Node::Address(TELL)), 0);
+    let other = c.label();
+    let same = c.label();
+    let out = c.label();
+    c.branch(c.with(Binary::Ne, record, 0), other, same);
+    c.at(same);
+    let _ = c.push(Node::Call(tell, [c.int(0), c.int(0)], Width::I64));
+    c.jump(out, Vec::new());
+    c.at(other);
+    let top = c.with(Binary::And, c.with(Binary::Sub, c.load(record, 0), BELOW), -16);
     let here = c.push(Node::StackSlot(32));
     let _ = c.call("coil_rt_fiber_start", [here, top, tell, c.int(0), c.int(0)]);
     c.jump(out, Vec::new());
