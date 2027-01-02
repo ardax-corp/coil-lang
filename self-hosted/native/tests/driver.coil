@@ -1,92 +1,114 @@
 use clock::wall_nanos;
+use command::front::read;
+use command::table::coil;
 use io::fs::{create_dir_all, remove_dir_all};
-use native::driver::{apart, asked, linker, with_folders};
+use native::driver::{Package, asked, with_folders};
 use string::format;
 use tests::assert;
 use text::{Joined, Searchable};
 
+fn from(Vec<string> argv) -> Result<Package, string> {
+    return asked(coil(), read(coil(), argv)?);
+}
+
 fn why(Vec<string> argv) -> string {
-    return match asked(argv) {
+    return match from(argv) {
         Result::Ok(_) => "",
         Result::Err(e) => e,
     };
 }
 
-test("a command that is not there says so") {
-    assert!(why(["compile", "a.coil"]).contains("no `coil compile`"));
-}
-
 test("run takes a file, flags and what the program gets") {
-    let p = asked(["run", "--root", "src", "a.coil", "--", "--root", "--", "b.coil"])?;
+    let p = from(["run", "--root", "src", "a.coil", "--", "--root", "--", "b.coil"])?;
     assert!(p.run);
     assert!(p.file == "a.coil");
-    assert!(p.args.len() == 3);
-    assert!(p.args[1] == "--");
-    assert!(why(["run", "a.coil", "b.coil"]).contains("two files"));
-    assert!(why(["run", "--", "a.coil"]).contains("needs a file"));
+    assert!(p.args.join(" ") == "--root -- b.coil");
+    assert!(p.flags.join(" ") == "--root src --contracts all --opt");
+    assert!(why(["run", "a.coil", "b.coil"]).contains("unexpected argument 'b.coil'"));
+    assert!(why(["run", "--", "a.coil"]).contains("missing input file"));
+}
+
+test("a file alone is run") {
+    let p = from(["--root=src", "a.coil", "--", "x"])?;
+    assert!(p.run && p.file == "a.coil" && p.args.len() == 1);
+    assert!(p.flags.join(" ") == "--root src --contracts all --opt");
+    let q = from(["--entry", "b.coil"])?;
+    assert!(q.run && q.file == "b.coil");
+    assert!(why(["--entry", "b.coil", "a.coil"]).contains("not both"));
+    assert!(why([]).contains("missing input file"));
 }
 
 test("package takes a file, flags and the name of the program") {
-    let p = asked(["package", "--root", "src", "-A", "dir/a.coil", "--link", "b.o"])?;
+    let p = from(["package", "--root", "src", "-A", "dir/a.coil", "--link", "b.o"])?;
     assert!(p.file == "dir/a.coil");
     assert!(p.out == "a");
-    assert!(p.linked.len() == 1);
-    let q = asked(["package", "a.coil", "-o", "x"])?;
+    assert!(p.flags.join(" ") == "--root src --allow-all --link b.o --contracts requires --opt");
+    let q = from(["package", "a.coil", "-o", "x"])?;
     assert!(q.out == "x");
-    assert!(why(["package"]).contains("needs a file"));
-    assert!(why(["package", "a.coil", "-o"]).contains("needs a value"));
+    assert!(why(["package"]).contains("missing input file"));
+    assert!(why(["package", "a.coil", "-o"]).contains("a value is required"));
+}
+
+/// The flags that stay of `line`, a command line with `--root src`.
+fn flags(string line) -> Result<string, string> {
+    let p = from(line.split(" "))?;
+    return Result::Ok(p.flags.join(" ").replace_all("--root src ", ""));
+}
+
+test("a profile is a level of contracts and of code") {
+    for (line, want) in [
+        ("run --root src a.coil", "--contracts all --opt"),
+        ("run --root src --opt a.coil", "--contracts all --opt"),
+        ("run --root src --release a.coil", "--contracts requires --opt"),
+        ("run --root src --profile size a.coil", "--contracts requires --opt"),
+        ("package --root src --profile dev a.coil", "--contracts all --opt"),
+        ("package --root src -O0 a.coil", "--contracts all"),
+        ("package --root src -O basic --contracts off a.coil", "--contracts off"),
+        ("run --root src -O2 a.coil", "--contracts requires --opt"),
+        ("test --root src -O2 a.coil", "--contracts all --opt"),
+        ("test --root src --release a.coil", "--contracts requires --opt"),
+        ("test --root src --contracts off a.coil", "--contracts off --contract-runs 0 --opt"),
+        ("run --root src -g0 a.coil", "--contracts all --opt -g 0"),
+        ("run --root src -g 2 a.coil", "--contracts all --opt"),
+        ("run --root src --strip-debug a.coil", "--contracts all --opt -g 0"),
+        ("debug --root src -g0 a.coil", "--contracts all"),
+    ] {
+        assert!(flags(line)? == want, line);
+    }
+    assert!(why(["--release", "--profile", "dev", "a.coil"]).contains("cannot be used with"));
+    assert!(why(["--strip-debug", "-g1", "a.coil"]).contains("cannot be used with '-g <LEVEL>'"));
+    assert!(why(["--profile", "fast", "a.coil"]).contains("(dev, release, size)"));
 }
 
 test("fold-calls is on or off") {
-    let argv = apart(["package", "--fold-calls=off", "a.coil"]);
-    assert!(argv.len() == 4);
-    let what = asked(argv)?;
-    assert!(what.file == "a.coil");
-    assert!(why(["package", "--fold-calls", "no", "a.coil"]).contains("`on` or `off`"));
-}
-
-test("each machine has its own C compiler") {
-    let (cc, _) = linker("x86_64", "linux", true, "")?;
-    assert!(cc == "cc");
-    let (cc, _) = linker("aarch64", "linux", false, "")?;
-    assert!(cc == "aarch64-linux-gnu-gcc");
-    let (cc, libraries) = linker("x86_64", "windows", false, "")?;
-    assert!(cc == "x86_64-w64-mingw32-gcc" && libraries[0] == "-lws2_32");
-    let (cc, _) = linker("aarch64", "macos", false, "mine")?;
-    assert!(cc == "mine");
-    let none = match linker("aarch64", "macos", false, "") {
-        Result::Ok(_) => "",
-        Result::Err(why) => why,
-    };
-    assert!(none.contains("set CC"));
+    let p = from(["package", "--fold-calls=off", "a.coil"])?;
+    assert!(p.file == "a.coil" && p.flags.join(" ").contains("--fold-calls off"));
+    assert!(why(["package", "--fold-calls", "no", "a.coil"]).contains("on, off"));
 }
 
 test("test takes files, folders and flags") {
-    let p = asked(["test", "--seed", "3", "tests", "a.coil", "-j", "2", "--json"])?;
+    let p = from(["test", "--seed", "3", "tests", "a.coil", "-j", "2", "--json"])?;
     assert!(p.test);
     assert!(p.paths.len() == 2);
     assert!(p.paths[1] == "a.coil");
-    let q = asked(["test"])?;
+    let q = from(["test"])?;
     assert!(q.paths.len() == 0);
+    let w = from(["test", "--target", "wasm32-wasip1", "--host", "node a.mjs", "a.coil"])?;
+    assert!(w.flags.join("|").contains("--target|wasm32-wasip1|--host|node a.mjs"));
 }
 
 test("mutate takes what test takes, and its own flags") {
-    let p = asked(["mutate", "--files", "src/*.coil", "--min-score", "80", "tests"])?;
+    let p = from(["mutate", "--files", "src/*.coil", "--min-score", "80", "tests"])?;
     assert!(p.test && p.mutate);
     assert!(p.paths.len() == 1 && p.paths[0] == "tests");
 }
 
-test("a flag may have its value behind an equals sign") {
-    let words = apart(["test", "--coverage-out=a=b", "--other=c", "--", "--root=src"]);
-    assert!(words.join(" ") == "test --coverage-out a=b --other=c -- --root=src");
-}
-
 test("debug takes a file and a script, or an editor") {
-    let p = asked(["debug", "--root", "src", "a.coil", "-x", "b.txt", "--batch"])?;
+    let p = from(["debug", "--root", "src", "a.coil", "-x", "b.txt", "--batch"])?;
     assert!(p.debug && p.batch && !p.dap);
     assert!(p.file == "a.coil" && p.script == "b.txt");
-    assert!((asked(["debug", "--dap"])?).dap);
-    assert!(why(["debug"]).contains("needs a file"));
+    assert!((from(["debug", "--dap"])?).dap);
+    assert!(why(["debug"]).contains("missing input file"));
     assert!(why(["debug", "--dap", "a.coil"]).contains("cannot be combined"));
     assert!(why(["debug", "--dap", "--batch"]).contains("cannot be combined"));
 }

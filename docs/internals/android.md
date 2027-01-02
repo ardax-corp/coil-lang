@@ -65,6 +65,20 @@ output and `ERROR` for standard error, so a panic's report reads in
 value keeps them. Under `adb shell` they are a terminal or a pipe, so output
 shows there as on Linux. The program links `liblog` (in the kit).
 
+## Calling into Java
+
+ART checks each JNI call against the stack it knows the attached thread by
+(`pthread_getattr_np`), and aborts the process when the call is made on
+another one.
+
+- An executable's `main` runs the program on a thread whose own stack is the
+  deep one (256 MiB), and waits for it (`apart_graph` in
+  `self-hosted/native/src/native/start.coil`), so C code that `main` calls may
+  use JNI. That thread is not attached to the JVM: the C library does that, as
+  for any native thread.
+- Tasks, generators and, in a library, `extern fn`s run on stacks of their
+  own. Do not call JNI from there: hand the work to a thread of the host's.
+
 ## Tests
 
 - `tests/cross_target_cli.rs`: objects for both triples, a library linked

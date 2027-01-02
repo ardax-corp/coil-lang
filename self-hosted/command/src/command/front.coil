@@ -1,0 +1,92 @@
+// What a program with a `Command` answers before it does anything: mistakes, `--help`,
+// `--version`, `completions` and the commands of other programs.
+use command::help::help;
+use command::model::Command;
+use command::parse::Parsed;
+use command::parse::parse;
+use command::shells::script;
+use command::spec::read_spec;
+use command::tools::run_tool;
+use command::tools::with_tools;
+use io::file::read_text;
+use io::sync::eprintln;
+use io::sync::print;
+use io::sync::println;
+use io::sync::read_to_end;
+use io::stdin;
+use string::from_bytes;
+use text::{Joined, Text};
+
+/// What `argv`, without the program's own name, asks of `root`, or why that is a mistake, with
+/// where to read more.
+fn read(Command root, Vec<string> argv) -> Result<Parsed, string> {
+    return match parse(root, argv) {
+        Result::Ok(p) => Result::Ok(p),
+        Result::Err(why) => {
+            let at = root.name;
+            if argv.len() > 0 {
+                if let Option::Some(i) = root.index(argv[0]) {
+                    at += " " + root.commands[i].name;
+                }
+            }
+            raise "error: " + why + " (see `" + at + " --help`)";
+        },
+    };
+}
+
+/// Does what `p` asks for if that needs no more than `root`, the command line of the program
+/// `own` of this `version`. Gives the status to end with, or nothing where it is for the
+/// program itself.
+fn answer(Command root, Parsed p, string own, string version) -> Result<Option<int>, string> {
+    if p.has("version") {
+        let _ = println(root.name + " " + version);
+        return Result::Ok(Option::Some(0));
+    }
+    if p.has("help") {
+        let _ = print(help(root, p.path));
+        return Result::Ok(Option::Some(0));
+    }
+    let c = root.at(p.path).unwrap_or(root);
+    if c.forwards {
+        return Result::Ok(Option::Some(run_tool(c.name, p.rest, own)?));
+    }
+    if c.commands.len() > 0 && p.path.len() > 0 {
+        // It is only there for those in it.
+        let _ = eprintln(help(root, p.path).trim_end());
+        return Result::Ok(Option::Some(2));
+    }
+    if c.name != "completions" {
+        return Result::Ok(Option::None);
+    }
+    let of = match p.get("spec") {
+        Option::Some(path) => match read_spec(text_of(path)?, root) {
+            Result::Ok(c) => c,
+            Result::Err(why) => {
+                raise "error: " + path + ": " + why;
+            },
+        },
+        Option::None => with_tools(root, own),
+    };
+    let text = match script(p.words[0], of) {
+        Result::Ok(text) => text,
+        Result::Err(why) => {
+            raise "error: " + why;
+        },
+    };
+    let _ = print(text);
+    return Result::Ok(Option::Some(0));
+}
+
+/// The file at `path`, or what comes in for `-`.
+fn text_of(string path) -> Result<string, string> {
+    if path == "-" {
+        return match read_to_end(stdin()) {
+            Result::Ok(bytes) => Result::Ok(from_bytes(bytes).unwrap_or("")),
+            Result::Err(_) => Result::Err("error: cannot read the standard input"),
+        };
+    }
+    return match read_text(path) {
+        Result::Ok(text) => Result::Ok(text),
+        Result::Err(_) => Result::Err("error: cannot read " + path),
+    };
+}

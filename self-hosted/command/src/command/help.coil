@@ -1,0 +1,100 @@
+// What `--help` prints.
+use command::model::Command;
+use text::{Joined, Searchable, Text};
+
+fn spaces(int n) -> string {
+    let out = "";
+    for _ in 0..n {
+        out += " ";
+    }
+    return out;
+}
+
+/// `rows` of a name and what it does, in two columns.
+fn columns(Vec<(string, string)> rows) -> string {
+    let wide = 0;
+    for (name, _) in rows {
+        if name.len() > wide {
+            wide = name.len();
+        }
+    }
+    let out = "";
+    for (name, about) in rows {
+        out += "  " + (name + spaces(wide - name.len() + 2) + about).trim_end() + "\n";
+    }
+    return out;
+}
+
+/// The help of the command at `path` of `root`.
+fn help(Command root, Vec<string> path) -> string {
+    let c = root.at(path).unwrap_or(root);
+    let own = (root.name + " " + path.join(" ")).trim_end();
+    let out = if c.about == "" {
+        ""
+    } else {
+        c.about + "\n\n"
+    };
+    let usage = own + " [OPTIONS]";
+    for w in c.words {
+        let more = if w.many {
+            "..."
+        } else {
+            ""
+        };
+        usage += if w.needed {
+            " <" + w.name + ">" + more
+        } else {
+            " [" + w.name + "]" + more
+        };
+    }
+    let commands = c.seen_commands();
+    if commands.len() > 0 {
+        usage += if c.words.len() > 0 {
+            " [COMMAND]"
+        } else {
+            " <COMMAND>"
+        };
+    }
+    if c.runs {
+        usage += " [-- ARGS]";
+    }
+    out += "Usage: " + usage + "\n";
+    if commands.len() > 0 {
+        let rows: Vec<(string, string)> = [];
+        for s in commands {
+            rows.push((s.name, s.about));
+        }
+        out += "\nCommands:\n" + columns(rows);
+    }
+    if c.words.len() > 0 {
+        let rows: Vec<(string, string)> = [];
+        for w in c.words {
+            rows.push(
+                (
+                    if w.needed {
+                        "<" + w.name + ">"
+                    } else {
+                        "[" + w.name + "]"
+                    },
+                    w.help,
+                ),
+            );
+        }
+        out += "\nArguments:\n" + columns(rows);
+    }
+    out += "\nOptions:\n";
+    for f in c.seen_flags() {
+        let both = if f.short == "" {
+            "    " + f.shown()
+        } else if f.long == "" {
+            f.shown()
+        } else {
+            "-" + f.short + ", " + f.shown()
+        };
+        out += "  " + both + "\n          " + f.help + "\n";
+    }
+    if c.after != "" {
+        out += "\n" + c.after + "\n";
+    }
+    return out;
+}

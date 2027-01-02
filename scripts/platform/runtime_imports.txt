@@ -2,7 +2,7 @@
 # group (#3518; scripts/platform/runtime_imports.py checks the list).
 #
 # `core` groups are what every program needs: for an OS the runtime does
-# not know, the table of src/coil_platform.h stands in for them
+# not know, the table of compiler/src/prelude/coil_platform.h stands in for them
 # (docs/internals/platform-layer.md). `optional` groups are what a platform
 # may not have: there they answer "unsupported". `helpers` come from a
 # compiler's own library (compiler-rt, libgcc, a freestanding libc), not

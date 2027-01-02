@@ -342,6 +342,7 @@ fn ends(Kind k) -> bool {
         Kind::Break => true,
         Kind::Continue => true,
         Kind::Panic(_) => true,
+        Kind::Fail(_) => true,
         default => false,
     };
 }

@@ -23,7 +23,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-from bootstrap import ARMATURE, GRANTS, HERE, PARTS, PRELUDE, REPO, STDLIB, checkout, claim, run
+from bootstrap import ARMATURE, DOCS, GRANTS, HERE, PARTS, PRELUDE, REPO, STDLIB, checkout, claim, run
 
 # In place of a C compiler: of `-o PROGRAM OBJECT LIBRARY...` it keeps the object and the libraries in KEPT.
 KEEP = """#!/usr/bin/env python3
@@ -55,9 +55,10 @@ def link(made, out):
     program = out / ("coil.exe" if platform.system() == "Windows" else "coil")
     cc = shlex.split(os.environ.get("CC", "gcc" if platform.system() == "Windows" else "cc"))
     run(*cc, "-o", program, made / "coil.o", *json.loads((made / "libraries.json").read_text()))
-    for name in ("prelude", "runtime"):
+    for name in ("prelude", "builtin_docs", "runtime"):
         shutil.rmtree(out / name, ignore_errors=True)
     shutil.copytree(PRELUDE, out / "prelude")
+    shutil.copytree(DOCS, out / "builtin_docs")
     (out / "runtime").mkdir()
     print(f"made {program}")
 
