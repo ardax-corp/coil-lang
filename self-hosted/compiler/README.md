@@ -29,6 +29,7 @@ gets a path like `a/b`.
 | `compiler::describe` | declarations and expressions as the text a macro gets |
 | `compiler::run` | runs compiled functions inside the compiler, with `compiler::code`, `compiler::heap` and `compiler::natives` |
 | `compiler::outside` | files and the environment for code that runs while compiling, where a grant allows it |
+| `compiler::results` | the folder in which the results of such code stay for the next build |
 | `compiler::bake` | a computed value as the code that makes it |
 | `compiler::derive` | the impls that `derive` asks for and the text every type has, as Coil source |
 | `compiler::check` | names and types; errors with the codes and words of the Rust compiler |

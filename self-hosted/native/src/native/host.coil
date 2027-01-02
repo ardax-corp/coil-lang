@@ -1,0 +1,475 @@
+// What `coil package --emit` makes for a program in C or another language: a relocatable
+// object, a static or a shared library, and the header that says what is in it
+// (`docs/internals/embedding.md`).
+use compiler::externs::ARRAY;
+use compiler::externs::STRUCT;
+use compiler::externs::Shaped;
+use compiler::externs::C_TYPES;
+use compiler::externs::aux_of;
+use compiler::externs::tag_of;
+use compiler::target::Target;
+use io::file::{read_bytes, write_bytes};
+use link::exports::Export;
+use link::link::Linked;
+use native::linker::Linker;
+use native::hosts::HOST_CALLS;
+use string::{from_bytes, slice_bytes, to_bytes};
+use text::{Joined, Searchable, Text};
+
+/// The file that `emit` makes of the program `stem` where no name is given.
+fn default_name(string stem, string emit) -> string {
+    return if emit == "obj" {
+        stem + ".o"
+    } else if emit == "lib" {
+        "lib" + stem + ".a"
+    } else if emit == "shared" {
+        "lib" + stem + ".so"
+    } else {
+        stem
+    };
+}
+
+/// Why there is no such thing for `t`, or "". `more` is whether the linker is to get flags.
+fn refused(string emit, Target t, bool more) -> string {
+    let apart = emit == "obj" || emit == "lib";
+    if t.os == "ios" && !apart {
+        return "an iOS app is linked and signed in Xcode: use `--emit lib` (`aarch64-apple-ios` for devices, `aarch64-apple-ios-sim` for the simulator) and add the library and its header to the Xcode project";
+    }
+    if let Option::Some(d) = t.described {
+        if !apart {
+            return "`" + d.path + "` has `link = \"none\"`: use `--emit obj` or `--emit lib`, and link with the platform's own tools";
+        }
+    }
+    if emit == "shared" && t.os != "linux" && t.os != "android" {
+        return "`--emit shared` links an ELF shared library, for Linux and Android; for `" +
+               t.triple + "` use `--emit lib` and link it yourself";
+    }
+    if more && apart {
+        return "`--link-arg` goes to the link of an executable or a shared library; `--emit obj` and `lib` leave that link to you";
+    }
+    return "";
+}
+
+/// The names that a host can use of `l`.
+fn host_names(Linked l) -> Vec<string> {
+    let out: Vec<string> = [];
+    for x in l.exports {
+        out.push(x.symbol);
+    }
+    if l.is_library() {
+        out.push("coil_runtime_new");
+        for (symbol, _, _) in HOST_CALLS {
+            out.push(symbol);
+        }
+    } else {
+        out.push("main");
+    }
+    return out;
+}
+
+/// Where the header goes: beside `output`, by its name without the end and a `lib` before it.
+fn header_path(string output) -> string {
+    let parts = output.split("/");
+    let name = parts.pop() ?? "";
+    let dots = name.split(".");
+    if dots.len() > 1 {
+        let _ = dots.pop();
+        name = dots.join(".");
+    }
+    if name.starts_with("lib") && name.len() > 3 {
+        name = slice_bytes(name, 3, name.len()).unwrap_or(name);
+    }
+    parts.push(name + ".h");
+    return parts.join("/");
+}
+
+/// How the runtime looks to a host.
+const RUNTIME_API: string = "#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern \"C\" {
+#endif
+
+/* A runtime: the program's statics, heap and handles. A process may
+ * start several. coil_runtime_new runs the program's startup and
+ * attaches the runtime to the calling thread; an extern fn runs on
+ * the runtime attached to the thread that calls it. */
+typedef struct coil_runtime coil_runtime;
+coil_runtime *coil_runtime_new(void);
+void coil_runtime_free(coil_runtime *rt);
+int coil_runtime_panicked(const coil_runtime *rt);
+void coil_runtime_clear_panic(coil_runtime *rt);
+void coil_runtime_set_heap_limit(coil_runtime *rt, uint64_t bytes);
+void coil_thread_attach(coil_runtime *rt);
+void coil_thread_detach(void);
+const char *coil_last_error(void);
+
+/* A runtime's numbers (coil_runtime_stats). */
+typedef struct coil_stats {
+    uint64_t heap_bytes;    /* bytes of live objects */
+    uint64_t heap_limit;    /* 0: none */
+    uint64_t live_objects;
+    uint64_t collections;   /* cycle collections run */
+    uint64_t handles;       /* handles the host holds */
+} coil_stats;
+void coil_runtime_stats(const coil_runtime *rt, coil_stats *out);
+/* Collect cycles now (between frames); 0 while a call runs. */
+int coil_runtime_collect(coil_runtime *rt);
+/* 0: only coil_runtime_collect runs the cycle collector. */
+void coil_runtime_set_auto_collect(coil_runtime *rt, int on);
+/* Before first use. Thread-safe, non-reentrant, 8-byte alignment.
+ * A failed resize returns NULL and leaves the old bytes live. */
+int coil_set_buffer_allocator(void *(*alloc)(size_t, void *),
+                              void *(*resize)(void *, size_t, size_t, void *),
+                              void (*free_bytes)(void *, size_t, void *), void *user);
+/* Heap chunks from the host's allocator; before the first runtime. */
+int coil_set_chunk_allocator(void *(*map)(size_t len, void *user),
+                             void (*unmap)(void *ptr, size_t len, void *user), void *user);
+/* Runtime threads from the host: start runs entry(arg) on a new
+ * thread and returns 0. Before the first runtime. */
+int coil_set_thread_starter(int (*start)(void (*entry)(void *), void *arg, const char *name,
+                                         size_t stack, void *user), void *user);
+/* Worker threads per runtime, 0 for none. Before the first runtime. */
+int coil_set_worker_threads(unsigned n);
+
+/* Signals the host owns: coil_signal_forward(sig) before Coil code
+ * registers a handler for sig, then coil_signal_deliver(sig) from the
+ * host's handler (async-signal-safe; 1 if a Coil handler runs). A
+ * handler's stop unwinds the Coil calls but never ends the process:
+ * coil_signal_stop_status() is -1, or the exit status it asked for. */
+int coil_signal_forward(int sig);
+int coil_signal_deliver(int sig);
+int coil_signal_stop_status(void);
+
+/* A Coil object an extern fn returned: the host holds it until it
+ * releases the handle (any thread may). 0 is no handle. */
+typedef uint64_t coil_handle;
+int coil_handle_release(coil_handle h);
+
+/* The extern fn of that name (in rt, or in the runtime attached to
+ * this thread), or NULL: cast it to its type. */
+const void *coil_runtime_lookup(const coil_runtime *rt, const char *name);
+const void *coil_export_lookup(const char *name);
+";
+
+/// The header for the file `path` with the functions of `l`.
+fn c_header(string path, Linked l) -> string {
+    let parts = header_path(path).split("/");
+    let guard = "COIL_" + capitals(parts[parts.len() - 1]);
+    let out: Vec<string> = [
+        "/* Generated by `coil package --emit`: the Coil program's C API. */\n",
+        "#ifndef " + guard + "\n#define " + guard + "\n\n",
+        RUNTIME_API,
+    ];
+    let shapes = l.externs.shapes;
+    let used: Vec<bool> = [];
+    for _ in shapes {
+        used.push(false);
+    }
+    for x in l.exports {
+        for id in x.structs {
+            used[id] = true;
+        }
+    }
+    // Each is behind those that it has.
+    let some = false;
+    for k in 0..shapes.len() {
+        let id = shapes.len() - 1 - k;
+        if used[id] {
+            some = true;
+            for tag in shapes[id].tags {
+                if tag_of(tag) == STRUCT {
+                    used[aux_of(tag)] = true;
+                }
+            }
+        }
+    }
+    if some {
+        out.push("\n/* The program's extern structs, laid out as C lays them out. */\n");
+    }
+    for id in 0..shapes.len() {
+        if used[id] {
+            let s = shapes[id];
+            out.push("typedef struct " + struct_name(s) + " {\n");
+            for i in 0..s.names.len() {
+                out.push("    " + field(s.tags[i], s.names[i], shapes) + ";\n");
+            }
+            out.push("} " + struct_name(s) + ";\n");
+        }
+    }
+    if l.exports.len() > 0 {
+        out.push(
+            "\n/* The program's extern fns. A struct result is written through the\n * last parameter, `out`. */\n",
+        );
+    }
+    for x in l.exports {
+        out.push(prototype(x, shapes) + "\n");
+    }
+    out.push("\n#ifdef __cplusplus\n}\n#endif\n\n#endif /* " + guard + " */\n");
+    return out.join("");
+}
+
+/// `text` in capitals, with `_` for what is no letter and no digit.
+fn capitals(string text) -> string {
+    let out = "";
+    for b in to_bytes(text.to_upper()) {
+        let c = b as int;
+        let known = c >= 48 && c <= 57 || c >= 65 && c <= 90;
+        out += if known {
+            from_bytes([b]).unwrap_or("_")
+        } else {
+            "_"
+        };
+    }
+    return out;
+}
+
+/// The name of the program for it, without its module.
+fn struct_name(Shaped s) -> string {
+    let parts = s.key.split("::");
+    return parts[parts.len() - 1];
+}
+
+fn field(int word, string name, Vec<Shaped> shapes) -> string {
+    let tag = tag_of(word);
+    let aux = aux_of(word);
+    if tag == ARRAY {
+        return number(aux & 31) + " " + name + "[" + (aux >> 5).show() + "]";
+    }
+    if tag == STRUCT {
+        return struct_name(shapes[aux]) + " " + name;
+    }
+    return number(tag) + " " + name;
+}
+
+/// The C type of what has this tag.
+fn number(int tag) -> string {
+    return match tag {
+        0 => "int64_t",
+        1 => "double",
+        2 => "const char *",
+        4 => "bool",
+        17 => "float",
+        default => {
+            for (name, of) in C_TYPES {
+                if of == tag && tag >= 5 && tag <= 11 {
+                    return name + "_t";
+                }
+            }
+            "void *"
+        },
+    };
+}
+
+fn prototype(Export x, Vec<Shaped> shapes) -> string {
+    let types: Vec<string> = [
+        "void",
+        "int64_t",
+        "double",
+        "bool",
+        "void *",
+        "const char *",
+        "coil_handle",
+        "",
+    ];
+    let params: Vec<string> = [];
+    let taken = 0;
+    for i in 0..(x.sig >> 3 & 31) {
+        let code = x.sig >> 8 + 3 * i & 7;
+        if code == 7 {
+            params.push("const " + struct_name(shapes[x.structs[taken]]) + " *");
+            taken += 1;
+        } else {
+            params.push(types[code]);
+        }
+    }
+    let gives = types[x.sig & 7];
+    if x.sig & 7 == 7 {
+        params.push(struct_name(shapes[x.structs[taken]]) + " *out");
+        gives = "void";
+    }
+    return gives + " " + x.symbol + "(" + if params.len() == 0 {
+        "void"
+    } else {
+        params.join(", ")
+    } + ");";
+}
+
+/// A static library of `object`, which has the functions `names`: a linker looks for them in
+/// the list that is its first part.
+fn static_library(Vec<byte> object, Vec<string> names, string os) -> Vec<byte> {
+    let out = to_bytes("!<arch>\n");
+    let name = "coil_program.o";
+    if os == "macos" || os == "ios" {
+        // BSD's: the names of C have a `_`, and the list its place in the names and in the file.
+        let texts: Vec<byte> = [];
+        let places: Vec<int> = [];
+        for n in names {
+            places.push(texts.len());
+            append(texts, to_bytes("_" + n));
+            texts.push(0 as byte);
+        }
+        while texts.len() % 8 != 0 {
+            texts.push(0 as byte);
+        }
+        let size = 8 * names.len() + 8 + texts.len();
+        let object_at = 8 + 60 + 20 + size;
+        part(out, "#1/20", 20 + size);
+        append(out, to_bytes("__.SYMDEF"));
+        for _ in 0..11 {
+            out.push(0 as byte);
+        }
+        append(out, little(8 * names.len()));
+        for at in places {
+            append(out, little(at));
+            append(out, little(object_at));
+        }
+        append(out, little(texts.len()));
+        append(out, texts);
+        part(out, "#1/20", 20 + object.len());
+        append(out, to_bytes(name));
+        for _ in 0..6 {
+            out.push(0 as byte);
+        }
+    } else {
+        let texts: Vec<byte> = [];
+        for n in names {
+            append(texts, to_bytes(n));
+            texts.push(0 as byte);
+        }
+        let size = 4 + 4 * names.len() + texts.len();
+        part(out, "/", size);
+        append(out, big(names.len()));
+        for _ in names {
+            append(out, big(8 + 60 + size + size % 2));
+        }
+        append(out, texts);
+        if size % 2 == 1 {
+            out.push(10 as byte);
+        }
+        part(out, name + "/", object.len());
+    }
+    append(out, object);
+    if out.len() % 2 == 1 {
+        out.push(10 as byte);
+    }
+    return out;
+}
+
+/// The head of a part of an archive: its name, no time, no owner, how it may be used and its
+/// size.
+fn part(Vec<byte> out, string name, int size) {
+    let columns: Vec<(string, int)> = [
+        (name, 16),
+        ("0", 12),
+        ("0", 6),
+        ("0", 6),
+        ("644", 8),
+        (size.show(), 10),
+    ];
+    for (text, width) in columns {
+        append(out, to_bytes(text.pad_right(width, " ")));
+    }
+    append(out, to_bytes("`\n"));
+}
+
+fn append(Vec<byte> out, Vec<byte> more) {
+    for b in more {
+        out.push(b);
+    }
+}
+
+fn little(int n) -> Vec<byte> {
+    return [n as byte, (n >> 8) as byte, (n >> 16) as byte, (n >> 24) as byte];
+}
+
+fn big(int n) -> Vec<byte> {
+    return [(n >> 24) as byte, (n >> 16) as byte, (n >> 8) as byte, n as byte];
+}
+
+/// `object`, a Mach-O file that says it is for macOS, as one for iOS 14, on a device or in
+/// the simulator.
+fn for_ios(Vec<byte> object, bool simulator) -> Vec<byte> {
+    // Behind the head, whose fifth word is their count, are the commands, each with its kind
+    // and its size.
+    let at = 32;
+    for _ in 0..word_at(object, 16) {
+        // LC_BUILD_VERSION: the system and its least version follow.
+        if word_at(object, at) == 0x32 {
+            let words = little(
+                if simulator {
+                    7
+                } else {
+                    2
+                },
+            );
+            append(words, little(0x000e0000));
+            for i in 0..8 {
+                object[at + 8 + i] = words[i];
+            }
+        }
+        at += word_at(object, at + 4);
+    }
+    return object;
+}
+
+fn word_at(Vec<byte> from, int at) -> int {
+    let out = 0;
+    for i in 0..4 {
+        out |= (from[at + i] as int) << 8 * i;
+    }
+    return out;
+}
+
+/// Writes what `--emit` asks for: `object` is the program `l`, and `more` what the linker gets
+/// besides it. Gives what to say of how it is linked, or "" where that is done. `prelude` is
+/// the folder with the header of what a system without its own part of the runtime provides.
+fn write_for_host(
+    string emit,
+    string output,
+    Linked l,
+    Target t,
+    Vec<byte> object,
+    Linker linker,
+    Vec<string> more,
+    string prelude,
+) -> Result<string, string> {
+    let names = host_names(l);
+    let header = header_path(output);
+    write_all(header, to_bytes(c_header(output, l)))?;
+    if emit == "shared" {
+        linker.link(object, output, more, Option::Some(names))?;
+        return Result::Ok("");
+    }
+    if t.os == "ios" {
+        object = for_ios(object, t.triple.ends_with("-sim"));
+    }
+    write_all(
+        output,
+        if emit == "lib" {
+            static_library(object, names, t.os)
+        } else {
+            object
+        },
+    )?;
+    let note = linker.told(output, header, more);
+    if t.family == "platform" {
+        let parts = header.split("/");
+        let _ = parts.pop();
+        parts.push("coil_platform.h");
+        let asked = parts.join("/");
+        write_all(asked, read_bytes(prelude + "/coil_platform.h").unwrap_or(Vec::new()))?;
+        note += "\nnote: the runtime calls the functions `" + asked +
+                "` declares: link an implementation of them for the platform with it";
+    }
+    return Result::Ok(note);
+}
+
+fn write_all(string path, Vec<byte> bytes) -> Result<unit, string> {
+    if write_bytes(path, bytes).is_err() {
+        raise "cannot write `" + path + "`";
+    }
+    return Result::Ok(());
+}

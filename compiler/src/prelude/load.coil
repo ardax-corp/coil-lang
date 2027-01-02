@@ -1,0 +1,1278 @@
+// The library of a host application that loads what `coil compile` makes
+// (docs/internals/embedding.md, phase 4): `coil_runtime_load` puts the code
+// of a `.ccoil` in memory and starts it, and `coil_runtime_reload` puts a
+// new build in a runtime's place. Nothing is compiled here.
+//
+// Each program has a runtime of its own in its code. The functions here are
+// the same C API in front of them: they know which runtime a thread is
+// attached to and each thread's last error, give what the host set for the
+// process to each program before it starts, and let code go once nothing can
+// call it.
+//
+// It is written like `rt.coil`, on words and raw memory, and needs no runtime.
+// `coil loader` makes it (self-hosted/native/src/native/loader.coil), which
+// puts these constants before it: `H_*` for the numbers at the start of a
+// `.ccoil` (`native::module` has the form of the file), `E_*` for the
+// functions of a program by their place in its list, and `SAID_*` for texts.
+use mem::raw::{cas64, fetch_add64, load32, load64, load8, store64, store8};
+use prelude::num::{wrapping_add, wrapping_mul, wrapping_sub};
+use target;
+
+extern "c" {
+    fn malloc(int n) -> int;
+    fn calloc(int n, int size) -> int;
+    fn realloc(int p, int n) -> int;
+    fn free(int p);
+    fn memcpy(int to, int from, int n) -> int;
+    fn strcmp(int a, int b) -> int;
+    fn strlen(int c) -> int;
+    fn abort();
+    fn fread(int to, int size, int n, int file) -> int;
+    fn fclose(int file) -> int;
+    // Made in place: calls of code by its address, the block of this library's
+    // own (`G_*`), the texts, and where functions of this file start.
+    fn coil_rt_call1(int f, int a) -> int;
+    fn coil_rt_call2(int f, int a, int b) -> int;
+    fn coil_rt_call3(int f, int a, int b, int c) -> int;
+    fn coil_rt_call4(int f, int a, int b, int c, int d) -> int;
+    fn coil_rt_global() -> int;
+    fn coil_rt_messages() -> int;
+    fn coil_rt_code_from_runtime() -> int;
+    fn coil_rt_code_leave() -> int;
+    fn coil_rt_udiv(int a, int b) -> int;
+    fn coil_rt_urem(int a, int b) -> int;
+}
+
+// ---------------------------------------------------------------------
+// The system: a file to read, memory for code, the functions there are, a
+// word for each thread, a clock.
+
+comptime if target::os() == "windows" {
+    extern "c" {
+        fn _wfopen(int path, int how) -> int;
+        fn VirtualAlloc(int at, int n, int how, int access) -> int;
+        fn VirtualFree(int at, int n, int how) -> int;
+        fn VirtualProtect(int at, int n, int access, int before) -> int;
+        fn FlushInstructionCache(int process, int at, int n) -> int;
+        fn GetCurrentProcess() -> int;
+        fn GetModuleHandleW(int name) -> int;
+        fn LoadLibraryW(int name) -> int;
+        fn GetProcAddress(int module, int name) -> int;
+        fn MultiByteToWideChar(int page, int flags, int p, int n, int to, int room) -> int;
+        fn FlsAlloc(int drop) -> int;
+        fn FlsGetValue(int key) -> int;
+        fn FlsSetValue(int key, int value) -> int;
+        fn SwitchToThread() -> int;
+        fn GetTickCount64() -> int;
+        fn _stricmp(int a, int b) -> int;
+    }
+
+    // UTF-8 text `c` in UTF-16, to `free`.
+    #[no_alloc]
+    fn wide(int c) -> int {
+        let n = c_int(MultiByteToWideChar(65001, 0, c, -1, 0, 0));
+        let w = room(wrapping_add(wrapping_mul(n, 2), 2));
+        let _ = MultiByteToWideChar(65001, 0, c, -1, w, n);
+        return w;
+    }
+
+    #[no_alloc]
+    fn open_to_read(int path) -> int {
+        let w = wide(path);
+        let how = wide(text(SAID_READ));
+        let f = _wfopen(w, how);
+        free(w);
+        free(how);
+        return f;
+    }
+
+    #[no_alloc]
+    fn pages(int n) -> int {
+        return VirtualAlloc(0, n, 12288, 4);
+    }
+
+    #[no_alloc]
+    fn give_back(int at, int n) -> int {
+        return VirtualFree(at, 0, 32768);
+    }
+
+    // What is in the first `code` bytes at `base` can run now, and what
+    // follows up to `end` only be read.
+    #[no_alloc]
+    fn publish(int base, int code, int end) -> bool {
+        let before = room(8);
+        let done = c_int(VirtualProtect(base, end, 2, before)) != 0 &&
+                   c_int(FlushInstructionCache(GetCurrentProcess(), base, code)) != 0 &&
+                   c_int(VirtualProtect(base, code, 32, before)) != 0;
+        free(before);
+        return done;
+    }
+
+    // The library `name`, which the system has.
+    #[no_alloc]
+    fn library(int name) -> int {
+        let w = wide(text(name));
+        let h = LoadLibraryW(w);
+        free(w);
+        return h;
+    }
+
+    // The C library the process is made with: a program that allocates with
+    // another one than the host could free nothing of it.
+    #[no_alloc]
+    fn own_c() -> int {
+        let base = GetModuleHandleW(0);
+        // The table of imports, as the header of the file tells where it is.
+        let header = wrapping_add(base, load32(wrapping_add(base, 60)));
+        let at = wrapping_add(base, load32(wrapping_add(header, 144)));
+        while load32(wrapping_add(at, 12)) != 0 {
+            let name = wrapping_add(base, load32(wrapping_add(at, 12)));
+            if c_int(_stricmp(name, text(SAID_MSVCRT))) == 0 {
+                return library(SAID_MSVCRT);
+            }
+            at = wrapping_add(at, 20);
+        }
+        return library(SAID_UCRT);
+    }
+
+    // The C function `name` of this process, or 0.
+    #[no_alloc]
+    fn function(int name) -> int {
+        let at = GetProcAddress(GetModuleHandleW(0), name);
+        let k = 0;
+        while at == 0 && k < 6 {
+            let h = if k == 0 {
+                own_c()
+            } else if k == 1 {
+                library(SAID_KERNEL32)
+            } else if k == 2 {
+                library(SAID_WS2)
+            } else if k == 3 {
+                library(SAID_ADVAPI32)
+            } else if k == 4 {
+                library(SAID_UCRT)
+            } else {
+                library(SAID_MSVCRT)
+            };
+            if h != 0 {
+                at = GetProcAddress(h, name);
+                if at == 0 && c_int(strcmp(name, text(SAID_ATEXIT))) == 0 {
+                    at = GetProcAddress(h, text(SAID_CRT_ATEXIT));
+                }
+            }
+            k = wrapping_add(k, 1);
+        }
+        return at;
+    }
+
+    // A word of its own for each thread, whose function `drop` gets it at the
+    // thread's end.
+    #[no_alloc]
+    fn key_new(int drop) -> int {
+        return c_int(FlsAlloc(drop));
+    }
+
+    #[no_alloc]
+    fn key_get(int key) -> int {
+        return FlsGetValue(key);
+    }
+
+    #[no_alloc]
+    fn key_set(int key, int value) -> int {
+        return FlsSetValue(key, value);
+    }
+
+    #[no_alloc]
+    fn give_way() -> int {
+        return SwitchToThread();
+    }
+
+    // Milliseconds since some time.
+    #[no_alloc]
+    fn now() -> int {
+        return GetTickCount64();
+    }
+
+    #[no_alloc]
+    fn may_handle(int sig) -> bool {
+        return sig == 1 || sig == 2 || sig == 3 || sig == 15;
+    }
+} else {
+    extern "c" {
+        fn fopen(int path, int how) -> int;
+        fn mmap(int at, int n, int access, int flags, int fd, int from) -> int;
+        fn munmap(int at, int n) -> int;
+        fn mprotect(int at, int n, int access) -> int;
+        fn dlsym(int library, int name) -> int;
+        fn pthread_key_create(int key, int drop) -> int;
+        fn pthread_getspecific(int key) -> int;
+        fn pthread_setspecific(int key, int value) -> int;
+        fn sched_yield() -> int;
+        fn clock_gettime(int clock, int ts) -> int;
+        fn sigaction(int sig, int new, int old) -> int;
+    }
+
+    comptime if target::os() == "macos" {
+        extern "c" {
+            fn sys_icache_invalidate(int at, int n);
+        }
+
+        const PRIVATE = 0x1002;
+
+        const ALL_OF_THEM = -2;
+
+        const CLOCK = 6;
+
+        const SIGNAL_BUS = 10;
+
+        const SIGNAL_STOP = 17;
+    } else {
+        const PRIVATE = 0x22;
+
+        const ALL_OF_THEM = 0;
+
+        const CLOCK = 1;
+
+        const SIGNAL_BUS = 7;
+
+        const SIGNAL_STOP = 19;
+    }
+
+    #[no_alloc]
+    fn open_to_read(int path) -> int {
+        return fopen(path, text(SAID_READ));
+    }
+
+    #[no_alloc]
+    fn pages(int n) -> int {
+        let at = mmap(0, n, 3, PRIVATE, -1, 0);
+        return if at == -1 {
+            0
+        } else {
+            at
+        };
+    }
+
+    #[no_alloc]
+    fn give_back(int at, int n) -> int {
+        return munmap(at, n);
+    }
+
+    // What is in the first `code` bytes at `base` can run now, and what
+    // follows up to `end` only be read. Linux shows all cores the code of
+    // pages that are new when it lets them run.
+    #[no_alloc]
+    fn publish(int base, int code, int end) -> bool {
+        if c_int(mprotect(base, end, 1)) != 0 {
+            return false;
+        }
+        comptime if target::os() == "macos" {
+            sys_icache_invalidate(base, code);
+        }
+        return c_int(mprotect(base, code, 5)) == 0;
+    }
+
+    // The C function `name` of this process, or 0.
+    #[no_alloc]
+    fn function(int name) -> int {
+        let at = dlsym(ALL_OF_THEM, name);
+        if at == 0 && c_int(strcmp(name, text(SAID_ATEXIT))) == 0 {
+            // Some systems put it in each program, not in the library. What
+            // takes its place has more arguments, which the function ignores.
+            at = dlsym(ALL_OF_THEM, text(SAID_ON_EXIT));
+            if at == 0 {
+                at = dlsym(ALL_OF_THEM, text(SAID_CXA_ATEXIT));
+            }
+        }
+        return at;
+    }
+
+    // A word of its own for each thread, whose function `drop` gets it at the
+    // thread's end.
+    #[no_alloc]
+    fn key_new(int drop) -> int {
+        let cell = room(8);
+        if c_int(pthread_key_create(cell, drop)) != 0 {
+            abort();
+        }
+        // Linux has a number of 32 bits, macOS one of 64.
+        let key = load64(cell);
+        free(cell);
+        return key;
+    }
+
+    #[no_alloc]
+    fn key_get(int key) -> int {
+        return pthread_getspecific(key);
+    }
+
+    #[no_alloc]
+    fn key_set(int key, int value) -> int {
+        return pthread_setspecific(key, value);
+    }
+
+    #[no_alloc]
+    fn give_way() -> int {
+        return sched_yield();
+    }
+
+    // Milliseconds since some time.
+    #[no_alloc]
+    fn now() -> int {
+        let ts = room(16);
+        let _ = clock_gettime(CLOCK, ts);
+        let ms = wrapping_add(
+            wrapping_mul(load64(ts), 1000),
+            coil_rt_udiv(load64(wrapping_add(ts, 8)), 1000000),
+        );
+        free(ts);
+        return ms;
+    }
+
+    // Whether a handler may take signal `sig`, as `sig_check` in `rt.coil`.
+    #[no_alloc]
+    fn may_handle(int sig) -> bool {
+        if sig <= 0 ||
+           sig >= 64 ||
+           sig == 9 ||
+           sig == SIGNAL_STOP ||
+           sig == 11 ||
+           sig == SIGNAL_BUS ||
+           sig == 8 ||
+           sig == 4 ||
+           sig == 5 {
+            return false;
+        }
+        let old = room(256);
+        let known = c_int(sigaction(sig, 0, old)) == 0;
+        free(old);
+        return known;
+    }
+}
+
+// What a C function gave that returns an `int`.
+#[no_alloc]
+fn c_int(int r) -> int {
+    return wrapping_sub((r & 0xffffffff) ^ 0x80000000, 0x80000000);
+}
+
+// `n` bytes of zeros.
+#[no_alloc]
+fn room(int n) -> int {
+    let p = calloc(1, n);
+    if p == 0 {
+        abort();
+    }
+    return p;
+}
+
+// Word `k` at `p`, and setting it.
+#[no_alloc]
+fn at(int p, int k) -> int {
+    return load64(wrapping_add(p, wrapping_mul(k, 8)));
+}
+
+#[no_alloc]
+fn put(int p, int k, int value) -> int {
+    store64(wrapping_add(p, wrapping_mul(k, 8)), value);
+    return 0;
+}
+
+#[no_alloc]
+fn place(int p, int k) -> int {
+    return wrapping_add(p, wrapping_mul(k, 8));
+}
+
+// The C text `SAID_*`.
+#[no_alloc]
+fn text(int said) -> int {
+    return at(coil_rt_messages(), said);
+}
+
+// ---------------------------------------------------------------------
+// The words of this library's own block.
+
+// Held for a moment by who changes the block or looks at the programs. The
+// second one is for who changes what signals go to, and is taken first.
+const G_LOCK = 0;
+
+const G_SIGNALS = 1;
+
+// The key of the threads' blocks, plus 1.
+const G_KEY = 2;
+
+// The programs with a live runtime, a list, and the id the next one takes
+// when it is free.
+const G_PROGRAMS = 3;
+
+const G_NEXT = 4;
+
+// Whether a program was started: too late for a setting.
+const G_STARTED = 5;
+
+// The code whose last threads just left it, a list.
+const G_LEAVING = 6;
+
+// The programs' functions that take a signal, a list of `W_*`, and how many
+// `signal_deliver`s look at it.
+const G_PLACES = 7;
+
+const G_DELIVERING = 8;
+
+// The signals the host forwards (bit `n`: signal `n`).
+const G_FORWARDED = 9;
+
+// Plus 2, the exit status a program that is gone was asked to stop with.
+const G_STOPPED = 10;
+
+// Which of the settings there are (`S_*`), and what they are.
+const G_SET = 11;
+
+const G_BUFFERS = 12;
+
+const G_CHUNKS = 16;
+
+const G_STARTER = 19;
+
+const G_WORKERS = 21;
+
+const S_BUFFERS = 1;
+
+const S_CHUNKS = 2;
+
+const S_STARTER = 4;
+
+const S_WORKERS = 8;
+
+// A loaded program: the next one of its list, its runtime's number, which
+// its handles have on top, how many hold its code, where that is and its
+// size, where its functions are, and since when it is in the list of those
+// that leave.
+const P_NEXT = 0;
+
+const P_ID = 1;
+
+const P_HOLDS = 2;
+
+const P_BASE = 3;
+
+const P_SIZE = 4;
+
+const P_ENTRIES = 5;
+
+const P_SINCE = 6;
+
+const P_WORDS = 7;
+
+// A runtime, as the host holds it: its program, its context, and the heap
+// limit the host set, which a reload keeps.
+const L_PROGRAM = 0;
+
+const L_CTX = 1;
+
+const L_LIMIT = 2;
+
+const L_WORDS = 3;
+
+// A thread's block: the runtime its calls run on, and its last error.
+const T_ATTACHED = 0;
+
+const T_ERROR = 1;
+
+const T_WORDS = 2;
+
+// A place for a program's function that takes a signal (0: a free one). The
+// places stay for the process, so that a signal handler can walk them.
+const W_DELIVER = 0;
+
+const W_NEXT = 1;
+
+// How many numbers there are for runtimes (`MAX_RUNTIMES` in `rt.coil`).
+const IDS = 65535;
+
+// How long a thread that said it ended may take to return from the code that
+// said so, in milliseconds.
+const LEFT = 2000;
+
+#[no_alloc]
+fn take(int lock) -> int {
+    let cell = place(coil_rt_global(), lock);
+    let tries = 0;
+    while cas64(cell, 0, 1) != 0 {
+        tries = wrapping_add(tries, 1);
+        if tries & 63 == 0 {
+            let _ = give_way();
+        }
+    }
+    return 0;
+}
+
+#[no_alloc]
+fn give(int lock) -> int {
+    let _ = cas64(place(coil_rt_global(), lock), 1, 0);
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// Threads and their errors.
+
+// This thread's block. It takes a lock the first time in a process.
+#[no_alloc]
+fn block() -> int {
+    let g = coil_rt_global();
+    if at(g, G_KEY) == 0 {
+        let _ = take(G_LOCK);
+        if at(g, G_KEY) == 0 {
+            let _ = put(g, G_KEY, wrapping_add(key_new(coil_rt_code_leave()), 1));
+        }
+        let _ = give(G_LOCK);
+    }
+    let key = wrapping_sub(at(g, G_KEY), 1);
+    let b = key_get(key);
+    if b == 0 {
+        b = room(wrapping_mul(T_WORDS, 8));
+        let _ = key_set(key, b);
+    }
+    return b;
+}
+
+// A thread with block `b` ends.
+#[no_alloc]
+fn leave(int b) -> int {
+    if b != 0 {
+        free(at(b, T_ERROR));
+        free(b);
+    }
+    return 0;
+}
+
+// The thread's last error is made of these C texts, 0 for none: 0, what a
+// failed call gives.
+#[no_alloc]
+fn fail(int a, int b, int c, int d) -> int {
+    let parts = room(40);
+    let _ = put(parts, 0, a);
+    let _ = put(parts, 1, b);
+    let _ = put(parts, 2, c);
+    let _ = put(parts, 3, d);
+    let n = 1;
+    let k = 0;
+    while at(parts, k) != 0 {
+        n = wrapping_add(n, strlen(at(parts, k)));
+        k = wrapping_add(k, 1);
+    }
+    let out = room(n);
+    n = 0;
+    k = 0;
+    while at(parts, k) != 0 {
+        let more = strlen(at(parts, k));
+        let _ = memcpy(wrapping_add(out, n), at(parts, k), more);
+        n = wrapping_add(n, more);
+        k = wrapping_add(k, 1);
+    }
+    free(parts);
+    let own = block();
+    let old = at(own, T_ERROR);
+    let _ = put(own, T_ERROR, out);
+    free(old);
+    return 0;
+}
+
+#[no_alloc]
+fn clear_error() -> int {
+    let own = block();
+    let old = at(own, T_ERROR);
+    let _ = put(own, T_ERROR, 0);
+    free(old);
+    return 0;
+}
+
+// What a program's runtime calls (`em_module_init` in `rt.coil`): with an
+// error's text, to keep it for this thread, and with none for the context
+// attached to this thread when it is that of runtime `id`, else 0.
+#[no_alloc]
+fn from_runtime(int said, int id) -> int {
+    if said != 0 {
+        return fail(said, 0, 0, 0);
+    }
+    let rt = at(block(), T_ATTACHED);
+    if rt == 0 || at(at(rt, L_PROGRAM), P_ID) != id {
+        return 0;
+    }
+    return at(rt, L_CTX);
+}
+
+// ---------------------------------------------------------------------
+// A program in memory.
+
+// Function `e` (`E_*`) of `program`.
+#[no_alloc]
+fn entry(int program, int e) -> int {
+    return at(at(program, P_ENTRIES), e);
+}
+
+// What its function `e` gives for word `a`.
+#[no_alloc]
+fn call(int program, int e, int a) -> int {
+    return coil_rt_call1(entry(program, e), a);
+}
+
+// What is in the file at `path`, its size in the word `size`, or 0.
+#[no_alloc]
+fn read_whole(int path, int size) -> int {
+    let f = open_to_read(path);
+    if f == 0 {
+        return 0;
+    }
+    let most = 65536;
+    let n = 0;
+    let p = room(most);
+    let got = 1;
+    while got > 0 {
+        if n == most {
+            most = wrapping_mul(most, 2);
+            p = realloc(p, most);
+            if p == 0 {
+                abort();
+            }
+        }
+        got = fread(wrapping_add(p, n), 1, wrapping_sub(most, n), f);
+        n = wrapping_add(n, got);
+    }
+    let _ = fclose(f);
+    store64(size, n);
+    return p;
+}
+
+// Puts the program that `path` has in memory: it, with no number yet, or 0.
+#[no_alloc]
+fn mapped(int path) -> int {
+    let size = room(8);
+    let file = read_whole(path, size);
+    let n = load64(size);
+    free(size);
+    if file == 0 {
+        return fail(text(SAID_CANNOT_READ), path, text(SAID_QUOTE), 0);
+    }
+    let program = mapped_from(path, file, n);
+    free(file);
+    return program;
+}
+
+#[no_alloc]
+fn mapped_from(int path, int file, int n) -> int {
+    if n < wrapping_mul(H_WORDS, 8) || at(file, 0) != H_MARK || at(file, 1) != H_FORM {
+        return fail(text(SAID_QUOTE), path, text(SAID_NO_PROGRAM), 0);
+    }
+    let entries = place(file, H_WORDS);
+    let places = place(entries, at(file, H_ENTRIES));
+    let outside = place(places, at(file, H_PLACES));
+    let names = place(outside, wrapping_mul(at(file, H_OUTSIDE), 2));
+    let machine = wrapping_add(wrapping_add(names, at(file, H_NAMES)), at(file, H_LIBRARIES));
+    let image = wrapping_add(wrapping_sub(machine, file), at(file, H_MACHINE));
+    image = wrapping_add(file, wrapping_add(image, 7) & -8);
+    if wrapping_add(image, at(file, H_BYTES)) != wrapping_add(file, n) {
+        return fail(text(SAID_QUOTE), path, text(SAID_NOT_WHOLE), 0);
+    }
+    if c_int(strcmp(machine, text(SAID_MACHINE))) != 0 {
+        return fail(text(SAID_QUOTE), path, text(SAID_IS_FOR), machine);
+    }
+    if at(file, H_EXPORTS) == 0 {
+        return fail(text(SAID_QUOTE), path, text(SAID_NO_EXPORTS), 0);
+    }
+    let found = looked_up(path, names, at(file, H_NAMES));
+    if found == 0 {
+        return 0;
+    }
+    let base = pages(at(file, H_SIZE));
+    if base == 0 {
+        free(found);
+        return fail(text(SAID_QUOTE), path, text(SAID_NO_MEMORY), 0);
+    }
+    let _ = memcpy(base, image, at(file, H_BYTES));
+    let k = 0;
+    while k < at(file, H_PLACES) {
+        let to = wrapping_add(base, at(places, k));
+        store64(to, wrapping_add(load64(to), base));
+        k = wrapping_add(k, 1);
+    }
+    k = 0;
+    while k < at(file, H_OUTSIDE) {
+        let to = wrapping_add(base, at(outside, wrapping_mul(k, 2)));
+        let of = at(found, at(outside, wrapping_add(wrapping_mul(k, 2), 1)));
+        store64(to, wrapping_add(load64(to), of));
+        k = wrapping_add(k, 1);
+    }
+    free(found);
+    if !publish(base, at(file, H_CODE), at(file, H_CONSTANTS)) {
+        let _ = give_back(base, at(file, H_SIZE));
+        return fail(text(SAID_QUOTE), path, text(SAID_NO_CODE), 0);
+    }
+    let program = room(wrapping_mul(P_WORDS, 8));
+    let own = room(wrapping_mul(at(file, H_ENTRIES), 8));
+    k = 0;
+    while k < at(file, H_ENTRIES) {
+        if at(entries, k) >= 0 {
+            let _ = put(own, k, wrapping_add(base, at(entries, k)));
+        }
+        k = wrapping_add(k, 1);
+    }
+    let _ = put(program, P_HOLDS, 1);
+    let _ = put(program, P_BASE, base);
+    let _ = put(program, P_SIZE, at(file, H_SIZE));
+    let _ = put(program, P_ENTRIES, own);
+    return program;
+}
+
+// Where the functions are whose names are in the `n` bytes at `names`, to
+// `free`, or 0 if one is not in this process.
+#[no_alloc]
+fn looked_up(int path, int names, int n) -> int {
+    let out = room(wrapping_mul(wrapping_add(n, 1), 8));
+    // Those that are not there, with `, ` between them.
+    let missing = room(wrapping_add(wrapping_mul(n, 2), 1));
+    let m = 0;
+    let i = 0;
+    let k = 0;
+    while i < n {
+        let name = wrapping_add(names, i);
+        let long = strlen(name);
+        let _ = put(out, k, function(name));
+        if at(out, k) == 0 {
+            if m > 0 {
+                store8(wrapping_add(missing, m), 44);
+                store8(wrapping_add(missing, wrapping_add(m, 1)), 32);
+                m = wrapping_add(m, 2);
+            }
+            let _ = memcpy(wrapping_add(missing, m), name, long);
+            m = wrapping_add(m, long);
+        }
+        i = wrapping_add(i, wrapping_add(long, 1));
+        k = wrapping_add(k, 1);
+    }
+    if m > 0 {
+        let _ = fail(text(SAID_QUOTE), path, text(SAID_MISSING), missing);
+        free(out);
+        out = 0;
+    }
+    free(missing);
+    return out;
+}
+
+// Gives `program` a free number and puts it in the list: whether there is
+// one. They go round, so that a handle of a runtime that is gone names no
+// new one's for long.
+#[no_alloc]
+fn numbered(int program) -> bool {
+    let g = coil_rt_global();
+    let _ = take(G_LOCK);
+    let id = at(g, G_NEXT);
+    let tries = 0;
+    while tries <= IDS {
+        if id >= IDS {
+            id = 0;
+        }
+        let p = at(g, G_PROGRAMS);
+        while p != 0 && at(p, P_ID) != id {
+            p = at(p, P_NEXT);
+        }
+        if p == 0 {
+            let _ = put(program, P_ID, id);
+            let _ = put(program, P_NEXT, at(g, G_PROGRAMS));
+            let _ = put(g, G_PROGRAMS, program);
+            let _ = put(g, G_NEXT, wrapping_add(id, 1));
+            // From here on a setting is too late.
+            let _ = put(g, G_STARTED, 1);
+            let _ = give(G_LOCK);
+            return true;
+        }
+        id = wrapping_add(id, 1);
+        tries = wrapping_add(tries, 1);
+    }
+    let _ = give(G_LOCK);
+    return false;
+}
+
+// Gives `program` what the host set.
+#[no_alloc]
+fn settle(int program) -> int {
+    let g = coil_rt_global();
+    let _ = take(G_LOCK);
+    let set = at(g, G_SET);
+    let _ = give(G_LOCK);
+    if set & S_BUFFERS != 0 {
+        let s = place(g, G_BUFFERS);
+        let _ = coil_rt_call4(
+            entry(program, E_SET_BUFFER_ALLOCATOR),
+            at(s, 0),
+            at(s, 1),
+            at(s, 2),
+            at(s, 3),
+        );
+    }
+    if set & S_CHUNKS != 0 {
+        let s = place(g, G_CHUNKS);
+        let _ = coil_rt_call3(entry(program, E_SET_CHUNK_ALLOCATOR), at(s, 0), at(s, 1), at(s, 2));
+    }
+    if set & S_STARTER != 0 {
+        let s = place(g, G_STARTER);
+        let _ = coil_rt_call2(entry(program, E_SET_THREAD_STARTER), at(s, 0), at(s, 1));
+    }
+    if set & S_WORKERS != 0 {
+        let _ = call(program, E_SET_WORKER_THREADS, at(g, G_WORKERS));
+    }
+    return 0;
+}
+
+// Loads and starts the program that `path` has: its runtime, or 0.
+#[no_alloc]
+fn started(int path) -> int {
+    // Its block is there before something holds a lock.
+    let own = block();
+    if path == 0 {
+        return fail(text(SAID_NO_PATH), 0, 0, 0);
+    }
+    let program = mapped(path);
+    if program == 0 {
+        return 0;
+    }
+    if !numbered(program) {
+        let _ = let_go(program);
+        return fail(text(SAID_TOO_MANY), 0, 0, 0);
+    }
+    let _ = settle(program);
+    let _ = signals_add(program);
+    let _ = coil_rt_call2(
+        entry(program, E_MODULE_INIT),
+        at(program, P_ID),
+        coil_rt_code_from_runtime(),
+    );
+    let ctx = call(program, E_RUNTIME_NEW, 0);
+    if ctx == 0 {
+        let _ = fail(text(SAID_QUOTE), path, text(SAID_NO_START), at(own, T_ERROR));
+        let _ = release(program);
+        return 0;
+    }
+    let rt = room(wrapping_mul(L_WORDS, 8));
+    let _ = put(rt, L_PROGRAM, program);
+    let _ = put(rt, L_CTX, ctx);
+    return rt;
+}
+
+// One that held the code of `program` does not any more.
+#[no_alloc]
+fn let_go(int program) -> int {
+    if fetch_add64(place(program, P_HOLDS), -1) == 1 {
+        let _ = give_back(at(program, P_BASE), at(program, P_SIZE));
+        free(at(program, P_ENTRIES));
+        free(program);
+    }
+    return 0;
+}
+
+// Takes `program` out of the list `list`.
+#[no_alloc]
+fn unlink(int list, int program) -> int {
+    let from = place(coil_rt_global(), list);
+    while load64(from) != 0 && load64(from) != program {
+        from = place(load64(from), P_NEXT);
+    }
+    if load64(from) != 0 {
+        store64(from, at(program, P_NEXT));
+    }
+    return 0;
+}
+
+// The runtime of `program` is gone: its code goes too, unless something may
+// still call it.
+#[no_alloc]
+fn release(int program) -> int {
+    let g = coil_rt_global();
+    let _ = signals_remove(program);
+    let _ = take(G_LOCK);
+    let _ = unlink(G_PROGRAMS, program);
+    let _ = give(G_LOCK);
+    let end = c_int(call(program, E_MODULE_END, 0));
+    let time = now();
+    let old = 0;
+    let _ = take(G_LOCK);
+    let p = at(g, G_LEAVING);
+    while p != 0 {
+        let next = at(p, P_NEXT);
+        if wrapping_sub(time, at(p, P_SINCE)) >= LEFT {
+            let _ = unlink(G_LEAVING, p);
+            let _ = put(p, P_NEXT, old);
+            old = p;
+        }
+        p = next;
+    }
+    if end == 2 {
+        let _ = put(program, P_SINCE, time);
+        let _ = put(program, P_NEXT, at(g, G_LEAVING));
+        let _ = put(g, G_LEAVING, program);
+    }
+    let _ = give(G_LOCK);
+    while old != 0 {
+        let next = at(old, P_NEXT);
+        let _ = let_go(old);
+        old = next;
+    }
+    if end == 1 {
+        let _ = let_go(program);
+    }
+    return 0;
+}
+
+// Ends the runtime `ctx` of `program`: its finalizers and threads, then its
+// memory.
+#[no_alloc]
+fn end(int program, int ctx) -> int {
+    let _ = call(program, E_RUNTIME_FREE, ctx);
+    return release(program);
+}
+
+// ---------------------------------------------------------------------
+// What the host calls.
+
+#[no_alloc]
+fn runtime_load(int path) -> int {
+    let _ = clear_error();
+    let rt = started(path);
+    if rt != 0 {
+        let _ = put(block(), T_ATTACHED, rt);
+    }
+    return rt;
+}
+
+#[no_alloc]
+fn runtime_reload(int rt, int path) -> int {
+    let _ = clear_error();
+    if rt == 0 {
+        return fail(text(SAID_NO_RUNTIME), 0, 0, 0);
+    }
+    let next = started(path);
+    if next == 0 {
+        return 0;
+    }
+    let program = at(rt, L_PROGRAM);
+    let ctx = at(rt, L_CTX);
+    let limit = at(rt, L_LIMIT);
+    if limit != 0 {
+        let _ = coil_rt_call2(
+            entry(at(next, L_PROGRAM), E_RUNTIME_SET_HEAP_LIMIT),
+            at(next, L_CTX),
+            limit,
+        );
+    }
+    let _ = put(rt, L_PROGRAM, at(next, L_PROGRAM));
+    let _ = put(rt, L_CTX, at(next, L_CTX));
+    free(next);
+    let _ = end(program, ctx);
+    return 1;
+}
+
+#[no_alloc]
+fn runtime_free(int rt) -> int {
+    if rt == 0 {
+        return 0;
+    }
+    let own = block();
+    if at(own, T_ATTACHED) == rt {
+        let _ = put(own, T_ATTACHED, 0);
+    }
+    let program = at(rt, L_PROGRAM);
+    let ctx = at(rt, L_CTX);
+    free(rt);
+    return end(program, ctx);
+}
+
+// Function `e` of the program of `rt` on its context, 0 without one.
+#[no_alloc]
+fn on(int rt, int e) -> int {
+    if rt == 0 {
+        return 0;
+    }
+    return call(at(rt, L_PROGRAM), e, at(rt, L_CTX));
+}
+
+#[no_alloc]
+fn on_with(int rt, int e, int a) -> int {
+    if rt == 0 {
+        return 0;
+    }
+    return coil_rt_call2(entry(at(rt, L_PROGRAM), e), at(rt, L_CTX), a);
+}
+
+#[no_alloc]
+fn runtime_set_heap_limit(int rt, int bytes) -> int {
+    if rt != 0 {
+        let _ = put(rt, L_LIMIT, bytes);
+    }
+    return on_with(rt, E_RUNTIME_SET_HEAP_LIMIT, bytes);
+}
+
+#[no_alloc]
+fn runtime_panicked(int rt) -> int {
+    return on(rt, E_RUNTIME_PANICKED);
+}
+
+#[no_alloc]
+fn runtime_clear_panic(int rt) -> int {
+    return on(rt, E_RUNTIME_CLEAR_PANIC);
+}
+
+#[no_alloc]
+fn runtime_stats(int rt, int out) -> int {
+    return on_with(rt, E_RUNTIME_STATS, out);
+}
+
+#[no_alloc]
+fn runtime_collect(int rt) -> int {
+    return on(rt, E_RUNTIME_COLLECT);
+}
+
+#[no_alloc]
+fn runtime_set_auto_collect(int rt, int yes) -> int {
+    return on_with(rt, E_RUNTIME_SET_AUTO_COLLECT, yes);
+}
+
+#[no_alloc]
+fn runtime_lookup(int rt, int name) -> int {
+    return on_with(rt, E_RUNTIME_LOOKUP, name);
+}
+
+#[no_alloc]
+fn export_lookup(int name) -> int {
+    return runtime_lookup(at(block(), T_ATTACHED), name);
+}
+
+#[no_alloc]
+fn thread_attach(int rt) -> int {
+    return put(block(), T_ATTACHED, rt);
+}
+
+#[no_alloc]
+fn thread_detach() -> int {
+    return put(block(), T_ATTACHED, 0);
+}
+
+#[no_alloc]
+fn last_error() -> int {
+    return at(block(), T_ERROR);
+}
+
+#[no_alloc]
+fn handle_release(int h) -> int {
+    if h == 0 {
+        return 1;
+    }
+    // The runtime's number is on top (`HANDLE_BITS` in `rt.coil`).
+    let id = (h >> 48) & 65535;
+    let _ = take(G_LOCK);
+    let p = at(coil_rt_global(), G_PROGRAMS);
+    while p != 0 && at(p, P_ID) != id {
+        p = at(p, P_NEXT);
+    }
+    if p != 0 {
+        let _ = fetch_add64(place(p, P_HOLDS), 1);
+    }
+    let _ = give(G_LOCK);
+    if p != 0 {
+        let done = call(p, E_HANDLE_RELEASE, h);
+        let _ = let_go(p);
+        return done;
+    }
+    // Its digits, from the last one on.
+    let digits = room(24);
+    let i = 23;
+    while h != 0 {
+        i = wrapping_sub(i, 1);
+        store8(wrapping_add(digits, i), wrapping_add(48, coil_rt_urem(h, 10)));
+        h = coil_rt_udiv(h, 10);
+    }
+    let _ = fail(text(SAID_HANDLE), wrapping_add(digits, i), text(SAID_NOT_LIVE), 0);
+    free(digits);
+    return 0;
+}
+
+// Notes the setting `which`, whose words `words` at `to` are those of `from`:
+// whether it is not too late for it and not set already.
+#[no_alloc]
+fn note(int which, int to, int words, int a, int b, int c, int d) -> bool {
+    let g = coil_rt_global();
+    let _ = take(G_LOCK);
+    let open = at(g, G_SET) & which == 0 && (which == S_STARTER || at(g, G_STARTED) == 0);
+    if open {
+        let _ = put(g, to, a);
+        if words > 1 {
+            let _ = put(g, wrapping_add(to, 1), b);
+        }
+        if words > 2 {
+            let _ = put(g, wrapping_add(to, 2), c);
+        }
+        if words > 3 {
+            let _ = put(g, wrapping_add(to, 3), d);
+        }
+        let _ = put(g, G_SET, at(g, G_SET) | which);
+    }
+    let _ = give(G_LOCK);
+    return open;
+}
+
+#[no_alloc]
+fn set_buffer_allocator(int alloc, int resize, int give_up, int user) -> int {
+    if alloc == 0 || resize == 0 || give_up == 0 {
+        return fail(text(SAID_BUFFERS_NEED), 0, 0, 0);
+    }
+    if !note(S_BUFFERS, G_BUFFERS, 4, alloc, resize, give_up, user) {
+        return fail(text(SAID_BUFFERS_LATE), 0, 0, 0);
+    }
+    return 1;
+}
+
+#[no_alloc]
+fn set_chunk_allocator(int map, int unmap, int user) -> int {
+    if map == 0 || unmap == 0 {
+        return fail(text(SAID_CHUNKS_NEED), 0, 0, 0);
+    }
+    if !note(S_CHUNKS, G_CHUNKS, 3, map, unmap, user, 0) {
+        return fail(text(SAID_CHUNKS_LATE), 0, 0, 0);
+    }
+    return 1;
+}
+
+#[no_alloc]
+fn set_thread_starter(int start, int user) -> int {
+    if start == 0 {
+        return fail(text(SAID_STARTER_NEEDS), 0, 0, 0);
+    }
+    if !note(S_STARTER, G_STARTER, 2, start, user, 0, 0) {
+        return fail(text(SAID_STARTER_LATE), 0, 0, 0);
+    }
+    return 1;
+}
+
+#[no_alloc]
+fn set_worker_threads(int n) -> int {
+    if !note(S_WORKERS, G_WORKERS, 1, n & 0xffffffff, 0, 0, 0) {
+        return fail(text(SAID_WORKERS_LATE), 0, 0, 0);
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------
+// Signals the host forwards (docs/internals/signals.md): every program is
+// told of them, and delivering one asks each program for its handlers.
+
+// `program` is about to start: tells it of those forwarded so far.
+#[no_alloc]
+fn signals_add(int program) -> int {
+    let g = coil_rt_global();
+    let _ = take(G_SIGNALS);
+    let sig = 1;
+    while sig < 64 {
+        if (at(g, G_FORWARDED) >> sig) & 1 != 0 {
+            let _ = call(program, E_SIGNAL_FORWARD, sig);
+        }
+        sig = wrapping_add(sig, 1);
+    }
+    let f = entry(program, E_SIGNAL_DELIVER);
+    let p = at(g, G_PLACES);
+    while p != 0 && at(p, W_DELIVER) != 0 {
+        p = at(p, W_NEXT);
+    }
+    if p != 0 {
+        let _ = put(p, W_DELIVER, f);
+    } else {
+        // It is whole before it is in the list.
+        p = room(16);
+        let _ = put(p, W_DELIVER, f);
+        let _ = put(p, W_NEXT, at(g, G_PLACES));
+        let _ = cas64(place(g, G_PLACES), at(g, G_PLACES), p);
+    }
+    let _ = give(G_SIGNALS);
+    return 0;
+}
+
+// The runtime of `program` is gone: no signal goes to it any more.
+#[no_alloc]
+fn signals_remove(int program) -> int {
+    let g = coil_rt_global();
+    let _ = take(G_SIGNALS);
+    let f = entry(program, E_SIGNAL_DELIVER);
+    let p = at(g, G_PLACES);
+    while p != 0 && at(p, W_DELIVER) != f {
+        p = at(p, W_NEXT);
+    }
+    if p != 0 {
+        let _ = cas64(place(p, W_DELIVER), f, 0);
+    }
+    let status = c_int(call(program, E_SIGNAL_STOP_STATUS, 0));
+    if status != -1 {
+        let _ = put(g, G_STOPPED, wrapping_add(status, 2));
+    }
+    // One on another thread may have read the place before.
+    while fetch_add64(place(g, G_DELIVERING), 0) != 0 {
+        let _ = give_way();
+    }
+    let _ = give(G_SIGNALS);
+    return 0;
+}
+
+#[no_alloc]
+fn signal_forward(int sig) -> int {
+    sig = c_int(sig);
+    let g = coil_rt_global();
+    let _ = block();
+    if !may_handle(sig) {
+        return fail(text(SAID_FORWARD), 0, 0, 0);
+    }
+    let _ = take(G_SIGNALS);
+    let _ = put(g, G_FORWARDED, at(g, G_FORWARDED) | (1 << sig));
+    let _ = take(G_LOCK);
+    let p = at(g, G_PROGRAMS);
+    while p != 0 {
+        let _ = call(p, E_SIGNAL_FORWARD, sig);
+        p = at(p, P_NEXT);
+    }
+    let _ = give(G_LOCK);
+    let _ = give(G_SIGNALS);
+    return 1;
+}
+
+// Safe in a signal handler: it takes no lock, and a runtime's own function
+// writes to a pipe.
+#[no_alloc]
+fn signal_deliver(int sig) -> int {
+    let g = coil_rt_global();
+    let _ = fetch_add64(place(g, G_DELIVERING), 1);
+    let taken = 0;
+    let p = at(g, G_PLACES);
+    while p != 0 {
+        let f = at(p, W_DELIVER);
+        if f != 0 && c_int(coil_rt_call1(f, sig)) != 0 {
+            taken = 1;
+        }
+        p = at(p, W_NEXT);
+    }
+    let _ = fetch_add64(place(g, G_DELIVERING), -1);
+    return taken;
+}
+
+#[no_alloc]
+fn signal_stop_status() -> int {
+    let g = coil_rt_global();
+    let _ = block();
+    let status = -1;
+    let _ = take(G_LOCK);
+    let p = at(g, G_PROGRAMS);
+    while p != 0 && status == -1 {
+        status = c_int(call(p, E_SIGNAL_STOP_STATUS, 0));
+        p = at(p, P_NEXT);
+    }
+    if status == -1 && at(g, G_STOPPED) != 0 {
+        status = wrapping_sub(at(g, G_STOPPED), 2);
+    }
+    let _ = give(G_LOCK);
+    return status;
+}

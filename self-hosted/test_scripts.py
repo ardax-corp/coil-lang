@@ -77,7 +77,7 @@ class Bootstrap(Scripts):
         done = self.bootstrap("--check", "--seed", self.seed())
         self.assertEqual(done.returncode, 0, done.stderr)
         made = {p.name for p in self.out.iterdir()}
-        self.assertEqual(made, {".made-by-bootstrap", "coil", "prelude", "runtime"})
+        self.assertEqual(made, {".made-by-bootstrap", "builtin_docs", "coil", "prelude", "runtime"})
         (self.out / "runtime/old").write_text("of the last compiler")
         (self.tmp / "seed").unlink()
         done = self.bootstrap()

@@ -57,7 +57,7 @@ fn program(string target) -> Result<(Linked, Runtimes), string> {
     return Result::Ok(
         (
             (Builder::of(argv)).linked_text("prog.coil", PROGRAM)?,
-            Runtimes::asked(argv, Machine::asked(argv)?)?,
+            Runtimes::asked(argv, Machine::asked(argv, "")?)?,
         ),
     );
 }

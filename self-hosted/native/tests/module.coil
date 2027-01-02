@@ -1,0 +1,205 @@
+// What `coil compile` makes (`.ccoil`): a program read back from its file and run, and loaded
+// by a program in C.
+use clock::wall_nanos;
+use env::var;
+use io::file::{read_bytes, read_text, write_bytes, write_text};
+use link::build::Builder;
+use link::link::Linked;
+use native::libraries::Libraries;
+use native::loader::loader_header;
+use native::loader::write_loader;
+use native::machine::Machine;
+use native::module::Module;
+use native::module::is_module;
+use native::module::packed;
+use native::runtimes::Runtimes;
+use process::exec;
+use string::{slice_bytes, to_bytes};
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+const PRELUDE: string = "../../compiler/src/prelude";
+
+/// Statics, a panic and an object that a host holds.
+const LIBRARY: string = "use io::{stdout, write};
+use string::to_bytes;
+static let total: int = 0;
+class Tag { pub name: string }
+impl Tag { fn drop() { let _ = write(stdout(), to_bytes(\"drop \" + self.name + \"\\n\")); } }
+extern fn add(int n) -> int { total = total + n * 1; return total; }
+extern fn version() -> int { return 1; }
+extern fn tag(string name) -> Tag { return new Tag(name); }
+extern fn name(Tag t) -> string { return t.name; }
+extern fn boom(int n) -> int { if n > 2 { panic \"boom\"; } return n; }
+";
+
+const HOST: string = "#include <stdio.h>
+#include \"coil_load.h\"
+typedef int64_t (*of_int)(int64_t);
+typedef int64_t (*of_none)(void);
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    coil_runtime *a = coil_runtime_load(argv[1]);
+    if (!a) { printf(\"%s\\n\", coil_last_error()); return 1; }
+    of_int add = (of_int)coil_runtime_lookup(a, \"add\");
+    add(1);
+    printf(\"%d %d\\n\", (int)((of_none)coil_runtime_lookup(a, \"version\"))(), (int)add(2));
+    printf(\"%d\\n\", coil_runtime_lookup(a, \"nope\") == NULL);
+    coil_handle t = ((coil_handle (*)(const char *))coil_runtime_lookup(a, \"tag\"))(\"ana\");
+    printf(\"%s\\n\", ((const char *(*)(coil_handle))coil_runtime_lookup(a, \"name\"))(t));
+    printf(\"%d\\n\", (int)((of_int)coil_runtime_lookup(a, \"boom\"))(3));
+    printf(\"%d\\n\", coil_runtime_panicked(a));
+    coil_runtime_clear_panic(a);
+    printf(\"%d %d\\n\", coil_runtime_reload(a, \"nowhere.ccoil\"), (int)add(0));
+    printf(\"%d\\n\", coil_runtime_reload(a, argv[2]));
+    add = (of_int)coil_runtime_lookup(a, \"add\");
+    printf(\"%d %d\\n\", (int)((of_none)coil_runtime_lookup(a, \"version\"))(), (int)add(1));
+    coil_runtime *b = coil_runtime_load(argv[1]);
+    printf(\"%d\\n\", (int)((of_int)coil_runtime_lookup(b, \"add\"))(5));
+    coil_runtime_free(b);
+    coil_runtime_free(a);
+    a = coil_runtime_load(argv[3]);
+    printf(\"%d %s\\n\", a == NULL, coil_last_error());
+    return 0;
+}
+";
+
+const SAID: string = "1 3
+1
+ana
+0
+1
+0 3
+drop ana
+1
+2 10
+5
+1 `short.ccoil` is not whole: rebuild it with `coil compile`
+";
+
+/// A folder of its own for a test.
+fn folder(string name) -> string {
+    let out = var("TMPDIR").unwrap_or("/tmp") + "/coil-module-" + wall_nanos().show() + "-" + name;
+    let _ = exec("mkdir", ["-p", out]);
+    return out;
+}
+
+/// Writes the compiled program of `source` to `path`.
+fn compiled(string path, string source, string triple) -> Result<unit, string> {
+    let argv: Vec<string> = ["--allow-dload", "sum", "--prelude", PRELUDE, "--target", triple];
+    let machine = Machine::asked(argv, "baseline")?;
+    let l = (Builder::of(argv)).linked_text("prog.coil", source)?;
+    let libraries = (Libraries::of(argv)?).to_say(l)?;
+    let exports = l.exports.len();
+    let plan = (Runtimes::asked(argv, machine)?).module(l, false)?;
+    let _ = write_bytes(path, packed(plan, machine, exports, libraries)?);
+    return Result::Ok(());
+}
+
+fn here() -> Result<string, string> {
+    return Result::Ok((Machine::here()?).facts.triple);
+}
+
+/// Runs the one in the file at `path` in this process.
+fn run(string path, Vec<string> args) -> Result<bool, string> {
+    let all: Vec<string> = [path];
+    for a in args {
+        all.push(a);
+    }
+    return ((Module::read(path)?).loaded(Libraries::of(["run", ""])?, here()?)?).run(all);
+}
+
+fn why(Result<bool, string> r) -> string {
+    return match r {
+        Result::Ok(_) => "",
+        Result::Err(why) => why,
+    };
+}
+
+test("a compiled program runs from its file") {
+    let at = folder("run");
+    let source = "use env::args;
+static let all: Vec<int> = [3, 4];
+fn main() { if args().unwrap_or([]).len() != all[0] - 1 { panic \"wrong arguments\"; } }
+";
+    compiled(at + "/app.ccoil", source, here()?)?;
+    assert!(run(at + "/app.ccoil", ["one"])?);
+    assert!(is_module(at + "/app.ccoil") && !is_module(at + "/app.coil"));
+    let m = Module::read(at + "/app.ccoil")?;
+    assert!(m.machine() == here()? && m.libraries().len() == 0);
+    let _ = exec("rm", ["-r", at]);
+}
+
+test("a file that is no program, not whole or for another machine") {
+    let at = folder("wrong");
+    assert!(why(run(at + "/none.ccoil", [])) == "cannot read `" + at + "/none.ccoil`");
+    let _ = write_text(at + "/text.ccoil", "fn main() {}");
+    assert!(why(run(at + "/text.ccoil", [])).contains("is not a compiled program"));
+    let triple = here()?;
+    let other = if triple.starts_with("aarch64") {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        "aarch64-unknown-linux-gnu"
+    };
+    compiled(at + "/other.ccoil", "fn main() {}", other)?;
+    let said = why(run(at + "/other.ccoil", []));
+    assert!(said.contains("is for " + other + " and this is " + here()?), said);
+    let bytes = read_bytes(at + "/other.ccoil").unwrap_or(Vec::new());
+    let _ = bytes.pop();
+    let _ = write_bytes(at + "/short.ccoil", bytes);
+    assert!(why(run(at + "/short.ccoil", [])).contains("is not whole"));
+    // The number of its form.
+    bytes[8] = 99 as byte;
+    let _ = write_bytes(at + "/form.ccoil", bytes);
+    assert!(why(run(at + "/form.ccoil", [])).contains("is from another coil"));
+    let _ = exec("rm", ["-r", at]);
+}
+
+test("a compiled program says which C libraries it wants") {
+    let at = folder("libraries");
+    let source = "extern \"sum\" { fn add(int a, int b) -> int; }
+fn main() { let _ = add(1, 2); }
+";
+    compiled(at + "/app.ccoil", source, here()?)?;
+    let lines = (Module::read(at + "/app.ccoil")?).libraries();
+    assert!(lines.join(";") == "sum\tcalled\t", lines.join(";"));
+    // Who runs it says which file it may be.
+    assert!(why(run(at + "/app.ccoil", [])).contains("no `--dload-pin` and no `--dload-trusted`"));
+    let _ = exec("rm", ["-r", at]);
+}
+
+test("a program in C loads compiled programs, and another build in place of one") {
+    let has_cc = target::os() == "linux" &&
+                 exec("sh", ["-c", "command -v cc > /dev/null"]).unwrap_or(1) == 0;
+    if has_cc {
+        let at = folder("host");
+        compiled(at + "/v1.ccoil", LIBRARY, here()?)?;
+        let next = LIBRARY.replace_all("n * 1", "n * 10").replace_all("return 1", "return 2");
+        compiled(at + "/v2.ccoil", next, here()?)?;
+        let bytes = read_bytes(at + "/v1.ccoil").unwrap_or(Vec::new());
+        let _ = bytes.pop();
+        let _ = write_bytes(at + "/short.ccoil", bytes);
+        write_loader(at + "/libcoil_load.a", Machine::here()?, PRELUDE)?;
+        let _ = write_text(at + "/host.c", HOST);
+        let code = exec(
+            "sh",
+            [
+                "-c",
+                "cd " + at + " && (cc host.c libcoil_load.a -lm -ldl -lpthread -o host && ./host v1.ccoil v2.ccoil short.ccoil) > said.txt 2> wrong.txt",
+            ],
+        )
+            .unwrap_or(-1);
+        let out = read_text(at + "/said.txt").unwrap_or("");
+        let wrong = read_text(at + "/wrong.txt").unwrap_or("");
+        assert!(code == 0 && out == SAID, out + wrong);
+        assert!(wrong.contains("panic: boom"), wrong);
+        let _ = exec("rm", ["-r", at]);
+    }
+}
+
+test("the header of the loader") {
+    let h = loader_header();
+    assert!(h.contains("coil_runtime *coil_runtime_load(const char *path);"));
+    assert!(h.contains("int coil_runtime_reload(coil_runtime *rt, const char *path);"));
+    assert!(!h.contains("coil_runtime_new"), h);
+}

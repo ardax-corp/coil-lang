@@ -1,0 +1,264 @@
+// What makes a program or a shared library of the object of a program: the C compiler of this
+// machine or the one that the variable CC names, or lld with the kit of another machine.
+use compiler::target::Target;
+use io::file::write_bytes;
+use io::file::write_text;
+use io::fs::remove_file;
+use native::kits::{Kit, find_lld, flavor, for_lld, last_part, on_path};
+use process::exec;
+use text::{Joined, Searchable, Text};
+
+/// The C compiler that links programs for `arch` and `os` by custom, and the libraries they
+/// need.
+fn compiler_of(string arch, string os) -> string {
+    return if os == "linux" {
+        arch + "-linux-gnu-gcc"
+    } else if os == "windows" {
+        arch + "-w64-mingw32-gcc"
+    } else {
+        ""
+    };
+}
+
+/// The libraries of the system that the runtime uses.
+fn system_libraries(string os) -> Vec<string> {
+    return if os == "windows" {
+        ["-lws2_32", "-ladvapi32"]
+    } else if os == "linux" {
+        ["-lm"]
+    } else if os == "android" {
+        ["-Wl,-z,max-page-size=16384", "-llog", "-ldl", "-lm"]
+    } else {
+        []
+    };
+}
+
+/// What the C compiler gets to leave out of a program for `os` what `strip` says, the value
+/// of `--strip-symbols`.
+fn left_out(string strip, string os) -> Vec<string> {
+    let mac = os == "macos";
+    if strip == "none" {
+        return [];
+    }
+    if strip == "all" {
+        return if mac {
+            ["-Wl,-S", "-Wl,-x"]
+        } else {
+            ["-s"]
+        };
+    }
+    return if mac {
+        ["-Wl,-S"]
+    } else {
+        ["-Wl,--strip-debug"]
+    };
+}
+
+/// Why a program for `t` is only linked on a machine of its kind.
+fn only_there(Target t) -> string {
+    let other = if t.os == "windows" {
+        "x86_64-pc-windows-gnu"
+    } else {
+        "the musl target of the same architecture (a static executable for any Linux)"
+    };
+    return "`" + t.triple + "` builds only on a `" + t.triple +
+           "` host (its libraries are that system's own); from here use " + other;
+}
+
+class Linker {
+    target: Target,
+    /// The C compiler, or "".
+    cc: string,
+    kit: Option<Kit>,
+    /// Why there is neither.
+    pub why: string,
+    strip: string,
+}
+
+impl Linker {
+    /// The one for `t`, which is this machine if `here` says so. `given` is what the variable
+    /// CC says, or "", `build` what a kit is for (`build_id`) and `strip` what to leave out.
+    pub static fn of(Target t, bool here, string given, string build, string strip) -> Linker {
+        let out = new Linker(t, given, Option::None, "", strip);
+        if here {
+            out.cc = if given == "" {
+                "cc"
+            } else {
+                given
+            };
+            return out;
+        }
+        if t.os == "ios" || t.described.is_some() {
+            // Its own tools link for it.
+            out.cc = "";
+            return out;
+        }
+        if t.os == "android" && given != "" {
+            return out;
+        }
+        if flavor(t) != "" {
+            match Kit::find(t, build) {
+                Result::Ok(kit) => {
+                    out.kit = Option::Some(kit);
+                    out.cc = "";
+                    return out;
+                },
+                Result::Err(why) => {
+                    out.why = why;
+                },
+            }
+        } else {
+            out.why = only_there(t);
+        }
+        if given != "" {
+            out.why = "";
+            return out;
+        }
+        let usual = compiler_of(t.arch, t.os);
+        if t.env == "gnu" && on_path(usual) != "" {
+            out.cc = usual;
+            out.why = "";
+            return out;
+        }
+        out.why += "; or set `CC` to a C compiler for that target";
+        return out;
+    }
+
+    /// Links `object` to `output`. `more` is what a C compiler gets besides it, and `shown`
+    /// the names of a shared library, or nothing for a program.
+    pub fn link(
+        Vec<byte> object,
+        string output,
+        Vec<string> more,
+        Option<Vec<string>> shown,
+    ) -> Result<unit, string> {
+        if self.why != "" {
+            raise self.why;
+        }
+        if self.target.os == "android" && self.kit.is_some() && shown.is_none() {
+            raise "an Android app loads a shared library, and the kit links no executable: pass `--emit shared` (or set `CC` to the NDK's clang for `" +
+                  self.target.triple + "` to link an executable)";
+        }
+        let from = output + ".link.o";
+        let script = "";
+        let ready = write_bytes(from, object).is_ok();
+        if let Option::Some(names) = shown {
+            script = output + ".map";
+            ready = ready && write_text(script, version_script(names)).is_ok();
+        }
+        // Of the files for a host only those for Linux have debug information (`native::host`).
+        let told = self.strip == "none" && shown.is_none();
+        if told && self.target.os == "windows" {
+            // A file beside the program, with its name.
+            more.push("-Xlinker");
+            more.push("--pdb=" + without_exe(output) + ".pdb");
+        }
+        let out = if ready {
+            self.run(self.line(from, output, more, script)?)
+        } else {
+            Result::Err("cannot write `" + from + "`")
+        };
+        if told && self.target.os == "macos" && out.is_ok() {
+            // The linker leaves the debug information in the object. This puts it in a folder
+            // beside the program.
+            out = self.run(["dsymutil", output]);
+        }
+        let _ = remove_file(from);
+        if script != "" {
+            let _ = remove_file(script);
+        }
+        return out;
+    }
+
+    fn run(Vec<string> line) -> Result<unit, string> {
+        let program = line.remove(0).unwrap_or("");
+        return match exec(program, line) {
+            Result::Ok(0) => Result::Ok(()),
+            Result::Ok(n) => Result::Err("`" + program + "` ended with " + n.show()),
+            Result::Err(_) => Result::Err(
+                "cannot run `" + program + "`, which links for `" + self.target.triple + "`",
+            ),
+        };
+    }
+
+    /// The program that links and what it gets.
+    fn line(
+        string from,
+        string output,
+        Vec<string> more,
+        string script,
+    ) -> Result<Vec<string>, string> {
+        let out: Vec<string> = [];
+        if let Option::Some(kit) = self.kit {
+            out.push(find_lld()?);
+            for x in kit.arguments(self.target, [from], output, script, self.strip, for_lld(more)) {
+                out.push(x);
+            }
+            return Result::Ok(out);
+        }
+        out.push(self.cc);
+        if script != "" {
+            out.push("-shared");
+            out.push("-Wl,-soname," + last_part(output));
+            out.push("-Wl,--version-script=" + script);
+        }
+        out.push("-o");
+        out.push(output);
+        out.push(from);
+        for list in [more, system_libraries(self.target.os), left_out(self.strip, self.target.os)] {
+            for x in list {
+                out.push(x);
+            }
+        }
+        return Result::Ok(out);
+    }
+
+    /// How to link `from`, an object or a static library, which is left to others.
+    pub fn told(string from, string header, Vec<string> more) -> string {
+        if self.target.os == "ios" {
+            return "note: add `" + from + "` and `" + header + "` to the Xcode project (Link Binary With Libraries), or pack the device and simulator libraries with `xcodebuild -create-xcframework -library LIB -headers DIR ...`";
+        }
+        if self.target.described.is_some() {
+            return "note: link `" + from + "` and `" + header + "` with the platform's own tools";
+        }
+        if self.why != "" {
+            return "note: to link it, install the target's kit: " + self.why;
+        }
+        let end = if self.target.os == "windows" {
+            "app.exe"
+        } else {
+            "app"
+        };
+        if let Option::Some(kit) = self.kit {
+            return "link it with: " + find_lld().unwrap_or("ld.lld") + " " +
+                   kit.arguments(self.target, [from], end, "", "none", for_lld(more)).join(" ");
+        }
+        let words: Vec<string> = [self.cc, from];
+        for x in more {
+            words.push(x);
+        }
+        words.push("-o");
+        words.push(end);
+        for x in system_libraries(self.target.os) {
+            words.push(x);
+        }
+        return "link it with: " + words.join(" ");
+    }
+}
+
+fn without_exe(string name) -> string {
+    return if name.ends_with(".exe") {
+        name.slice(0, name.len() - ".exe".len()).unwrap_or(name)
+    } else {
+        name
+    };
+}
+
+/// A script for the linker of a shared library that shows `names` and nothing else.
+fn version_script(Vec<string> names) -> string {
+    let out = "{\n  global:\n";
+    for n in names {
+        out += "    " + n + ";\n";
+    }
+    return out + "  local:\n    *;\n};\n";
+}

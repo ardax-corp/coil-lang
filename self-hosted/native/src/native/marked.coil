@@ -17,9 +17,8 @@ use armature::darwin_frames::enter;
 use armature::darwin_frames::leave;
 use armature::elf_unwind::Profile;
 use armature::elf_unwind::prepare_frame;
-use armature::elf_unwind::rv_profile;
 use armature::elf_unwind::scalar;
-use armature::elf_unwind::with_profile;
+use armature::elf_unwind::tuned_profile;
 use armature::fp::FloatTarget;
 use armature::fp::Markers;
 use armature::fp::SOURCE_ONLY;
@@ -39,8 +38,8 @@ use armature::ir::Error;
 use armature::ir::Node;
 use armature::ir::Width;
 use armature::machine::Machine;
+use armature::native_forms::native_graph;
 use armature::passes::live_until;
-use armature::rv64::Rv64;
 use armature::scalar_graph::GraphMarkers;
 use armature::scalar_graph::emit_mapped_mode;
 use armature::scalar_graph::legalize_classified;
@@ -52,7 +51,7 @@ use armature::vector_packed::Packing;
 use armature::vector_packed::win_inline;
 use armature::wide_args::PairRule;
 use armature::win64::scalar_target as windows_floats;
-use armature::win64::target as windows;
+use armature::win64::tuned_target as windows;
 use armature::win64_record::lower_pairs;
 use armature::x64::float_target;
 use armature::x64::full_range as intel_range;
@@ -104,11 +103,7 @@ class How {
 
 fn how_for(TargetSpec spec) -> Result<How, Error> {
     if let Option::Some(cpu) = spec.linux_abi() {
-        let (_, frames, p) = if spec.riscv_v {
-            rv_profile(Rv64::with_v())
-        } else {
-            with_profile(cpu)
-        };
+        let (_, frames, p) = tuned_profile(cpu, spec.riscv_v, spec.features);
         let (m, saves) = prepare_frame(p, p.machine());
         return Result::Ok(
             new How(
@@ -123,7 +118,7 @@ fn how_for(TargetSpec spec) -> Result<How, Error> {
         );
     }
     if spec.abi == PlatformAbi::WindowsX64 {
-        let m = windows();
+        let m = windows(spec.features);
         return Result::Ok(
             new How(
                 m,
@@ -145,6 +140,7 @@ fn how_for(TargetSpec spec) -> Result<How, Error> {
     } else {
         intel_machine()
     };
+    m.features = spec.features;
     m.abi.entry_bytes = 16;
     m.abi.link = -1;
     let trace = new Trace(Code::reserve(0), 0);
@@ -216,9 +212,11 @@ fn marked(TargetSpec spec, Isolated input, Along along) -> Result<Marked, Error>
         }
         address(code, to, offset);
     };
+    // The operations stay where they are, as those of the processor.
+    let types = verify_graph(made)?;
     let (low, types, changed) = legalize_classified(
-        made,
-        verify_graph(made)?,
+        native_graph(made, types, spec.features),
+        types,
         t,
         how.pairs,
         how.packing,

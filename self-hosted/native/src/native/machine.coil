@@ -2,6 +2,9 @@
 // the way C functions are called.
 use armature::targets::{Isa, PlatformAbi, TargetSpec};
 use compiler::target::{Target, target_of, this_target};
+use link::link::Linked;
+use native::processor::features_of;
+use text::{Joined, Searchable};
 
 class Machine {
     /// What `target::arch()` and the like say to the program.
@@ -11,14 +14,23 @@ class Machine {
 }
 
 impl Machine {
-    pub static fn of(Target facts) -> Result<Machine, string> {
+    /// The one that `facts` tell of, with the processor that `cpu` names, or "" for one
+    /// that has what all of its kind have (`native::processor`).
+    pub static fn of(Target facts, string cpu) -> Result<Machine, string> {
         if facts.arch == "wasm32" {
             return Result::Ok(new Machine(facts, Option::None));
         }
-        let name = if facts.os == "linux" {
-            facts.arch
+        let object = match facts.described {
+            Option::Some(d) => d.object,
+            Option::None => facts.os,
+        };
+        // Android has the code of Linux, and iOS that of macOS.
+        let name = facts.arch + if object == "macos" || object == "ios" || object == "macho" {
+            "-macos"
+        } else if object == "windows" || object == "coff" {
+            "-windows"
         } else {
-            facts.arch + "-" + facts.os
+            ""
         };
         let spec = match TargetSpec::parse(name) {
             Result::Ok(spec) => spec,
@@ -26,17 +38,43 @@ impl Machine {
                 raise "no code for " + facts.arch + " with " + facts.os;
             },
         };
+        if cpu != "" {
+            let here = facts.triple == this_target().triple;
+            for one in features_of(cpu, facts, here)? {
+                spec = spec.with(one);
+            }
+        }
         return Result::Ok(new Machine(facts, Option::Some(spec)));
     }
 
-    /// The one that `--target` names among the arguments `argv`, or else this one.
-    pub static fn asked(Vec<string> argv) -> Result<Machine, string> {
-        return Machine::of(target_of(argv)?);
+    /// The one that `--target` names among the arguments `argv`, or else this one, with the
+    /// processor of `--target-cpu`, or else `cpu`.
+    pub static fn asked(Vec<string> argv, string cpu) -> Result<Machine, string> {
+        let t = target_of(argv)?;
+        if cpu == "native" && t.triple != this_target().triple {
+            cpu = "baseline";
+        }
+        if let Option::Some(d) = t.described {
+            if d.cpu.len() > 0 {
+                cpu = d.cpu.join(",");
+            }
+        }
+        for i in 0..argv.len() - 1 {
+            if argv[i] == "--target-cpu" {
+                cpu = argv[i + 1];
+            }
+        }
+        return Machine::of(t, cpu);
     }
 
     /// The one this compiler runs on.
     pub static fn here() -> Result<Machine, string> {
-        return Machine::of(this_target());
+        return Machine::of(this_target(), "native");
+    }
+
+    /// Whether it is the one this compiler runs on, maybe with another processor.
+    pub fn is_here() -> bool {
+        return self.facts.triple == this_target().triple;
     }
 
     /// Its name in those of files: programs for two machines share nothing.
@@ -46,12 +84,26 @@ impl Machine {
         } else {
             "-" + self.facts.env
         };
-        return self.facts.arch + "-" + self.facts.os + env;
+        let more = match self.spec {
+            Option::Some(spec) => spec.features.names(),
+            Option::None => "",
+        };
+        return self.facts.arch + "-" + self.facts.os + env + if more == "" {
+            ""
+        } else {
+            "+" + more
+        };
     }
 
     /// Whether programs for it are modules of WebAssembly, which Armature makes from graphs.
     pub fn is_wasm() -> bool {
         return self.spec.is_none();
+    }
+
+    /// Whether the runtime in `l` is one that a host starts. A module of WebAssembly starts its
+    /// own.
+    pub fn has_host(Linked l) -> bool {
+        return l.has_host() && !self.is_wasm();
     }
 
     /// The name that Armature has for such a module.
@@ -75,7 +127,7 @@ impl Machine {
     }
 
     pub fn is_windows() -> bool {
-        return self.facts.os == "windows";
+        return self.calls_as(PlatformAbi::WindowsX64);
     }
 
     /// Whether numbers on the stack take no more bytes than they have.

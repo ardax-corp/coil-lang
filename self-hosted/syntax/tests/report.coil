@@ -1,0 +1,64 @@
+// What a tool is told of the mistakes in a program.
+use syntax::diagnostic::Diagnostic;
+use syntax::diagnostic::Label;
+use syntax::diagnostic::Severity;
+use syntax::report::Form;
+use syntax::report::Report;
+use syntax::report::message_told;
+use syntax::report::quoted;
+use syntax::report::told;
+use tests::assert;
+use text::Searchable;
+
+fn one() -> Report {
+    let d = Diagnostic::error("E0102", "a \"wrong\" type", 12, 16);
+    d.label = "here";
+    d.related = [new Label(0, 3, "and here")];
+    d.help = Option::Some("try\nthis");
+    let w = Diagnostic::error("", "odd", 0, 1);
+    w.severity = Severity::Warning;
+    return new Report("a/b.coil", "let α😀 = 12;\nnext", [d, w]);
+}
+
+fn same(string got, string want) {
+    if got != want {
+        panic got;
+    }
+}
+
+test("a line for each, with lines and columns as editors count them") {
+    // `😀` takes 4 bytes and 2 units.
+    same(
+        told(Form::Lsp, [one()]),
+        "{\"uri\":\"a/b.coil\",\"range\":{\"start\":{\"line\":0,\"character\":9},\"end\":{\"line\":0,\"character\":13}},\"severity\":1,\"code\":\"E0102\",\"source\":\"coil\",\"message\":\"a \\\"wrong\\\" type\",\"relatedInformation\":[{\"location\":{\"uri\":\"a/b.coil\",\"range\":{\"start\":{\"line\":0,\"character\":9},\"end\":{\"line\":0,\"character\":13}}},\"message\":\"here\"},{\"location\":{\"uri\":\"a/b.coil\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":3}}},\"message\":\"and here\"}],\"data\":{\"help\":\"try\\nthis\"}}\n{\"uri\":\"a/b.coil\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":2,\"source\":\"coil\",\"message\":\"odd\"}\n",
+    );
+    same(told(Form::Lsp, [new Report("a.coil", "", Vec::new())]), "");
+    same(
+        message_told(Form::Lsp, "E0903", "no file"),
+        "{\"uri\":\"untitled:coil\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"severity\":1,\"code\":\"E0903\",\"source\":\"coil\",\"message\":\"no file\"}\n",
+    );
+}
+
+test("one object of SARIF, with offsets") {
+    let text = told(Form::Sarif, [one()]);
+    assert!(
+        text.starts_with(
+            "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"coil\"}},\"artifacts\":[{\"location\":{\"uri\":\"a/b.coil\"}}],\"results\":[{\"ruleId\":\"E0102\",\"level\":\"error\",\"message\":{\"text\":\"a \\\"wrong\\\" type\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"a/b.coil\"},\"region\":{\"startOffset\":12,\"endOffset\":16,\"byteOffset\":12,\"byteLength\":4}}}],\"relatedLocations\":[",
+        ),
+        text,
+    );
+    assert!(
+        text.contains("\"properties\":{\"help\":\"try\\nthis\"}},{\"level\":\"warning\""),
+        text,
+    );
+    assert!(
+        message_told(Form::Sarif, "", "no file")
+            .ends_with(
+                "\"results\":[{\"level\":\"error\",\"message\":{\"text\":\"no file\"}}]}]}\n",
+            ),
+    );
+}
+
+test("text in JSON") {
+    same(quoted("a\"\\\n\té"), "\"a\\\"\\\\\\n\\u0009é\"");
+}

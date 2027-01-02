@@ -1,0 +1,201 @@
+// @flags --allow-read --allow-write --allow-env
+// What is kept of code that looks at files and the environment while compiling.
+use compiler::compile::compile_for;
+use compiler::program::Program;
+use compiler::run::machine;
+use compiler::target::Target;
+use compiler::target::machine_of;
+use env::{set_var, var};
+use io::file::read_text;
+use io::file::write_text;
+use io::fs::create_dir_all;
+use io::fs::list_dir;
+use io::fs::remove_dir_all;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+const GEN: string = "
+use env::var;
+use macro::{Code, Expr, lit, raw};
+const HEAD = var(\"RESULTS_X\").unwrap_or(\"\");
+fn code(string s) -> Code { return raw(\"fn made() -> string { return \\\"\" + s + \"\\\"; }\"); }
+macro of_env(Expr e) -> Code { return lit(var(e.src()).unwrap_or(\"\")); }
+macro head(Expr e) -> Code { return lit(HEAD); }
+";
+
+fn module(string path) -> Option<string> {
+    return if path == "gen" {
+        Option::Some(GEN)
+    } else {
+        Option::None
+    };
+}
+
+/// An empty folder.
+fn fresh(string name) -> string {
+    let at = "/tmp/coil_results_" + name;
+    let _ = remove_dir_all(at);
+    create_dir_all(at).unwrap_or(());
+    return at;
+}
+
+fn target(string at, string more) -> Target {
+    let flags = "--comptime-env RESULTS_X --comptime-read " + at + "/in --comptime-cache " + at +
+                "/kept " + more;
+    let t = machine_of(flags.trim().split(" "), "");
+    t.prelude = "../../compiler/src/prelude";
+    t.keeps.on = true;
+    return t;
+}
+
+/// What is wrong with `p`, and what there is to say.
+fn told(Program p) -> string {
+    let out: Vec<string> = [];
+    for f in p.found {
+        for d in f.diagnostics {
+            out.push(d.code + " " + d.message);
+        }
+    }
+    return out.join("\n");
+}
+
+/// The string that `f` of `source` gives where RESULTS_X is `x`, and what is told.
+fn value(string source, string at, string x, string more) -> string {
+    set_var("RESULTS_X", x).unwrap_or(());
+    let p = compile_for(source, module, target(at, more));
+    if p.functions.len() == 0 {
+        return told(p);
+    }
+    let i = 0;
+    while p.functions[i].name != "f" {
+        i += 1;
+    }
+    let m = machine(p, 1000000);
+    let out = m.call(i, Vec::new());
+    if let Result::Err(why) = out {
+        return why;
+    }
+    let text = m.heap.at(out.unwrap_or(Vec::new())[0]).text;
+    let notes = told(p);
+    return if notes == "" {
+        text
+    } else {
+        text + "|" + notes
+    };
+}
+
+const PLAIN: string = "use env::var; const V = var(\"RESULTS_X\").unwrap_or(\"\"); fn f() -> string { return V; }";
+
+test("what the environment said stays until it is asked for again") {
+    let at = fresh("env");
+    assert!(value(PLAIN, at, "one", "") == "one");
+    assert!(value(PLAIN, at, "two", "") == "one");
+    assert!(
+        value(PLAIN, at, "two", "--comptime-refresh") == "two|E0135 const `V` has a new value: computed again with `--comptime-refresh`, it differs from the cached one",
+    );
+    assert!(value(PLAIN, at, "two", "--comptime-refresh") == "two");
+    assert!(value(PLAIN, at, "three", "--comptime-offline") == "two");
+    // The code is another.
+    assert!(value(PLAIN + " ", at, "three", "") == "three");
+    let _ = remove_dir_all(at);
+    let why = value(PLAIN, at, "three", "--comptime-offline");
+    assert!(why.contains("with `--comptime-offline`") && why.contains("`RESULTS_X`"), why);
+}
+
+test("a file that changed is read again") {
+    let at = fresh("file");
+    create_dir_all(at + "/in")?;
+    write_text(at + "/in/v", "a")?;
+    let source = "use io::file::read_text; use io::fs::list_dir; use env::var;
+        const V = read_text(\"" + at + "/in/v\").unwrap_or(\"?\") + list_dir(\"" + at + "/in\").unwrap_or(Vec::new()).len().show() + var(\"RESULTS_X\").unwrap_or(\"\");
+        fn f() -> string { return V; }";
+    // The module that reads files is the standard library's.
+    let source = source.split("io::file::read_text").join("own::read_text");
+    let source = source
+        .split("use own::read_text;")
+        .join(
+            "use io::{open, close, read}; use string::from_bytes;
+        fn read_text(string p) -> Result<string, io::IoError> { let s = open(p, \"r\")?; let b: Vec<byte> = [0 as byte]; let _ = read(s, b)?; close(s)?; return Result::Ok(from_bytes(b).unwrap_or(\"?\")); }",
+        );
+    assert!(value(source, at, "1", "") == "a11", value(source, at, "1", ""));
+    assert!(value(source, at, "2", "") == "a11");
+    write_text(at + "/in/v", "b")?;
+    assert!(value(source, at, "2", "") == "b12");
+    write_text(at + "/in/w", "")?;
+    assert!(value(source, at, "3", "") == "b23");
+    let _ = remove_dir_all(at);
+}
+
+test("macros and blocks are kept") {
+    let at = fresh("macro");
+    let call = "use gen::of_env; fn f() -> string { return of_env!(RESULTS_X); }";
+    let head = "use gen::head; fn f() -> string { return head!(1); }";
+    let block = "use env::var; use gen::code; comptime { return code(var(\"RESULTS_X\").unwrap_or(\"\")); } fn f() -> string { return made(); }";
+    for (source, what) in [
+        (call, "macro `of_env!` has new output"),
+        (head, "macro `head!` has new output"),
+        (block, "this `comptime` block has new output"),
+    ] {
+        let first = value(source, at, "one", "");
+        assert!(first == "one", first);
+        let second = value(source, at, "two", "");
+        assert!(second == "one", second);
+        let now = value(source, at, "two", "--comptime-refresh");
+        assert!(now.starts_with("two|E0135 ") && now.contains(what), now);
+        assert!(value(source, at, "three", "--comptime-offline") == "two", source);
+    }
+    // What is beside a block does not matter to it.
+    assert!(value(block + " fn more() {}", at, "four", "") == "two");
+    let _ = remove_dir_all(at);
+}
+
+test("values of all kinds come back") {
+    let at = fresh("kinds");
+    let source = "use env::var;
+        trait Says<T> { fn says(readonly T self) -> string {} }
+        readonly class Dog { pub name: string, }
+        readonly class Cat { pub lives: int, }
+        impl Says for Dog { fn says(readonly Dog self) -> string { return self.name; } }
+        impl Says for Cat { fn says(readonly Cat self) -> string { return self.lives.show(); } }
+        enum E { No, One(int), Two(string, E) }
+        readonly class All { pub s: string, pub same: Vec<string>, pub e: E, pub o: Option<string>, pub r: Result<int, string>, pub t: (int, string), pub x: float, pub n: Option<Option<int>>, pub p: Vec<readonly Says>, }
+        fn make(string v) -> All {
+            return new All(v, [v, v], E::Two(v, E::One(7)), Option::Some(v), Result::Err(v), (-3, v), 1.5, Option::Some(Option::None), [new Cat(9), new Dog(v)]);
+        }
+        const A = make(var(\"RESULTS_X\").unwrap_or(\"\"));
+        const B = A.s + \"!\";
+        fn deep(E e) -> string { return match e { E::No => \"no\", E::One(n) => n.show(), E::Two(s, x) => s + deep(x), }; }
+        fn f() -> string {
+            let out = B + A.same[1] + deep(A.e) + (A.o ?? \"\") + match A.r { Result::Ok(_) => \"ok\", Result::Err(s) => s, } + A.t[0].show() + A.t[1] + A.x.show() + A.n.is_some().show();
+            for p in A.p { out += p.says(); }
+            return out;
+        }";
+    // A warning about `A` may stand behind it.
+    let want = "v!vv7vv-3v1.5true9v";
+    let first = value(source, at, "v", "").split("|")[0];
+    assert!(first == want, first);
+    assert!(value(source, at, "w", "--comptime-offline").split("|")[0] == want);
+    // A file that is not whole is none.
+    for name in list_dir(at + "/kept")? {
+        let path = at + "/kept/" + name;
+        let text = read_text(path)?;
+        assert!(!text.contains("RESULTS_X=") && text.contains("RESULTS_X"));
+        write_text(path, text.slice(0, text.len() - 2)?)?;
+    }
+    assert!(value(source, at, "w", "").starts_with("w!ww7"));
+    let _ = remove_dir_all(at);
+}
+
+test("nothing is kept of what writes, or looks at nothing") {
+    let at = fresh("pure");
+    assert!(value("const V = \"a\" + \"b\"; fn f() -> string { return V; }", at, "", "") == "ab");
+    assert!(list_dir(at + "/kept").is_err());
+    let writes = "use io::fs::create_dir_all; use env::var;
+        const V = var(\"RESULTS_X\").unwrap_or(\"\") + create_dir_all(\"" + at + "/out\").is_ok().show();
+        fn f() -> string { return V; }";
+    let more = "--comptime-write " + at + "/out";
+    assert!(value(writes, at, "a", more) == "atrue");
+    assert!(value(writes, at, "b", more) == "btrue");
+    assert!(list_dir(at + "/kept").is_err());
+    let _ = remove_dir_all(at);
+}

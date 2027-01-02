@@ -85,13 +85,7 @@ impl Module {
     pub static fn debugged(Machine machine, string -> string name) -> Result<Module, string> {
         let spec = machine.native()?;
         if let Option::Some(cpu) = spec.linux_abi() {
-            let s = new Session(
-                if spec.riscv_v {
-                    Elf::rvv_unwind()
-                } else {
-                    Elf::unwind(cpu)
-                },
-            );
+            let s = new Session(Elf::tuned_unwind(cpu, spec.riscv_v, spec.features));
             return Result::Ok(
                 new Module(
                     machine,

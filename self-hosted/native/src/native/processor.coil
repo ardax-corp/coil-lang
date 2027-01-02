@@ -1,0 +1,139 @@
+// What the processor that a program runs on has besides what all of its kind have, as
+// `--target-cpu` says it. Armature makes shorter code of some of that.
+use armature::features::Feature;
+use compiler::target::Target;
+use io::file::read_text;
+use text::{Joined, Searchable, Text};
+
+/// The levels of x86-64, each with what its processors have that Armature asks for.
+static let SECOND: Vec<string> = ["popcnt"];
+
+static let THIRD: Vec<string> = ["popcnt", "lzcnt", "bmi1", "bmi2"];
+
+/// Processors that are of the third level or a later one, and those of the second.
+const THIRDS: string = " x86-64-v3 x86-64-v4 haswell broadwell skylake skylake-avx512 cascadelake cooperlake cannonlake icelake-client icelake-server tigerlake alderlake raptorlake sapphirerapids graniterapids znver1 znver2 znver3 znver4 zen zen2 zen3 zen4 ";
+
+const SECONDS: string = " x86-64-v2 nehalem westmere sandybridge ivybridge ";
+
+/// Names of what Armature has no use for so far, which nothing is lost by.
+const UNUSED: string = " sse3 ssse3 sse41 sse42 cmpxchg16b avx avx2 fma avx512f avx512bitalg avx512dq avx512vl avx512vbmi avx512vnni fp16 dotprod ";
+
+/// What a processor for `t` has if it is as `word` says: `baseline`, `native`, a level, a
+/// processor, or names with commas between them. `here` is whether `t` is this machine.
+fn features_of(string word, Target t, bool here) -> Result<Vec<Feature>, string> {
+    let all: Vec<Feature> = [];
+    let names = if word == "native" {
+        if !here {
+            raise "`--target-cpu native` is this machine's processor, and not one of `" + t.triple +
+                  "`";
+        }
+        own_features()
+    } else if word == "baseline" {
+        baseline(t)
+    } else {
+        word.split(",")
+    };
+    for name in names {
+        let name = name.trim();
+        let plain = if name.starts_with("has_") {
+            string::slice_bytes(name, 4, name.len()).unwrap_or("")
+        } else {
+            name
+        };
+        let known = false;
+        if t.arch == "x86_64" {
+            let level: Vec<string> = if THIRDS.contains(" " + name + " ") {
+                THIRD
+            } else if SECONDS.contains(" " + name + " ") {
+                SECOND
+            } else {
+                [plain]
+            };
+            for one in level {
+                known = put(all, one, ["popcnt", "lzcnt", "bmi1", "bmi2"]);
+            }
+            known = known || name == "x86-64";
+        } else if t.arch == "aarch64" {
+            known = put(all, plain, ["lse"]) || name == "armv8-a";
+        } else {
+            known = put(all, plain, ["zba", "zbb"]);
+        }
+        if name == "" || !known && !UNUSED.contains(" " + plain + " ") {
+            raise "`--target-cpu " + name + "`: not a CPU or feature level for " + t.arch;
+        }
+    }
+    // Only its code for Linux can have them so far.
+    return Result::Ok(
+        if t.os == "linux" || t.os == "android" {
+            all
+        } else {
+            []
+        },
+    );
+}
+
+/// Puts the feature `name` in `all` if it is one of `those`, and says so.
+fn put(Vec<Feature> all, string name, Vec<string> those) -> bool {
+    for other in those {
+        if other == name {
+            all.push(
+                if name == "popcnt" {
+                    Feature::Popcnt
+                } else if name == "lzcnt" {
+                    Feature::Lzcnt
+                } else if name == "bmi1" {
+                    Feature::Bmi1
+                } else if name == "bmi2" {
+                    Feature::Bmi2
+                } else if name == "lse" {
+                    Feature::Lse
+                } else if name == "zba" {
+                    Feature::Zba
+                } else {
+                    Feature::Zbb
+                },
+            );
+            return true;
+        }
+    }
+    return false;
+}
+
+/// What a program may ask for that says nothing of the processor: Intel's from Haswell on,
+/// and what Android asks of devices with an x86-64.
+fn baseline(Target t) -> Vec<string> {
+    if t.arch != "x86_64" {
+        return [];
+    }
+    return [if t.os == "android" {
+        "x86-64-v2"
+    } else {
+        "x86-64-v3"
+    }];
+}
+
+/// The features of this processor by their names here.
+fn own_features() -> Vec<string> {
+    let out: Vec<string> = [];
+    for line in read_text("/proc/cpuinfo").unwrap_or("").split("\n") {
+        let about = " " + line.split(":").join(" ").split("\t").join(" ").split("_").join(" ") +
+                    " ";
+        if line.starts_with("flags") || line.starts_with("Features") || line.starts_with("isa") {
+            for (said, name) in [
+                ("popcnt", "popcnt"),
+                ("abm", "lzcnt"),
+                ("bmi1", "bmi1"),
+                ("bmi2", "bmi2"),
+                ("atomics", "lse"),
+                ("zba", "zba"),
+                ("zbb", "zbb"),
+            ] {
+                if about.contains(" " + said + " ") {
+                    out.push(name);
+                }
+            }
+            return out;
+        }
+    }
+    return out;
+}

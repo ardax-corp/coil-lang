@@ -45,7 +45,7 @@ def packages(coil, roots):
     failed = []
     for part in reversed(PARTS):
         before = time.time()
-        done = subprocess.run([coil, "test", *GRANTS, "--allow-ffi-exec", *roots, "tests"],
+        done = subprocess.run([coil, "test", "-O0", *GRANTS, "--allow-ffi-exec", *roots, "tests"],
                               cwd=HERE / part, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, errors="replace")
         last = [line for line in done.stdout.splitlines() if line.startswith("test result")]
@@ -61,7 +61,7 @@ def corpus(coil, stdlib, paths, wasm):
     lists = [KNOWN, WASM] if wasm else [KNOWN]
     listed, files, failed, summary, trouble = known(lists), set(), set(), None, False
     target = ["--target", "wasm32-wasip1", "--host", NODE] if wasm else []
-    run = subprocess.Popen([coil, "test", "--json", "--allow-read", "--allow-write", "--allow-net", "--allow-env", "--opt", *target,
+    run = subprocess.Popen([coil, "test", "--json", "--allow-read", "--allow-write", "--allow-net", "--allow-env", *target,
                             "--root", stdlib / "src", "--root", "examples/src", *paths],
                            cwd=REPO, stdout=subprocess.PIPE, text=True, errors="replace")
     for line in run.stdout:
@@ -126,7 +126,7 @@ def debugger(coil, stdlib):
         # the optimizer puts this one: from the line before it is one step.
         values = [(name, "'o'" if want == "origin" else want) for name, want in VALUES]
         last, then = "share = share", ["p"]
-    plain = look(coil, stdlib, "values", [], ["return m", "let _ = println((n"], [], "coil::twice", values)
+    plain = look(coil, stdlib, "values", ["-O0"], ["return m", "let _ = println((n"], [], "coil::twice", values)
     return look(coil, stdlib, "optimized", ["--opt"], [last] * 3, then, "coil::work", OPTIMIZED) and plain
 
 
@@ -140,7 +140,7 @@ def look(coil, stdlib, program, flags, stops, then, where, values):
         out = Path(folder, program + (".exe" if os.name == "nt" else ""))
         if os.name == "nt":
             # Microsoft's debuggers cannot read the `.pdb` of GNU ld.
-            flags = [*flags, "--link", "-fuse-ld=lld"]
+            flags = [*flags, "--link-arg=-fuse-ld=lld"]
         subprocess.run([coil, "package", *flags, "--strip-symbols", "none", "--root", stdlib / "src", source, "-o", out],
                        check=True, cwd=REPO)
         names = [name for name, _ in values]

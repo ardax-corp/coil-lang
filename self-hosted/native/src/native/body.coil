@@ -1504,7 +1504,7 @@ impl Maker {
                 m.fix(x.dest, 0);
             },
             Op::CodePtr { target } => {
-                self.codes.insert(x.dest, self.w.of(target));
+                self.codes.insert(x.dest, target);
                 m.fix(x.dest, target);
             },
             default => {

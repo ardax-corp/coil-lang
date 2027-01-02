@@ -1,0 +1,115 @@
+// Whether the function that makes a static does nothing that anyone could notice, so that a
+// static nobody reads can be left out. When in doubt it does.
+use mir::func::Func;
+use mir::inst::AllocKind;
+use mir::inst::BinOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::Ty;
+
+/// What is known of a function: what it calls, where that decides it, or that it does something.
+enum Idle {
+    No,
+    If(Vec<int>),
+}
+
+/// Whether `f` only makes its value: no text written, no object whose `drop` runs, no panic
+/// and no loop. `drops` has the `drop` of each class, or -1.
+fn idle(Func f, Vec<int> drops) -> Idle {
+    let calls: Vec<int> = [];
+    if f.tail_targets.len() > 0 {
+        return Idle::No;
+    }
+    let small: Vec<int> = [];
+    for b in 0..f.blocks.len() {
+        for x in f.blocks[b].insts {
+            if !is_idle(x, small, drops) {
+                return Idle::No;
+            }
+            match x.op {
+                Op::Const { value: Const::I64(n) } => {
+                    if n >= -0x40000000 && n <= 0x40000000 {
+                        small.push(x.dest);
+                    }
+                },
+                Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } => calls.push(target),
+                default => {},
+            }
+        }
+        for to in f.blocks[b].end().successors() {
+            if to <= b {
+                return Idle::No;
+            }
+        }
+        if let Term::Unreachable = f.blocks[b].end() {
+            return Idle::No;
+        }
+    }
+    return Idle::If(calls);
+}
+
+/// `small` has the values that are known numbers, none of which overflows with another.
+fn is_idle(Inst x, Vec<int> small, Vec<int> drops) -> bool {
+    return match x.op {
+        Op::Const { value: _ } => true,
+        Op::String { index: _ } => true,
+        Op::CodePtr { target: _ } => true,
+        Op::Phi { ty: _, args: _ } => true,
+        Op::Cmp {
+            op: _,
+            ty: _,
+            lhs: _,
+            rhs: _,
+        } => true,
+        Op::Select {
+            ty: _,
+            cond: _,
+            yes: _,
+            no: _,
+        } => true,
+        Op::Bin { op, ty, lhs, rhs } => match op {
+            BinOp::Add => ty == Ty::F64 || has(small, lhs) && has(small, rhs),
+            BinOp::Sub => ty == Ty::F64 || has(small, lhs) && has(small, rhs),
+            BinOp::Mul => ty == Ty::F64 || has(small, lhs) && has(small, rhs),
+            BinOp::BitAnd => true,
+            BinOp::BitOr => true,
+            BinOp::Xor => true,
+            default => ty == Ty::F64,
+        },
+        Op::Call {
+            hi: _,
+            more: _,
+            target: _,
+            args: _,
+        } => true,
+        Op::Alloc { kind, elems: _, kinds: _ } => match kind {
+            AllocKind::Object(class, _) => drops[class] < 0,
+            AllocKind::DropEnum(_, _) => false,
+            AllocKind::Coro(_) => false,
+            default => true,
+        },
+        Op::RcInc { src: _, guard: _ } => true,
+        Op::RcDec { src: _, guard: _ } => true,
+        Op::HomeStore { home: _, value: _ } => true,
+        Op::HomeLoad { home: _ } => true,
+        Op::ProductLoad { object: _, slot: _ } => true,
+        Op::ArrayLen { array: _ } => true,
+        default => false,
+    };
+}
+
+fn has(Vec<int> all, int v) -> bool {
+    for x in all {
+        if x == v {
+            return true;
+        }
+    }
+    return false;
+}

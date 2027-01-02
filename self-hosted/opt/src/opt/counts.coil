@@ -446,6 +446,9 @@ impl Counts {
                 if b > 0 {
                     now = filled(self.rows, MOST);
                     for p in preds[b] {
+                        for x in self.joined(p, b) {
+                            found = self.taken(x, ends[p]) || found;
+                        }
                         let end = self.over(p, b, ends[p]);
                         for r in 0..self.rows {
                             if end[r] < now[r] {
@@ -475,6 +478,9 @@ impl Counts {
                             found = true;
                         }
                     }
+                    for v in self.gives(i.op) {
+                        found = self.taken(self.object[v], now) || found;
+                    }
                     self.counting(i, now);
                 }
                 if now != ends[b] {
@@ -490,20 +496,59 @@ impl Counts {
         return false;
     }
 
+    /// Notes that something takes over a count of `x`. Whether `x` is a phi that
+    /// has none, and so owns what it joins after all.
+    fn taken(int x, Vec<int> now) -> bool {
+        let r = self.row[x];
+        if r < 0 || now[r] > 0 {
+            return false;
+        }
+        let one = match self.births[x] {
+            Birth::One(_) => true,
+            default => false,
+        };
+        if one {
+            self.births[x] = Birth::Owned;
+        }
+        return one;
+    }
+
+    /// The objects with a count that a phi of `b` takes over where the way comes
+    /// from `p`. A phi that is another name of what it joins takes none.
+    fn joined(int p, int b) -> Vec<int> {
+        let out: Vec<int> = [];
+        for i in self.f.blocks[b].insts {
+            if let Op::Phi { ty: _, args } = i.op {
+                let to = self.object[i.dest];
+                let owns = match self.births[to] {
+                    Birth::Owned => true,
+                    default => false,
+                };
+                if owns {
+                    for a in args {
+                        if a.block == p && self.object[a.value] != to {
+                            out.push(self.object[a.value]);
+                        }
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        return out;
+    }
+
     /// The counts on the way from the end of `p` to the start of `b`.
     fn over(int p, int b, Vec<int> end) -> Vec<int> {
         let now = end;
+        for x in self.joined(p, b) {
+            self.changed(now, x, -1);
+        }
         let phis: Vec<int> = [];
         for i in self.f.blocks[b].insts {
-            if let Op::Phi { ty: _, args } = i.op {
+            if let Op::Phi { ty: _, args: _ } = i.op {
                 if self.object[i.dest] == i.dest {
                     phis.push(i.dest);
-                }
-                for a in args {
-                    let x = self.object[a.value];
-                    if a.block == p && x != self.object[i.dest] {
-                        self.changed(now, x, -1);
-                    }
                 }
             } else {
                 break;

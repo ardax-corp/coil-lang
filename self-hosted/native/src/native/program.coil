@@ -16,6 +16,7 @@ use native::bodies::checked;
 use native::body::body_code;
 use native::body::entry_graph;
 use native::calls::Outside;
+use native::calls::put;
 use native::calls::put_exports;
 use native::calls::put_ffi_tables;
 use native::code::said;
@@ -61,7 +62,7 @@ use native::whole::Whole;
 use native::whole::body_name;
 use native::whole::pad_name;
 use opt::effects::World;
-use string::{format, slice_bytes};
+use string::{format, slice_bytes, to_bytes};
 use text::Searchable;
 
 /// The hooks of a memory strategy, and the constant of the runtime that turns the call of
@@ -77,8 +78,9 @@ static let FLAGS: Vec<(string, string)> = [
     ("cycle_walk", "HOOK_WALK"),
 ];
 
-/// The constants of the runtime that hold for a program with this memory.
-fn runtime_flags(Memory memory) -> Vec<string> {
+/// The constants of the runtime that hold for a program with this memory, or for a `library`
+/// with it, whose heap may be memory of the host.
+fn runtime_flags(Memory memory, bool library) -> Vec<string> {
     let out: Vec<string> = [];
     let own = false;
     for (hook, flag) in FLAGS {
@@ -96,12 +98,15 @@ fn runtime_flags(Memory memory) -> Vec<string> {
             out.push("JOB_HEAPS");
         }
     }
+    if library {
+        out.push("HOST_CHUNKS");
+    }
     return out;
 }
 
-/// The text of the runtime for programs with this memory. `source` is that of `rt.coil`.
-fn runtime_text(Memory memory, string source) -> Result<string, string> {
-    return runtime_source(source, runtime_flags(memory));
+/// The text of the runtime for those. `source` is that of `rt.coil`.
+fn runtime_text(Memory memory, bool library, string source) -> Result<string, string> {
+    return runtime_source(source, runtime_flags(memory, library));
 }
 
 /// The object file of `l`, which `put_program` fills.
@@ -200,14 +205,14 @@ fn put_program(
     let facts = facts_of(l);
     let outside = Outside::of(l, m.machine);
     // C may call back on a thread of its own.
-    facts.threads = facts.threads || outside.calls_back;
+    facts.threads = facts.threads || outside.calls_back || m.machine.has_host(l);
     let kit = new Kit(
         HashMap::new(),
         facts.threads,
         facts.cycles && facts.born == 0,
         if l.memory.strategy == Strategy::MarkSweep {
             "gc_"
-        } else if l.memory.has("alloc_bytes") {
+        } else if m.machine.has_host(l) || l.memory.has("alloc_bytes") {
             "em_"
         } else {
             ""
@@ -294,7 +299,13 @@ fn put_program(
             g
         },
     )?;
-    facts.ffi = put_ffi_tables(m, l, needs.outside, Vec::new())?;
+    facts.ffi = put_ffi_tables(m, l, needs.outside)?;
+    if l.natives != "" {
+        // Nothing refers to it: who reads the executable looks for its first line.
+        let list = to_bytes(l.natives);
+        list.push(0 as byte);
+        let _ = put(m.data("coil_natives", list, 1, false))?;
+    }
     put_tables(m, l, facts)?;
     put_start(m, l, facts)?;
     let parts = new Parts(HashMap::new(), Vec::new());
