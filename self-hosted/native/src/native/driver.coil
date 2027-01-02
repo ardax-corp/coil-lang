@@ -16,6 +16,7 @@ static let VALUED: Vec<string> = [
     "--memory",
     "--link",
     "--define",
+    "--fold-calls",
     "--target",
     "--allow-dload",
     "--dload-trusted",
@@ -163,6 +164,9 @@ fn asked(Vec<string> argv) -> Result<Package, string> {
             }
             if a == "-o" {
                 out.out = argv[i + 1];
+            }
+            if a == "--fold-calls" && argv[i + 1] != "on" && argv[i + 1] != "off" {
+                raise "`--fold-calls` is `on` or `off`, not `" + argv[i + 1] + "`";
             }
             if a == "-x" && debug {
                 out.script = argv[i + 1];

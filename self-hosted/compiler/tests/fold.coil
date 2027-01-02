@@ -1,0 +1,179 @@
+// Calls with known arguments, computed while compiling.
+use compiler::compile::compile_for;
+use compiler::program::Program;
+use compiler::target::machine_of;
+use compiler::target::this_target;
+use mir::inst::Op;
+use tests::assert;
+use text::{Joined, Searchable};
+
+fn nowhere(string path) -> Option<string> {
+    return Option::None;
+}
+
+fn compiled(string source, Vec<string> flags) -> Program {
+    let p = compile_for(source, nowhere, machine_of(flags, ""));
+    if p.functions.len() == 0 {
+        panic p.errors("test");
+    }
+    return p;
+}
+
+/// The names of the functions that `f` of `source` still calls.
+fn calls(string source) -> string {
+    return calls_with(source, ["--opt", ""]);
+}
+
+fn calls_with(string source, Vec<string> flags) -> string {
+    let p = compiled(source, flags);
+    let out: Vec<string> = [];
+    for x in p.functions {
+        if x.name != "f" {
+            continue;
+        }
+        if let Result::Ok(made) = x.code {
+            for b in made.mir.blocks {
+                for i in b.insts {
+                    if let Op::Call {
+                        hi: _,
+                        more: _,
+                        target,
+                        args: _,
+                    } = i.op {
+                        out.push(p.functions[target].name);
+                    }
+                }
+            }
+        }
+    }
+    return out.join(" ");
+}
+
+const FIB: string = "fn fib(int n) -> int { if n <= 1 { return n; } return fib(n - 1) + fib(n - 2); }\n";
+
+test("a call with known arguments is its result") {
+    assert!(calls(FIB + "fn f() -> int { return fib(20); }") == "");
+    assert!(calls(FIB + "fn f(int n) -> int { return fib(n); }") == "fib");
+    assert!(calls(FIB + "fn f() -> int { let n = 3 * 4; return fib(n - 2) + fib(-1); }") == "");
+}
+
+test("so is one of such a call") {
+    assert!(calls(FIB + "fn f() -> int { return fib(fib(6) + 1); }") == "");
+}
+
+test("and one of a constant") {
+    assert!(calls(FIB + "const N = fib(7); fn f() -> int { return fib(N); }") == "");
+}
+
+test("text, floats and results of more words") {
+    assert!(
+        calls(
+            "fn many(string s, int n) -> string { let out = \"\"; for _ in 0..n { out += s; } return out; }
+fn f() -> string { return many(many(\"a\", 2), 3); }",
+        ) == "",
+    );
+    assert!(
+        calls(
+            "fn half(float x) -> float { return x / 2.0; } fn f() -> float { return half(-3.0); }",
+        ) == "",
+    );
+    assert!(
+        calls(
+            "fn two(int n) -> (int, string) { return (n + 1, \"x\"); } fn f() -> int { let (a, s) = two(3); return a + s.len(); }",
+        ) == "",
+    );
+    assert!(
+        calls(
+            "fn some(int n) -> Option<int> { return Option::Some(n); } fn f() -> int { return some(3) ?? 1; }",
+        ) == "",
+    );
+}
+
+test("an object is made when the program runs") {
+    assert!(
+        calls(
+            "fn list(int n) -> Vec<int> { return [n, n]; } fn f() -> int { return list(3).len(); }",
+        ) == "list",
+    );
+}
+
+test("a call that does more than give a result stays") {
+    assert!(
+        calls(
+            "static let N: int = 0; fn up(int n) -> int { N += n; return N; } fn f() -> int { return up(1); }",
+        ) == "up",
+    );
+    assert!(
+        calls(
+            "static let N: int = 0; fn now(int n) -> int { return N + n; } fn f() -> int { return now(1); }",
+        ) == "now",
+    );
+}
+
+test("so does one that panics, and it does so each time") {
+    assert!(
+        calls(
+            "fn bad(int n) -> int { if n > 3 { panic \"big\"; } return n; } fn f() -> int { return bad(4) + bad(4) + bad(3); }",
+        ) == "bad bad",
+    );
+}
+
+test("and one whose objects have a `drop`") {
+    assert!(
+        calls(
+            "class C { pub n: int } impl C { fn drop() {} }
+fn of(int n) -> int { let c = new C(n); return c.n; } fn f() -> int { return of(1); }",
+        ) == "of",
+    );
+}
+
+test("the others are computed after one that stays") {
+    assert!(
+        calls(
+            FIB + "class C { pub n: int } impl C { fn drop() {} }
+fn of(int n) -> int { let c = new C(n); return c.n; }
+fn bad(int n) -> int { let s = \"a\"; if n > 3 { panic s + \"big\"; } return n; }
+fn f() -> int { return of(1) + fib(5) + bad(5) + fib(6); }",
+        ) == "of bad",
+    );
+}
+
+test("one that takes too long stays, with a note") {
+    let source = FIB + "fn f() -> int { return fib(32); }";
+    assert!(calls(source) == "fib");
+    let told = compiled(source, ["--opt", ""]).errors("a.coil");
+    assert!(told.contains("Note: [E0138] `fib(32)`"));
+    assert!(told.contains("comptime fib(32)"));
+    let quiet = FIB + "#[allow(E0138)] fn f() -> int { return fib(32); }";
+    assert!(compiled(quiet, ["--opt", ""]).errors("a.coil") == "");
+}
+
+test("the flags that leave all calls") {
+    let source = FIB + "fn f() -> int { return fib(3); }";
+    assert!(calls_with(source, ["--opt", "--fold-calls", "off"]) == "fib");
+    assert!(calls_with(source, ["--opt", "--fold-calls", "on"]) == "");
+    assert!(calls_with(source, ["--root", "src"]) == "fib");
+    assert!(calls_with(source, ["--opt", "--coverage"]) == "fib");
+}
+
+test("a hash of text is another one in each run, and stays") {
+    assert!(
+        calls(
+            "fn slot(string s) -> int { return s.hash() & 7; } fn f() -> int { return slot(\"a\"); }",
+        ) == "slot",
+    );
+    assert!(
+        calls(
+            "fn pair(int a) -> int { return (a, 2).hash() & 7; } fn f() -> int { return pair(1); }",
+        ) == "pair",
+    );
+}
+
+test("and so is what `black_box` keeps from being known") {
+    let twice = "fn twice(int n) -> int { return n * 2; }\n";
+    assert!(calls(twice + "fn f() -> int { return twice(black_box(4)); }") == "twice");
+    assert!(
+        calls("fn kept(int n) -> int { return black_box(n); } fn f() -> int { return kept(4); }") ==
+        "kept",
+    );
+}
