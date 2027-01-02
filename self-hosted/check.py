@@ -112,18 +112,27 @@ OPTIMIZED = [("n", "7"), ("scale", r"1\.5"), ("total", "49"), ("x", "2"), ("twic
 
 def debugger(coil, stdlib):
     """Whether the system's debugger stops at a line and shows the values there."""
-    plain = look(coil, stdlib, "values", [], ["return m", "let _ = println((n"], "coil::twice", VALUES)
-    return look(coil, stdlib, "optimized", ["--opt"], ["total += twice"] * 3, "coil::work", OPTIMIZED) and plain
+    values, last, then = VALUES, "total += twice", []
+    if os.name == "nt":
+        # `cdb` prints the first byte of an array. It refuses a line that is in two places, as
+        # the optimizer puts this one: from the line before it is one step.
+        values = [(name, "'o'" if want == "origin" else want) for name, want in VALUES]
+        last, then = "share = share", ["p"]
+    plain = look(coil, stdlib, "values", [], ["return m", "let _ = println((n"], [], "coil::twice", values)
+    return look(coil, stdlib, "optimized", ["--opt"], [last] * 3, then, "coil::work", OPTIMIZED) and plain
 
 
-def look(coil, stdlib, program, flags, stops, where, values):
+def look(coil, stdlib, program, flags, stops, then, where, values):
     """Runs `debugged/PROGRAM.coil` up to each of `stops` in turn, a part of a line of it, the
-    first one in function `where`. At the last one it asks for `values`."""
+    first one in function `where`. At the last one it does `then` and asks for `values`."""
     source = HERE / f"debugged/{program}.coil"
     lines = source.read_text().splitlines()
     at = dict.fromkeys(next(i for i, line in enumerate(lines, 1) if stop in line) for stop in stops)
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder, program + (".exe" if os.name == "nt" else ""))
+        if os.name == "nt":
+            # Microsoft's debuggers cannot read the `.pdb` of GNU ld.
+            flags = [*flags, "--link", "-fuse-ld=lld"]
         subprocess.run([coil, "package", *flags, "--strip-symbols", "none", "--root", stdlib / "src", source, "-o", out],
                        check=True, cwd=REPO)
         names = [name for name, _ in values]
@@ -131,16 +140,17 @@ def look(coil, stdlib, program, flags, stops, where, values):
         if os.name == "nt":
             kits = Path(os.environ["ProgramFiles(x86)"], "Windows Kits/10/Debuggers/x64/cdb.exe")
             tool = shutil.which("cdb") or kits
-            steps = ["l+*", *(f"bu `{source.name}:{n}`" for n in at), "g", "k 2", *["g"] * again, "dv",
-                     *(f"?? {name}" for name in names), "q"]
+            # With the name of the program it reads its `.pdb` at once.
+            steps = ["l+*", *(f"bu `{program}!{source.name}:{n}`" for n in at), "g", "k 2", *["g"] * again, *then,
+                     "dv", *(f"?? {name}" for name in names), "q"]
             command = [tool, "-lines", "-y", folder, "-srcpath", source.parent, "-c", "; ".join(steps), out]
         elif sys.platform == "darwin":
             steps = [f"breakpoint set --file {source.name} --line {n}" for n in at]
-            steps += ["run", "bt 2", *["continue"] * again, *(f"p {name}" for name in names), "kill"]
+            steps += ["run", "bt 2", *["continue"] * again, *then, *(f"p {name}" for name in names), "kill"]
             command = ["lldb", "-b", *(x for step in steps for x in ("-o", step)), out]
         else:
             steps = [f"break {source.name}:{n}" for n in at]
-            steps += ["run", "bt 2", *["continue"] * again, *(f"print {name}" for name in names), "kill"]
+            steps += ["run", "bt 2", *["continue"] * again, *then, *(f"print {name}" for name in names), "kill"]
             command = ["gdb", "-q", "-batch", *(x for step in steps for x in ("-ex", step)), out]
         done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, errors="replace", timeout=300)
