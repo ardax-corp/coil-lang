@@ -111,6 +111,9 @@ const BYTES: int = 1;
 
 const ALL_BYTES: int = 2;
 
+/// The `layout` of them for an array of floats, of 64 bits or of 32.
+const FLOAT_ITEMS: int = 3;
+
 const VIEW_STORE: int = 100002;
 
 /// What `native::constants` puts in place of an array of known numbers: where its words are,

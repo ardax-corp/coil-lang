@@ -2,6 +2,7 @@
 // for it, with a way out where the operation may end in a panic.
 use armature::graph::Graph;
 use armature::ir::Binary;
+use armature::ir::Conversion;
 use armature::ir::Node;
 use armature::ir::Prototype;
 use armature::ir::Width;
@@ -82,6 +83,7 @@ use native::names::TABLE;
 use native::names::TABLE_LOAD;
 use native::names::ALL_BYTES;
 use native::names::BYTES;
+use native::names::FLOAT_ITEMS;
 use native::names::VIEW;
 use native::names::VIEW_LOAD;
 use native::names::VIEW_STORE;
@@ -168,6 +170,8 @@ const KEEPS_BYTES: int = 1;
 
 const KEEPS_LANES: int = 2;
 
+const KEEPS_SINGLES: int = 3;
+
 const ELEMENTS_AT: int = 16;
 
 const ELEMENTS_LEN: int = 24;
@@ -235,6 +239,11 @@ class Other {
     pub value: int,
     pub bail: int,
     pub layout: int,
+    /// Whether the element is a float, and whether that is one of 32 bits in the code.
+    pub floats: bool,
+    pub narrow: bool,
+    /// How many elements of 32 bits the array has, for a float; `len` are those of 64.
+    pub small: int,
 }
 
 /// The words of an element.
@@ -303,6 +312,7 @@ fn body_code(Whole w, int index, Func f, bool pad) -> Result<(Code, Width), stri
         -1,
         -1,
         Ranges::new(m),
+        HashMap::new(),
         0,
         -1,
         Option::None,
@@ -349,6 +359,9 @@ shared class Maker {
     /// The address of all the function has in memory, or -1: the homes are the first of it.
     base: int,
     ranges: Ranges,
+    /// How many elements of 32 bits the array has of each view for floats, by the value that
+    /// says how many of 64.
+    small: HashMap<int, int>,
     /// The block it is at.
     block_now: int,
     /// The address of the record that a debugger has of the frame (`native::stops`), or -1.
@@ -1749,7 +1762,12 @@ impl Maker {
     fn in_place(Inst x) -> Result<bool, string> {
         match x.op {
             Op::Index { array, index, unchecked: _ } => {
-                self.put(x.dest, self.fast("fast_index", [self.arg(array), self.arg(index)])?);
+                let by = if self.m.f.ty(x.dest) == Ty::F64 {
+                    "fast_index_float"
+                } else {
+                    "fast_index"
+                };
+                self.put(x.dest, self.fast(by, [self.arg(array), self.arg(index)])?);
             },
             Op::ArrayLen { array } => {
                 let c = self.m.c;
@@ -1765,7 +1783,12 @@ impl Maker {
             } => {
                 let given: Vec<Arg> = [self.arg(array), self.arg(index), self.arg(value)];
                 if self.numeric(value, scalar) {
-                    let _ = self.fast("fast_store_number", given)?;
+                    let by = if self.m.f.ty(value) == Ty::F64 {
+                        "fast_store_float"
+                    } else {
+                        "fast_store_number"
+                    };
+                    let _ = self.fast(by, given)?;
                     self.release(owned);
                 } else if self.counted(value) {
                     given.push(Arg::Is(one(owned == Option::Some(value))));
@@ -1804,7 +1827,9 @@ impl Maker {
             },
             Op::ArrayPush { array, value, owned } => {
                 let ty = self.m.f.ty(value);
-                let kind = if ty == Ty::F64 || ty == Ty::Bool {
+                let kind = if ty == Ty::F64 {
+                    4
+                } else if ty == Ty::Bool {
                     0
                 } else if !self.counted(value) {
                     3
@@ -2080,7 +2105,7 @@ impl Maker {
             return Result::Ok(());
         }
         if id == VIEW {
-            self.look(dest, hi.unwrap_or(-1), args[0], layout == BYTES);
+            self.look(dest, hi.unwrap_or(-1), args[0], layout);
             return Result::Ok(());
         }
         if id == VIEW_LOAD || id == VIEW_STORE {
@@ -2233,64 +2258,76 @@ impl Maker {
     }
 
     /// Values `ptr` and `len` are where the elements of array `v` are and how many there are,
-    /// less than 0 for bytes, or 0 for an array of another kind. With `swapped` it is the
-    /// count of words that is less than 0.
-    fn look(int ptr, int len, int v, bool swapped) {
+    /// less than 0 for bytes, or 0 for an array of another kind. With the layout `BYTES` it is
+    /// the count of words that is less than 0. With `FLOAT_ITEMS` they are to be floats: bytes are
+    /// another kind, and `small` has how many there are of 32 bits.
+    fn look(int ptr, int len, int v, int layout) {
+        let floats = layout == FLOAT_ITEMS;
+        let swapped = layout == BYTES;
         let m = self.m;
         let c = m.c;
         let array = m.word(v);
         let there = c.label();
-        let bytes = c.label();
+        let other = c.label();
         let words = c.label();
         let end = c.label();
         let zero = c.int(0);
-        c.branch_with(c.with(Binary::Ne, array, 0), there, Vec::new(), end, [zero, zero]);
+        // For floats, how many there are of 64 bits and of 32.
+        let none: Vec<int> = [zero, zero];
+        if floats {
+            none.push(zero);
+        }
+        c.branch_with(c.with(Binary::Ne, array, 0), there, Vec::new(), end, none);
         m.at(there);
         // The byte of the kind and the one that says how the elements are kept.
         let kind = c.load8(array, 0);
         let tag = c.load8(array, ARRAY_KEEPS);
         let is = c.with(Binary::Eq, kind, KIND_ARRAY);
         let next = c.label();
-        let none = c.int(0);
-        c.branch_with(is, next, Vec::new(), end, [none, none]);
+        c.branch_with(is, next, Vec::new(), end, none);
         m.at(next);
-        c.branch(c.with(Binary::Eq, tag, KEEPS_WORDS), words, bytes);
+        c.branch(c.with(Binary::Eq, tag, KEEPS_WORDS), words, other);
         m.at(words);
         let all = c.load(array, ELEMENTS_LEN);
-        let from = c.load(array, ELEMENTS_AT);
-        c.jump(
-            end,
-            [
-                from,
-                if swapped {
-                    c.op(Binary::Sub, c.int(0), all)
-                } else {
-                    all
-                },
-            ],
-        );
-        m.at(bytes);
-        let packed = c.label();
-        let no = c.int(0);
-        c.branch_with(c.with(Binary::Eq, tag, KEEPS_BYTES), packed, Vec::new(), end, [no, no]);
-        m.at(packed);
+        let given: Vec<int> = [
+            c.load(array, ELEMENTS_AT),
+            if swapped {
+                c.op(Binary::Sub, c.int(0), all)
+            } else {
+                all
+            },
+        ];
+        if floats {
+            given.push(c.int(0));
+        }
+        c.jump(end, given);
+        m.at(other);
+        let small = c.label();
+        let keeps = if floats {
+            KEEPS_SINGLES
+        } else {
+            KEEPS_BYTES
+        };
+        c.branch_with(c.with(Binary::Eq, tag, keeps), small, Vec::new(), end, none);
+        m.at(small);
+        let at = c.load(array, ELEMENTS_AT);
         let many = c.load(array, ELEMENTS_LEN);
-        let first_byte = c.load(array, ELEMENTS_AT);
-        c.jump(
-            end,
-            [
-                first_byte,
-                if swapped {
-                    many
-                } else {
-                    c.op(Binary::Sub, c.int(0), many)
-                },
-            ],
-        );
-        let first = c.start(end, [Width::I64, Width::I64]);
+        let widths: Vec<Width> = [Width::I64, Width::I64];
+        if floats {
+            c.jump(end, [at, c.int(0), many]);
+            widths.push(Width::I64);
+        } else if swapped {
+            c.jump(end, [at, many]);
+        } else {
+            c.jump(end, [at, c.op(Binary::Sub, c.int(0), many)]);
+        }
+        let first = c.start(end, widths);
         m.block += 1;
         m.set(ptr, first);
         m.set(len, first + 1);
+        if floats {
+            self.small.insert(len, first + 2);
+        }
     }
 
     /// Value `dest` is an element of an array something looked at: `args` are the array, the
@@ -2301,13 +2338,55 @@ impl Maker {
         let at = m.word(args[1]);
         let from = m.word(args[2]);
         let len = m.word(args[3]);
-        let value = if args.len() > 4 {
-            m.word(args[4])
+        let of = if args.len() > 4 {
+            args[4]
         } else {
+            dest
+        };
+        let floats = m.f.ty(of) == Ty::F64;
+        // Whether it is a float of 32 bits.
+        let narrow = m.width(of) == Width::F32;
+        let value = if args.len() == 4 {
             -1
+        } else if narrow {
+            m.single(of)
+        } else if floats {
+            m.float(of)
+        } else {
+            m.word(of)
         };
         let other = c.label();
         let end = c.label();
+        let x = new Other(
+            other,
+            end,
+            args[0],
+            at,
+            from,
+            len,
+            value,
+            self.way(TRAP_HELPER),
+            layout,
+            floats,
+            narrow,
+            self.small.get(args[3]).unwrap_or(-1),
+        );
+        self.others.push(x);
+        if let Option::Some(t) = c.trail {
+            t.note(other);
+        }
+        if floats {
+            // The likely way. The other is behind all other code.
+            self.float_in(x, narrow, other);
+            if value < 0 {
+                m.block += 1;
+                m.hold_as(dest, c.start(end, [m.width(dest)]));
+            } else {
+                m.at(end);
+                self.same(dest, of);
+            }
+            return;
+        }
         let (up, _) = self.ranges.signs(args[1], self.block_now);
         if !up {
             let next = c.label();
@@ -2331,14 +2410,6 @@ impl Maker {
                 c.with(Binary::Mul, at, 8)
             },
         );
-        self
-            .others
-            .push(
-                new Other(other, end, args[0], at, from, len, value, self.way(TRAP_HELPER), layout),
-            );
-        if let Option::Some(t) = c.trail {
-            t.note(other);
-        }
         if value < 0 {
             c.jump(
                 end,
@@ -2360,7 +2431,54 @@ impl Maker {
         }
         c.jump(end, Vec::new());
         m.at(end);
-        self.same(dest, args[4]);
+        self.same(dest, of);
+    }
+
+    /// Element `x`, a float, where the array has it: in 32 bits with `small`, in 64 without.
+    /// Goes to `other` where it does not.
+    fn float_in(Other x, bool small, int other) {
+        let m = self.m;
+        let c = m.c;
+        let many = x.len;
+        let size = 8;
+        let width = Width::F64;
+        if small {
+            many = x.small;
+            size = 4;
+            width = Width::F32;
+        }
+        let fits = c.label();
+        // With its sign gone, an index below 0 is not less.
+        c.branch(c.op(Binary::LtU, x.at, many), fits, other);
+        m.at(fits);
+        let place = c.op(Binary::Add, x.from, c.with(Binary::Mul, x.at, size));
+        if x.value < 0 {
+            c.jump(x.end, [self.resized(c.push(Node::LoadAt(width, place, 0)), small, x.narrow)]);
+        } else {
+            c.store(place, 0, self.resized(x.value, x.narrow, small));
+            c.jump(x.end, Vec::new());
+        }
+    }
+
+    /// The float `id`, of 32 bits where it is `small`, as one that is where `to` says.
+    fn resized(int id, bool small, bool to) -> int {
+        return if small == to {
+            id
+        } else {
+            self
+                .m
+                .c
+                .push(
+                    Node::Convert(
+                        if to {
+                            Conversion::Demote
+                        } else {
+                            Conversion::Promote
+                        },
+                        id,
+                    ),
+                )
+        };
     }
 
     /// What a load with this `layout` gives of word `v`.
@@ -2382,44 +2500,61 @@ impl Maker {
         let others = c.label();
         let next = c.label();
         let slow = c.label();
-        // With its sign gone, an index below 0 is not less.
-        c.branch(c.op(Binary::LtU, x.at, c.op(Binary::Sub, c.int(0), x.len)), others, slow);
-        m.at(others);
-        // The count of another kind of array is 0, and that of the kind it was thought to be
-        // is less than 0 now.
-        c.branch(c.with(Binary::LtS, x.len, 0), next, slow);
-        m.at(next);
-        let place = c.op(
-            Binary::Add,
-            x.from,
-            if x.layout != 0 {
-                c.with(Binary::Mul, x.at, 8)
-            } else {
-                x.at
-            },
-        );
-        if x.value < 0 && x.layout != 0 {
-            c.jump(x.end, [self.low_byte(c.load(place, 0), x.layout)]);
-        } else if x.value < 0 {
-            c.jump(x.end, [c.load8(place, 0)]);
-        } else if x.layout != 0 {
-            c.store(place, 0, x.value);
-            c.jump(x.end, Vec::new());
+        if x.floats {
+            self.float_in(x, !x.narrow, slow);
         } else {
-            let small = c.label();
-            c.branch(c.with(Binary::LtU, x.value, 256), small, slow);
-            m.at(small);
-            c.store8(place, 0, x.value);
-            c.jump(x.end, Vec::new());
+            // With its sign gone, an index below 0 is not less.
+            c.branch(c.op(Binary::LtU, x.at, c.op(Binary::Sub, c.int(0), x.len)), others, slow);
+            m.at(others);
+            // The count of another kind of array is 0, and that of the kind it was thought to
+            // be is less than 0 now.
+            c.branch(c.with(Binary::LtS, x.len, 0), next, slow);
+            m.at(next);
+            let place = c.op(
+                Binary::Add,
+                x.from,
+                if x.layout != 0 {
+                    c.with(Binary::Mul, x.at, 8)
+                } else {
+                    x.at
+                },
+            );
+            if x.value < 0 && x.layout != 0 {
+                c.jump(x.end, [self.low_byte(c.load(place, 0), x.layout)]);
+            } else if x.value < 0 {
+                c.jump(x.end, [c.load8(place, 0)]);
+            } else if x.layout != 0 {
+                c.store(place, 0, x.value);
+                c.jump(x.end, Vec::new());
+            } else {
+                let small = c.label();
+                c.branch(c.with(Binary::LtU, x.value, 256), small, slow);
+                m.at(small);
+                c.store8(place, 0, x.value);
+                c.jump(x.end, Vec::new());
+            }
         }
         m.at(slow);
         let given: Vec<int> = [0, m.word(x.array), x.at];
         if x.value >= 0 {
-            given.push(x.value);
+            given
+                .push(
+                    if x.floats {
+                        c.bits(self.resized(x.value, x.narrow, false))
+                    } else {
+                        x.value
+                    },
+                );
         }
         let r = c.call(
             OWN + if x.value < 0 {
-                "fast_index"
+                if x.floats {
+                    "fast_index_float"
+                } else {
+                    "fast_index"
+                }
+            } else if x.floats {
+                "fast_store_float"
             } else {
                 "fast_store_number"
             },
@@ -2428,11 +2563,16 @@ impl Maker {
         let fine = c.label();
         c.branch(c.with(Binary::Ne, c.load(0, CTX_BAIL), 0), x.bail, fine);
         m.at(fine);
-        let out: Vec<int> = if x.value < 0 {
-            [self.low_byte(r, x.layout)]
-        } else {
-            []
-        };
+        let out: Vec<int> = [];
+        if x.value < 0 {
+            out.push(
+                if x.floats {
+                    self.resized(c.float(r), false, x.narrow)
+                } else {
+                    self.low_byte(r, x.layout)
+                },
+            );
+        }
         c.jump(x.end, out);
     }
 

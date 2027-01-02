@@ -400,6 +400,61 @@ fn fast_store_number(int ctx, int addr, int at, int value) -> int {
     return coil_native_store_index(ctx, addr, at, value);
 }
 
+// An element that is a float, and a store of one.
+#[no_alloc]
+fn fast_index_float(int ctx, int addr, int at) -> int {
+    if addr != 0 && load8(addr) == KIND_ARRAY {
+        let tag = load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT));
+        if tag == LAYOUT_ARRAY_WORDS_TAG {
+            if at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT)) {
+                return load64(
+                    wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(at, 8)),
+                );
+            }
+        } else if tag == LAYOUT_ARRAY_SINGLES_TAG {
+            if at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT)) {
+                return coil_rt_widen32(
+                    load32(
+                        wrapping_add(
+                            load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_PTR_AT)),
+                            wrapping_mul(at, 4),
+                        ),
+                    ),
+                );
+            }
+        }
+    }
+    return coil_native_index(ctx, addr, at);
+}
+
+#[no_alloc]
+fn fast_store_float(int ctx, int addr, int at, int value) -> int {
+    if addr != 0 && load8(addr) == KIND_ARRAY {
+        let tag = load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT));
+        if tag == LAYOUT_ARRAY_WORDS_TAG {
+            if at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT)) {
+                store64(
+                    wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(at, 8)),
+                    value,
+                );
+                return 0;
+            }
+        } else if tag == LAYOUT_ARRAY_SINGLES_TAG && is_single(value) {
+            if at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT)) {
+                store32(
+                    wrapping_add(
+                        load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_PTR_AT)),
+                        wrapping_mul(at, 4),
+                    ),
+                    coil_rt_narrow32(value),
+                );
+                return 0;
+            }
+        }
+    }
+    return coil_native_store_index(ctx, addr, at, value);
+}
+
 // A store of a word that may be anything.
 #[no_alloc]
 fn fast_store_any(int ctx, int addr, int at, int value) -> int {
@@ -540,6 +595,9 @@ fn fast_len(int addr) -> int {
             if tag == LAYOUT_ARRAY_BYTES_TAG {
                 return load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT));
             }
+            if tag == LAYOUT_ARRAY_SINGLES_TAG {
+                return load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT));
+            }
         } else if kind == KIND_STRING &&
                   load8(wrapping_add(addr, LAYOUT_STRING_TAG_AT)) == LAYOUT_STRING_INLINE_TAG {
             return load8(wrapping_add(addr, LAYOUT_STRING_INLINE_LEN_AT));
@@ -661,7 +719,7 @@ fn fast_cow_index(int ctx, int addr, int at) -> int {
 }
 
 // `kind`: 0 for a number, 1 for an object, 2 for one whose count the caller
-// gives, 3 for what may be anything.
+// gives, 3 for what may be anything, 4 for a float.
 #[no_alloc]
 fn fast_push(int ctx, int addr, int value, int kind) -> int {
     if addr != 0 && load8(addr) == KIND_ARRAY && (kind != 3 || !fast_named(ctx, value)) {
@@ -695,6 +753,19 @@ fn fast_push(int ctx, int addr, int value, int kind) -> int {
                     value,
                 );
                 store64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT), wrapping_add(used, 1));
+                return addr;
+            }
+        } else if kind == 4 && tag == LAYOUT_ARRAY_SINGLES_TAG && is_single(value) {
+            let used = load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT));
+            if used < load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_CAP_AT)) {
+                store32(
+                    wrapping_add(
+                        load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_PTR_AT)),
+                        wrapping_mul(used, 4),
+                    ),
+                    coil_rt_narrow32(value),
+                );
+                store64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT), wrapping_add(used, 1));
                 return addr;
             }
         }

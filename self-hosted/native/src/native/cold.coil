@@ -29,7 +29,9 @@ static let LONG_WAYS: Vec<string> = [
     "coil_native_panic",
     "coil_native_str_eq",
     "coil_rt::fast_index",
+    "coil_rt::fast_index_float",
     "coil_rt::fast_store_number",
+    "coil_rt::fast_store_float",
     "coil_native_call_value",
     "coil_native_lane_index",
     "coil_native_lane_index_wide",
@@ -65,6 +67,82 @@ fn targets(Block b) -> Vec<int> {
     };
 }
 
+/// For each block of `g` the next that every way from it to a result goes through, or -1:
+/// what ends with a panic gives none. `before` has the blocks that go to each.
+fn surely_next(Graph g, Vec<Vec<int>> before) -> Vec<int> {
+    let n = g.blocks.len();
+    // Backwards from the results, which all lead to the block `n` there is not. A block that
+    // is done is behind those before it.
+    let rank: Vec<int> = [];
+    let next: Vec<int> = [];
+    for _ in 0..n {
+        rank.push(-1);
+        next.push(-1);
+    }
+    let list: Vec<int> = [];
+    for i in 0..n {
+        if let Exit::Return(_) = g.blocks[i].exit {
+            if !is_long(g.blocks[i]) {
+                next[i] = n;
+                list.push(i);
+            }
+        }
+    }
+    let order: Vec<int> = [];
+    while list.len() > 0 {
+        let i = list[list.len() - 1];
+        if i < 0 || rank[i] >= 0 {
+            list.pop();
+            if i < 0 {
+                order.push(-1 - i);
+            }
+            continue;
+        }
+        rank[i] = 0;
+        list[list.len() - 1] = -1 - i;
+        for p in before[i] {
+            list.push(p);
+        }
+    }
+    for k in 0..order.len() {
+        rank[order[k]] = k;
+    }
+    rank.push(n);
+    let again = true;
+    while again {
+        again = false;
+        for k in 0..order.len() {
+            let i = order[order.len() - 1 - k];
+            if next[i] == n {
+                continue;
+            }
+            let at = -1;
+            for to in targets(g.blocks[i]) {
+                if next[to] < 0 {
+                    continue;
+                }
+                at = if at < 0 {
+                    to
+                } else {
+                    at
+                };
+                while at != to {
+                    if rank[at] < rank[to] {
+                        at = next[at];
+                    } else {
+                        to = next[to];
+                    }
+                }
+            }
+            if next[i] != at {
+                next[i] = at;
+                again = true;
+            }
+        }
+    }
+    return next;
+}
+
 /// Which blocks of `g`, each behind those that dominate it, seldom run.
 fn seldom(Graph g) -> Vec<bool> {
     let n = g.blocks.len();
@@ -80,9 +158,13 @@ fn seldom(Graph g) -> Vec<bool> {
         }
     }
     let some = false;
+    let next: Vec<int> = [];
     for i in 1..n {
         if !is_long(g.blocks[i]) {
             continue;
+        }
+        if next.len() == 0 {
+            next = surely_next(g, before);
         }
         // Something else has to go another way: what every way goes through is not seldom.
         let at = i;
@@ -92,11 +174,14 @@ fn seldom(Graph g) -> Vec<bool> {
         if at == 0 || before[at].len() == 0 {
             continue;
         }
-        // One of the two ways of a test is not seldom.
+        // One of the two ways of a test is not seldom, nor is one that the other comes to.
         let forks = true;
         for p in before[at] {
             let to = targets(g.blocks[p]);
-            forks = forks && to.len() == 2 && (cold[p] || !cold[to[0]] && !cold[to[1]]);
+            forks = forks &&
+                    to.len() == 2 &&
+                    next[p] != at &&
+                    (cold[p] || !cold[to[0]] && !cold[to[1]]);
         }
         if forks {
             while at != i {

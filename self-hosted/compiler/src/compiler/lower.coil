@@ -146,7 +146,7 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
             l.ssa.param(Ty::I64);
         }
         for t in words_of(ty, body.enums) {
-            let v = l.ssa.param(t);
+            let v = l.as_single(l.ssa.param(t), ty);
             l.ssa.write(slot(i, words.len()), v);
             words.push(v);
         }
@@ -1279,6 +1279,9 @@ impl Lower {
         }
         let v = words[at];
         if !self.is_pair(ty) {
+            if !read {
+                v = self.as_single(v, ty);
+            }
             self.mixed(ty, v, v);
             return Val::Word(v);
         }
@@ -1295,6 +1298,16 @@ impl Lower {
             self.mixed(ty, v, tag);
         }
         return Val::Pair(v, tag);
+    }
+
+    /// `v`, of type `ty`, which comes from elsewhere. Rounding a `float32` changes nothing and
+    /// tells that it is one (`native::singles`).
+    pub fn as_single(int v, Type ty) -> int {
+        return if ty == Type::Float32 && self.ssa.ty(v) == Ty::F64 {
+            self.ssa.emit(Ty::F64, Op::Cast { kind: CastKind::RoundF32, to: Ty::F64, src: v })
+        } else {
+            v
+        };
     }
 
     /// The words of `v` in a field or an element of type `ty`.

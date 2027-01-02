@@ -35,6 +35,7 @@ use native::plain::splice;
 use native::vectors::VectorOp;
 use native::vectors::named;
 use native::whole::Whole;
+use opt::values::fits_single;
 use prelude::num::wrapping_mul;
 
 /// The kinds of a `Bin` and of a `Unary` (`common/src/lane.rs`).
@@ -643,6 +644,77 @@ fn loads_of(VecExpr e, Vec<Ref> out) {
     }
 }
 
+/// The arrays of a loop that hold `float`s for sure: an element of a `float32` is rounded
+/// where it is read, and so is what goes into one.
+fn wide_arrays(VecKind kind) -> Vec<int> {
+    let out: Vec<int> = [];
+    for e in values_of(kind) {
+        unrounded(e, out);
+    }
+    for s in stores_of(kind) {
+        if s.ty == TY_FLOAT && !may_be_single(s.value) {
+            out.push(s.array);
+        }
+    }
+    if let VecKind::Push { out: _, ty, value } = kind {
+        if ty == TY_FLOAT && !may_be_single(value) {
+            out.push(PUSHED);
+        }
+    }
+    return out;
+}
+
+/// The arrays `e` reads a float of that it does not round.
+fn unrounded(VecExpr e, Vec<int> out) {
+    match e {
+        VecExpr::Splat { v: _, ty: _ } => {},
+        VecExpr::Index => {},
+        VecExpr::Load { array, off: _, ty } => {
+            if ty == TY_FLOAT {
+                out.push(array);
+            }
+        },
+        VecExpr::Bin { kind: _, lhs, rhs } => {
+            unrounded(lhs, out);
+            unrounded(rhs, out);
+        },
+        VecExpr::Unary { kind, src } => {
+            if let VecExpr::Load { array: _, off: _, ty: _ } = src {
+                if kind != ROUND32 {
+                    unrounded(src, out);
+                }
+            } else {
+                unrounded(src, out);
+            }
+        },
+        VecExpr::Select { mask, yes, no } => {
+            unrounded(mask, out);
+            unrounded(yes, out);
+            unrounded(no, out);
+        },
+        VecExpr::Fma {
+            ty: _,
+            a,
+            b,
+            c,
+        } => {
+            unrounded(a, out);
+            unrounded(b, out);
+            unrounded(c, out);
+        },
+    }
+}
+
+/// Whether the float `e` may be a `float32`.
+fn may_be_single(VecExpr e) -> bool {
+    return match e {
+        VecExpr::Splat { v: _, ty: _ } => true,
+        VecExpr::Unary { kind, src } => kind == ROUND32 || kind == FNEG && may_be_single(src),
+        VecExpr::Select { mask: _, yes, no } => may_be_single(yes) && may_be_single(no),
+        default => false,
+    };
+}
+
 /// Every `Splat` of `e` whose value is a float.
 fn floats_of(VecExpr e, Vec<int> out) {
     match e {
@@ -936,7 +1008,7 @@ impl Loop {
     }
 
     /// The ways to try, in this order: all in words, the `int`s in bytes, those that are
-    /// only read in bytes, the `float`s as singles.
+    /// only read in bytes, those that may hold `float32`s as such.
     fn layouts() -> Vec<Layout> {
         let words: HashMap<int, int> = HashMap::new();
         let ints: Vec<int> = [];
@@ -983,19 +1055,33 @@ impl Loop {
                 out.push(new Layout(mixed, false));
             }
         }
-        let singles = words;
-        let some = false;
+        if pushed_ty == TY_FLOAT {
+            floats.push(pushed);
+            written.push(pushed);
+        }
+        let wide = wide_arrays(self.kind);
+        let small: Vec<int> = [];
         for a in floats {
-            if !has(ints, a) {
-                singles.insert(a, SINGLES);
-                some = true;
+            if !has(ints, a) && !has(wide, a) && !has(small, a) {
+                small.push(a);
             }
         }
-        if pushed_ty == TY_FLOAT {
-            singles.insert(pushed, SINGLES);
-            some = true;
+        // All of them, and for a loop that makes `float`s of them or them of `float`s only
+        // those on one side.
+        let apart = false;
+        for a in small {
+            apart = apart || has(written, a) != has(written, small[0]);
         }
-        if some {
+        for way in 0..3 {
+            let singles = words;
+            for a in small {
+                if way == 0 || has(written, a) == (way == 1) {
+                    singles.insert(a, SINGLES);
+                }
+            }
+            if small.len() == 0 || way > 0 && !apart {
+                break;
+            }
             if self.unsure().len() > 0 || self.folds32() && self.init.is_none() {
                 out.push(new Layout(singles, true));
             }
@@ -1916,7 +2002,7 @@ impl Loop {
         return match e {
             VecExpr::Splat { v, ty } => ty == TY_FLOAT &&
                                         (match self.known(v) {
-                Option::Some(n) => is_single(n),
+                Option::Some(n) => fits_single(n),
                 Option::None => self.layout.singles,
             }),
             VecExpr::Load { array, off: _, ty: _ } => self.kept(array) == SINGLES,
@@ -1978,7 +2064,7 @@ impl Loop {
                 stores: _,
             } => {
                 let start = match self.init {
-                    Option::Some(n) => is_single(n),
+                    Option::Some(n) => fits_single(n),
                     Option::None => self.layout.singles,
                 };
                 start && (fold == FOLD_ADD32 || fold == FOLD_MUL32) && self.is_narrow(term)
@@ -2419,13 +2505,6 @@ fn byte_of(Option<int> n) -> bool {
         Option::Some(n) => n >= 0 && n <= 255,
         Option::None => false,
     };
-}
-
-/// Whether the float with the bits `n` is one a `float32` can be: a number with few enough
-/// digits, or 0.
-fn is_single(int n) -> bool {
-    let power = n >> 52 & 0x7ff;
-    return n << 1 == 0 || n & 0x1fffffff == 0 && power >= 1023 - 126 && power <= 1023 + 127;
 }
 
 /// Whether a sum or product in `e` may be too large for a word.

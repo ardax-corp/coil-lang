@@ -1,0 +1,177 @@
+// `float32`s that stay in registers of 32 bits: what each step of a loop rounds is what an
+// operation of 64 bits rounded once gives, whatever way the values come.
+use math::sqrt;
+use task::{scope, Scope, TaskError};
+use tests::assert;
+
+fn third(int i) -> float32 {
+    return (i as float / 3.0) as float32;
+}
+
+fn list(int n) -> Vec<float32> {
+    let out: Vec<float32> = [];
+    for i in 0..n {
+        out.push(third(i));
+    }
+    return out;
+}
+
+test("the operations round as those of 64 bits do once") {
+    let v = list(200);
+    let i = 1;
+    while i < 199 {
+        let a = v[i];
+        let b = v[i + 1];
+        assert!(a + b == ((a as float) + (b as float)) as float32);
+        assert!(a - b == ((a as float) - (b as float)) as float32);
+        assert!(a * b == ((a as float) * (b as float)) as float32);
+        assert!(a / b == ((a as float) / (b as float)) as float32);
+        assert!(-a == (0.0 - (a as float)) as float32);
+        i += 1;
+    }
+}
+
+test("a sum goes on from one step to the next") {
+    let v = list(100);
+    let low: float32 = 0.0;
+    let wide = 0.0;
+    let i = 0;
+    while i < 100 {
+        low = low * 0.9 + v[(i * 7) % 100];
+        // The same, rounded by hand.
+        let part = (wide * (0.9 as float32 as float)) as float32;
+        wide = ((part as float) + (v[(i * 7) % 100] as float)) as float32 as float;
+        i += 1;
+    }
+    assert!(low as float == wide);
+}
+
+test("a choice and a comparison") {
+    let v = list(64);
+    let most: float32 = -1.0;
+    let count = 0;
+    let i = 0;
+    while i < 64 {
+        let x = if i % 3 == 0 {
+            -v[i]
+        } else {
+            v[i]
+        };
+        if x > most {
+            most = x;
+            count += 1;
+        }
+        i += 1;
+    }
+    assert!(most == third(62));
+    assert!(count == 43);
+}
+
+test("elements are stored where they are") {
+    let v = list(50);
+    // The same as floats, rounded by hand.
+    let w: Vec<float> = [];
+    for x in v {
+        w.push(x as float);
+    }
+    let round = 0;
+    while round < 3 {
+        let i = 0;
+        while i < 25 {
+            v[2 * i] = v[2 * i] + v[2 * i + 1] * 0.5;
+            v[(i * 3) % 50] = 0.1;
+            let half = (w[2 * i + 1] * 0.5) as float32;
+            w[2 * i] = (w[2 * i] + (half as float)) as float32 as float;
+            w[(i * 3) % 50] = 0.1 as float32 as float;
+            i += 1;
+        }
+        round += 1;
+    }
+    for i in 0..50 {
+        assert!(v[i] as float == w[i]);
+    }
+    assert!(v[0] == 0.1);
+}
+
+test("no number, the two zeros and what is too large") {
+    let v: Vec<float32> = [0.0, -0.0, (3.0 * 10.0 ** 38.0) as float32, (2.0 ** -149.0) as float32];
+    let zero = v[0];
+    let none = zero / zero;
+    let i = 0;
+    while i < 4 {
+        v[i] = v[i] * 2.0;
+        i += 1;
+    }
+    assert!(none != none);
+    assert!(1.0 / (v[1] as float) < 0.0);
+    assert!(v[2] as float > 10.0 ** 300.0);
+    assert!(v[3] as float == 2.0 ** -148.0);
+    v[0] = none;
+    assert!(v[0] != v[0]);
+}
+
+test("an array of floats next to one of `float32`s") {
+    let narrow = list(40);
+    let wide: Vec<float> = [];
+    for i in 0..40 {
+        wide.push(i as float / 7.0);
+    }
+    let i = 1;
+    while i < 40 {
+        wide[i] = wide[i] * (narrow[i] as float) + wide[i - 1];
+        narrow[i] = wide[i] as float32;
+        i += 1;
+    }
+    for i in 1..40 {
+        assert!(narrow[i] == wide[i] as float32);
+    }
+    assert!(wide[39] > (narrow[39] as float) - 0.01);
+}
+
+fn nth(Vec<float32> v, int from, int step) -> float32 {
+    let s: float32 = 0.0;
+    let i = from;
+    while i < 12 {
+        s = s + v[i];
+        i += step;
+    }
+    return s;
+}
+
+// What a panic of `nth` says, or "ok".
+fn said(int n, int from) -> string {
+    let r = scope(fn (Scope s) use (n, from) {
+        let _ = s.spawn(fn () use (n, from) {
+            let _ = nth(list(n), from, 2);
+            0
+        });
+        0
+    });
+    return match r {
+        Result::Ok(_) => "ok",
+        Result::Err(TaskError::Panicked(m)) => m,
+        Result::Err(_) => "other",
+    };
+}
+
+test("an index that is none panics") {
+    assert!(said(12, 1) == "ok");
+    assert!(said(10, 1) == "index out of bounds");
+    assert!(said(20, -3) == "index out of bounds");
+}
+
+class Voice {
+    pub low: float32,
+    pub gain: float32,
+}
+
+test("a field, a result and a root") {
+    let voice = new Voice(0.25, 0.5);
+    let i = 0;
+    while i < 30 {
+        voice.low = voice.low + voice.gain * (third(i) - voice.low);
+        i += 1;
+    }
+    let root = sqrt(voice.low as float) as float32;
+    assert!(root * root > voice.low - 0.001 && root * root < voice.low + 0.001);
+}

@@ -18,7 +18,6 @@ use mir::func::Block;
 use mir::func::Body;
 use mir::func::Func;
 use mir::func::Layout;
-use mir::func::Loc;
 use mir::func::LocOf;
 use mir::func::Section;
 use mir::host::host_id;
@@ -35,6 +34,7 @@ use mir::inst::reads;
 use mir::rename::renamed;
 use mir::rename::renamed_term;
 use opt::apart::apart;
+use opt::apart::placed;
 use opt::apart::read_homes;
 use opt::effects::World;
 use opt::effects::field_bits;
@@ -2206,20 +2206,6 @@ fn call_twin(
         },
     }
     return insts;
-}
-
-/// `list` with the place of `old` for `now` too.
-fn placed(Vec<LocOf> list, int old, int now) -> Vec<LocOf> {
-    let at: Option<Loc> = Option::None;
-    for l in list {
-        if l.key == old {
-            at = Option::Some(l.loc);
-        }
-    }
-    if let Option::Some(l) = at {
-        list.push(new LocOf(now, l));
-    }
-    return list;
 }
 
 fn without(Vec<int> list, int v) -> Vec<int> {
