@@ -20,6 +20,7 @@ use native::calls::put_exports;
 use native::calls::put_ffi_tables;
 use native::code::said;
 use native::crew::Crew;
+use native::noted::Along;
 use native::crew::Orders;
 use native::crew::tidied;
 use native::debug::Debug;
@@ -121,7 +122,8 @@ fn program_debugged(
     string home,
     string kept,
 ) -> Result<Vec<byte>, string> {
-    let debug = Debug::of(l, machine.facts.arch, home);
+    let codeview = machine.facts.os == "windows";
+    let debug = Debug::of(l, machine.facts.arch, codeview, home);
     let m = Module::debugged(machine, fn (string symbol) use (debug) => debug.name(symbol))?;
     how.debug = true;
     how.folder = kept;
@@ -417,7 +419,7 @@ fn put_told(
     }
     for (symbol, part, pad) in parts {
         if let Option::Some(d) = debug {
-            w.trail = Option::Some(d.trail(i, pad, opt));
+            w.trail = Option::Some(d.trail(i, f.local_binds, pad, opt));
         } else if let Option::Some(s) = stops {
             w.trail = if pad {
                 Option::None
@@ -435,14 +437,20 @@ fn put_told(
                 raise f.name + ": " + why;
             },
         };
-        let rows: Vec<Vec<int>> = [];
+        let along = Along::rows([]);
         if let Option::Some(d) = debug {
             if let Option::Some(t) = trail {
                 d.expect(symbol, t);
-                rows = t.rows;
+                if let Option::Some(noted) = t.noted {
+                    let (clean, with) = noted.taken(g, t.rows);
+                    g = clean;
+                    along = with;
+                } else {
+                    along = Along::rows(t.rows);
+                }
             }
         }
-        crew.add_marked(symbol, f.name, g, rows)?;
+        crew.add_marked(symbol, f.name, g, along)?;
     }
     crew.add(entry_symbol(i), f.name, entry_graph(w, i)?)?;
     let of = w.needs();
@@ -452,7 +460,7 @@ fn put_told(
         if let Option::Some(d) = debug {
             rows = d.whole(symbol, g, w.origins[k]);
         }
-        crew.add_marked(symbol, symbol, g, rows)?;
+        crew.add_marked(symbol, symbol, g, Along::rows(rows))?;
     }
     all.add(i, of);
     return Result::Ok(());

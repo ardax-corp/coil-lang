@@ -13,11 +13,14 @@ use armature::compile_sites::isolate;
 use armature::compile_unit::compile_isolated;
 use armature::compiled::Body;
 use armature::cse::reuse_graph_values;
+use armature::cse::reuse_graph_values_tracked;
 use armature::dead::remove_dead_values;
+use armature::dead::remove_dead_values_tracked;
 use armature::division::reduce_graph_divisions;
 use armature::fold::fold_graph_constants;
 use armature::graph::Graph;
 use armature::graph_forward::forward_graph_loads;
+use armature::graph_forward::forward_graph_loads_tracked;
 use armature::ir::Error;
 use armature::jumps::bypass_jumps;
 use armature::loops::reorder;
@@ -36,6 +39,7 @@ use native::cold::cold_order;
 use native::edges::steady;
 use native::marked::Marked;
 use native::marked::marked;
+use native::noted::Along;
 use native::places::Moves;
 use native::places::followed;
 use native::shapes::scaled;
@@ -81,14 +85,14 @@ fn passes() -> Vec<(Graph -> Graph, Moves)> {
         (merge_blocks, Moves::Blocks),
         (scaled, Moves::Scales),
         (reduce_graph_divisions, Moves::Divides),
-        (forward_graph_loads, Moves::Drops),
-        (reuse_graph_values, Moves::Drops),
-        (coalesce_params, Moves::Still),
-        (remove_dead_values, Moves::Drops),
+        (forward_graph_loads, Moves::Drops(forward_graph_loads_tracked)),
+        (reuse_graph_values, Moves::Drops(reuse_graph_values_tracked)),
+        (coalesce_params, Moves::Takes),
+        (remove_dead_values, Moves::Drops(remove_dead_values_tracked)),
         (reorder, Moves::Blocks),
         (cold_last, Moves::DropsAndBlocks(cold_order)),
         (shaped, Moves::Turns),
-        (steady, Moves::Still),
+        (steady, Moves::Takes),
     ];
 }
 
@@ -100,16 +104,16 @@ fn tidied(Graph g) -> Graph {
     return g;
 }
 
-/// The code of one function whose operations are at the places `rows`.
-fn made_marked(Orders how, Isolated input, Vec<Vec<int>> rows) -> Result<Marked, Error> {
+/// The code of one function with `along`.
+fn made_marked(Orders how, Isolated input, Along along) -> Result<Marked, Error> {
     if how.opt {
         for (pass, moves) in passes() {
-            let (g, moved) = followed(input.graph, rows, pass, moves);
+            let (g, moved) = followed(input.graph, along, pass, moves);
             input.graph = g;
-            rows = moved;
+            along = moved;
         }
     }
-    return marked(how.spec, input, rows);
+    return marked(how.spec, input, along);
 }
 
 /// The code of one function.
@@ -154,10 +158,10 @@ fn store_of(Orders how) -> Option<Store> {
     };
 }
 
-/// One thing to do: a function whose graph is there, with the places of its operations or
+/// One thing to do: a function whose graph is there, with what goes along with that or
 /// nothing, or a body of the program with all that belongs to it.
 enum Item {
-    Graph(string, Snapshot, Vec<Vec<int>>),
+    Graph(string, Snapshot, Along),
     Body(Job),
 }
 
@@ -218,16 +222,11 @@ impl Word {
     }
 }
 
-fn one_made(
-    Orders how,
-    Option<Store> store,
-    Isolated input,
-    Vec<Vec<int>> rows,
-) -> Result<Marked, Error> {
-    if rows.len() > 0 {
-        return made_marked(how, input, rows);
+fn one_made(Orders how, Option<Store> store, Isolated input, Along along) -> Result<Marked, Error> {
+    if along.rows.len() > 0 {
+        return made_marked(how, input, along);
     }
-    return Result::Ok(new Marked(made(how, store, input)?, [], -1));
+    return Result::Ok(new Marked(made(how, store, input)?, [], -1, []));
 }
 
 /// Makes the code of `work`. No thread waits for one that begins later, so some thread is
@@ -265,7 +264,7 @@ fn all_made(Orders how, Option<Store> store, Option<Whole> whole, Work work) -> 
     for k in 0..work.items.len() {
         out.push(
             match work.items[k] {
-                Item::Graph(symbol, g, rows) => graph_made(how, store, symbol, g, rows),
+                Item::Graph(symbol, g, along) => graph_made(how, store, symbol, g, along),
                 Item::Body(job) => match some[k] {
                     Option::Some(b) => body_made(how, store, job.index, b, before),
                     Option::None => Result::Err("a body that was not begun"),
@@ -287,9 +286,9 @@ fn graph_made(
     Option<Store> store,
     string symbol,
     Snapshot g,
-    Vec<Vec<int>> rows,
+    Along along,
 ) -> Result<Ready, string> {
-    let code = one_made(how, store, g.isolated(), rows).map_err(said)?;
+    let code = one_made(how, store, g.isolated(), along).map_err(said)?;
     return Result::Ok(new Ready([(symbol, code)], Option::None));
 }
 
@@ -304,7 +303,7 @@ fn body_made(
     let b = b?;
     let codes: Vec<(string, Marked)> = [];
     for (symbol, g) in b.graphs(before?)? {
-        codes.push((symbol, one_made(how, store, isolate(g), []).map_err(said)?));
+        codes.push((symbol, one_made(how, store, isolate(g), Along::rows([])).map_err(said)?));
     }
     return Result::Ok(new Ready(codes, Option::Some((index, b.needs))));
 }
@@ -381,21 +380,16 @@ impl Crew {
 
     /// Makes the code of `g` some time before `finish` is done.
     pub fn add(string symbol, string name, Graph g) -> Result<unit, string> {
-        return self.add_marked(symbol, name, g, Vec::new());
+        return self.add_marked(symbol, name, g, Along::rows([]));
     }
 
-    /// The same for a function whose operations are at the places `rows` (`native::trail`).
-    pub fn add_marked(
-        string symbol,
-        string name,
-        Graph g,
-        Vec<Vec<int>> rows,
-    ) -> Result<unit, string> {
+    /// The same for a function with something that goes along.
+    pub fn add_marked(string symbol, string name, Graph g, Along along) -> Result<unit, string> {
         let load = 0;
         for b in g.blocks {
             load += b.nodes.len() + 1;
         }
-        return self.put(name, Item::Graph(symbol, freeze(g), rows), load);
+        return self.put(name, Item::Graph(symbol, freeze(g), along), load);
     }
 
     /// The same for a body of `program`, from MIR on.

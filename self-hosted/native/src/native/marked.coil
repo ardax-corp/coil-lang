@@ -24,17 +24,28 @@ use armature::fp::FloatTarget;
 use armature::fp::Markers;
 use armature::fp::SOURCE_ONLY;
 use armature::fp::SaveMap;
+use armature::dwarf::Location;
+use armature::dwarf::Scalar;
+use armature::fp::CallFrame;
+use armature::graph::Block;
 use armature::graph::Graph;
+use armature::graph::exit_inputs;
 use armature::graph::verify_graph;
+use armature::inspect::Watch;
+use armature::inspect::graph_profile;
+use armature::inspect::in_frame;
+use armature::inspect::locate;
 use armature::ir::Error;
 use armature::ir::Node;
 use armature::ir::Width;
 use armature::machine::Machine;
+use armature::passes::live_until;
 use armature::rv64::Rv64;
 use armature::scalar_graph::GraphMarkers;
 use armature::scalar_graph::emit_mapped_mode;
 use armature::scalar_graph::legalize_classified;
 use armature::signatures::Signatures;
+use armature::targets::Isa;
 use armature::targets::PlatformAbi;
 use armature::targets::TargetSpec;
 use armature::vector_packed::Packing;
@@ -47,7 +58,11 @@ use armature::x64::float_target;
 use armature::x64::full_range as intel_range;
 use armature::x64::machine as intel_machine;
 use armature::x64::win_full_range;
-use native::places::{matched, fitted};
+use native::noted::Along;
+use native::noted::Note;
+use native::noted::Value;
+use native::places::matched;
+use native::places::fitted;
 
 /// The code of a function.
 class Marked {
@@ -57,6 +72,16 @@ class Marked {
     /// How far below the frame pointer the first memory is that it asked its frame for, or
     /// -1.
     pub below: int,
+    /// Where the words of its locals are, if there were notes of them (`native::noted`).
+    pub homes: Vec<Home>,
+}
+
+/// From byte `from` up to `to` word `word` of the locals is at `place`.
+class Home {
+    pub word: int,
+    pub from: int,
+    pub to: int,
+    pub place: Location,
 }
 
 /// What the emission says of the frame.
@@ -158,8 +183,8 @@ fn how_for(TargetSpec spec) -> Result<How, Error> {
     );
 }
 
-/// The code of `input`, whose operations and ends are at the places `rows`.
-fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked, Error> {
+/// The code of `input`, with which `along` goes.
+fn marked(TargetSpec spec, Isolated input, Along along) -> Result<Marked, Error> {
     let g = input.graph;
     let empty = Signatures::new();
     let calls = Signatures::new();
@@ -173,7 +198,7 @@ fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked,
     if spec.abi == PlatformAbi::WindowsX64 {
         if let Option::Some(adapted) = lower_pairs(g)? {
             made = adapted;
-            rows = matched(g, made, rows, false);
+            along = matched(g, made, along, false);
         }
     }
     let seen = new Seen(-1, -1);
@@ -199,14 +224,22 @@ fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked,
         how.packing,
     )?;
     if changed {
-        rows = matched(made, low, rows, false);
+        along = matched(made, low, along, false);
     }
-    rows = fitted(low, rows);
+    let rows = fitted(low, along.rows);
+    let notes = along.notes;
+    if notes.len() != low.blocks.len() {
+        notes = [];
+        for _ in low.blocks {
+            notes.push([]);
+        }
+    }
     let blocks: Vec<Option<Markers>> = Vec::with_capacity(low.blocks.len());
     for i in 0..low.blocks.len() {
-        blocks.push(Option::Some(bounds_of(low.blocks[i].params.len(), rows[i])));
+        blocks.push(Option::Some(bounds_of(low.blocks[i], rows[i], notes[i])));
     }
     let offsets: Vec<int> = [];
+    let points = new GraphMarkers(blocks, []);
     let code = emit_mapped_mode(
         m,
         t,
@@ -214,13 +247,14 @@ fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked,
         types,
         how.saves,
         Option::Some(how.unshared),
-        Option::Some(new GraphMarkers(blocks, [])),
+        Option::Some(points),
         offsets,
         false,
     )?;
     let marks: Vec<(int, int)> = [];
     for i in 0..blocks.len() {
         if let Option::Some(points) = blocks[i] {
+            // There are more for the notes.
             for k in 0..points.ranges.len() {
                 let (pc, _) = points.ranges[k];
                 let (id, _) = points.bounds[k];
@@ -260,17 +294,198 @@ fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked,
             } else {
                 -1
             },
+            homes_of(spec, low, types, points, notes, offsets, code.bytes.len()),
         ),
     );
 }
 
-/// A marker before each operation of a block with `params` that is at another place than
-/// the one before it.
-fn bounds_of(int params, Vec<int> row) -> Markers {
-    let bounds: Vec<(int, int)> = [];
+/// Where the words are that `notes` say something of.
+fn homes_of(
+    TargetSpec spec,
+    Graph g,
+    Vec<Vec<Width>> types,
+    GraphMarkers points,
+    Vec<Vec<Note>> notes,
+    Vec<int> offsets,
+    int size,
+) -> Vec<Home> {
+    let out: Vec<Home> = [];
+    // The least an instruction has.
+    let step = if spec.isa() == Isa::X86_64 {
+        1
+    } else {
+        4
+    };
+    let words = 0;
+    for all in notes {
+        for x in all {
+            if x.word >= words {
+                words = x.word + 1;
+            }
+        }
+    }
+    if words == 0 {
+        return out;
+    }
+    let target = match graph_profile(spec, g) {
+        Result::Ok(p) => p,
+        Result::Err(_) => {
+            return out;
+        },
+    };
+    for i in 0..g.blocks.len() {
+        if notes[i].len() == 0 || points.blocks[i].is_none() {
+            continue;
+        }
+        let marks = points.blocks[i] ?? panic "a block without markers";
+        let b = g.blocks[i];
+        let plan = points.plans[i];
+        let last = live_until(b.params.len(), b.nodes, exit_inputs(b.exit));
+        let now: Vec<Value> = Vec::with_capacity(words);
+        // What a word becomes at the next instruction, as what makes it has its code here.
+        let then: Vec<Option<Value>> = Vec::with_capacity(words);
+        for _ in 0..words {
+            now.push(Value::Gone);
+            then.push(Option::None);
+        }
+        let next = 0;
+        let frame = 0;
+        // The first operation that has its code from here on. Those after it up to the one
+        // of the marker are a part of it, or have no code.
+        let first = -1;
+        for k in 0..marks.ranges.len() {
+            let (id, _) = marks.bounds[k];
+            let (start, _) = marks.ranges[k];
+            let end = if k + 1 < marks.ranges.len() {
+                marks.ranges[k + 1][0]
+            } else if i + 1 < offsets.len() {
+                offsets[i + 1]
+            } else {
+                size
+            };
+            if first < 0 {
+                first = id;
+                for word in 0..words {
+                    if let Option::Some(value) = then[word] {
+                        now[word] = value;
+                        then[word] = Option::None;
+                    }
+                }
+            }
+            while next < notes[i].len() && notes[i][next].at <= id {
+                let x = notes[i][next];
+                let made = match x.value {
+                    Value::In(v) => v < first,
+                    default => true,
+                };
+                if made {
+                    now[x.word] = x.value;
+                    then[x.word] = Option::None;
+                } else {
+                    then[x.word] = Option::Some(x.value);
+                }
+                next += 1;
+            }
+            let calls: Vec<CallFrame> = [];
+            while frame < marks.frames.len() && marks.frames[frame].statement <= k {
+                if marks.frames[frame].statement == k {
+                    calls.push(marks.frames[frame]);
+                }
+                frame += 1;
+            }
+            if end <= start {
+                continue;
+            }
+            let from = first;
+            first = -1;
+            for word in 0..words {
+                let v = match now[word] {
+                    Value::In(v) => v,
+                    Value::Number(n) => {
+                        out.push(new Home(word, start, end, Location::Constant(n)));
+                        -1
+                    },
+                    Value::Gone => -1,
+                };
+                if v < 0 || last[v] < from {
+                    continue;
+                }
+                let w = types[i][v];
+                if w != Width::F64 && w != Width::I64 && w != Width::I32 && w != Width::Bool {
+                    continue;
+                }
+                let kind = if w == Width::F64 {
+                    Scalar::F64
+                } else {
+                    Scalar::I64
+                };
+                let what = new Watch(v, "", kind);
+                let found = locate(target, b, plan, what);
+                if found.is_err() {
+                    // It is a part of what reads it.
+                    continue;
+                }
+                let home = found.unwrap_or(Location::Constant(0));
+                if last[v] <= id {
+                    // What reads it last may write there, so it is known up to that.
+                    out.push(new Home(word, start, start + step, home));
+                    continue;
+                }
+                let pc = start;
+                for f in calls {
+                    put(out, word, pc, f.allocated, home);
+                    put(
+                        out,
+                        word,
+                        f.allocated,
+                        f.saved,
+                        in_frame(target.stack, plan, what, home, f, false),
+                    );
+                    put(
+                        out,
+                        word,
+                        f.saved,
+                        f.released,
+                        in_frame(target.stack, plan, what, home, f, true),
+                    );
+                    pc = f.released;
+                }
+                put(out, word, pc, end, home);
+            }
+        }
+    }
+    return out;
+}
+
+fn put(Vec<Home> homes, int word, int from, int to, Location place) {
+    if from < to {
+        homes.push(new Home(word, from, to, place));
+    }
+}
+
+/// A marker before each operation of a block that is at another place than the one before
+/// it, and where something changes of what `notes` say.
+fn bounds_of(Block b, Vec<int> row, Vec<Note> notes) -> Markers {
+    let first = b.params.len();
+    let at: Vec<bool> = [];
     for k in 0..row.len() {
-        if k == 0 || row[k] != row[k - 1] {
-            bounds.push((params + k, SOURCE_ONLY));
+        at.push(k == 0 || row[k] != row[k - 1]);
+    }
+    if notes.len() > 0 {
+        let last = live_until(first, b.nodes, exit_inputs(b.exit));
+        for x in notes {
+            at[x.at - first] = true;
+            if let Value::In(v) = x.value {
+                if last[v] >= first && last[v] - first < at.len() {
+                    at[last[v] - first] = true;
+                }
+            }
+        }
+    }
+    let bounds: Vec<(int, int)> = [];
+    for k in 0..at.len() {
+        if at[k] {
+            bounds.push((first + k, SOURCE_ONLY));
         }
     }
     return new Markers(bounds, fn (Code _) => (), [], []);

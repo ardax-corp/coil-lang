@@ -15,6 +15,7 @@ use armature::ssa::scheduled_graph;
 use collections::map::HashMap;
 use link::locals::{Named, WORD};
 use mir::func::{Bind, Loc};
+use native::noted::Noted;
 
 shared class Trail {
     /// The places the function has.
@@ -41,11 +42,27 @@ shared class Trail {
     pub stops: Vec<int>,
     /// The place of its locals among those of the program, or -1.
     pub known: int,
+    /// What the locals of an optimized function are, which has no words for them.
+    pub noted: Option<Noted>,
 }
 
 impl Trail {
     pub static fn new() -> Trail {
-        return new Trail([], -1, [], [], [], 0, HashMap::new(), -1, false, HashMap::new(), [], -1);
+        return new Trail(
+            [],
+            -1,
+            [],
+            [],
+            [],
+            0,
+            HashMap::new(),
+            -1,
+            false,
+            HashMap::new(),
+            [],
+            -1,
+            Option::None,
+        );
     }
 
     /// One for a function whose locals have these names and values.
@@ -180,17 +197,4 @@ fn same(Loc a, Loc b) -> bool {
 
 fn bare(Edge e) -> Edge {
     return new Edge(e.target, []);
-}
-
-/// Whether `rows` has a number for each operation and each end of `g`.
-fn fits(Graph g, Vec<Vec<int>> rows) -> bool {
-    if rows.len() != g.blocks.len() {
-        return false;
-    }
-    for i in 0..rows.len() {
-        if rows[i].len() != g.blocks[i].nodes.len() + 1 {
-            return false;
-        }
-    }
-    return true;
 }

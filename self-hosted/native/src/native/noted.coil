@@ -1,0 +1,358 @@
+// Which values the locals of a function are, for the debug information of an optimized one:
+// its locals have no memory of their own there. `native::body` puts an operation in the
+// graph where a local gets a value. They come out of it again before anything is done with
+// it, as notes next to its blocks, so the code is the same with them as without.
+use armature::graph::Block;
+use armature::graph::Edge;
+use armature::graph::Exit;
+use armature::graph::Graph;
+use armature::graph::remap_exit;
+use armature::ir::Node;
+use armature::ir::Width;
+use armature::passes::remap_node;
+use conv::parse_int;
+use text::{Searchable, Text};
+
+/// What the function called has as its name that stands for a note, with a number behind it.
+const NOTE: string = "coil_noted_";
+
+/// The most places that `spread` looks at, blocks times words.
+const MOST: int = 200000;
+
+/// How often it looks at all blocks.
+const ROUNDS: int = 20;
+
+/// What a word of a local is.
+enum Value {
+    /// This value of the block.
+    In(int),
+    /// This number, also where it is in no register.
+    Number(int),
+    /// Something that is not known.
+    Gone,
+}
+
+/// Before operation `at` of a block, counted with what the block takes, word `word` of the
+/// locals becomes `value`. Those of a block are in the order of `at`.
+class Note {
+    pub at: int,
+    pub word: int,
+    pub value: Value,
+}
+
+/// What goes along with a graph: the places of its operations (`native::trail`), and the
+/// notes of each block, or none at all.
+class Along {
+    pub rows: Vec<Vec<int>>,
+    pub notes: Vec<Vec<Note>>,
+}
+
+impl Along {
+    pub static fn rows(Vec<Vec<int>> rows) -> Along {
+        return new Along(rows, []);
+    }
+}
+
+/// The notes to come, in the order of the numbers of their operations.
+shared class Noted {
+    of: Vec<(int, int, Value)>,
+}
+
+impl Noted {
+    pub static fn new() -> Noted {
+        return new Noted([]);
+    }
+
+    /// The operation that says that `word` is `value` from here on. `at` and `many` are for
+    /// who puts it elsewhere.
+    pub fn node(int word, Value value, int at) -> Node {
+        let args: Vec<int> = match value {
+            Value::In(v) => [v],
+            default => [],
+        };
+        self.of.push((word, at, value));
+        return Node::Direct(NOTE + (self.of.len() - 1).show(), args, Width::I64);
+    }
+
+    /// What `x` says, if it is one of those: the word, `at`, and the value as it is now.
+    pub fn read(Node x) -> Option<(int, int, Value)> {
+        if let Node::Direct(name, args, _) = x {
+            if !name.starts_with(NOTE) {
+                return Option::None;
+            }
+            let (word, at, value) = self.of[parse_int(
+                name.slice(NOTE.len(), name.len()).unwrap_or(""),
+            )
+                .unwrap_or(0)];
+            return Option::Some(
+                (
+                    word,
+                    at,
+                    if args.len() > 0 {
+                        Value::In(args[0])
+                    } else {
+                        value
+                    },
+                ),
+            );
+        }
+        return Option::None;
+    }
+
+    /// `g` without them, and its rows and notes.
+    pub fn taken(Graph g, Vec<Vec<int>> rows) -> (Graph, Along) {
+        if self.of.len() == 0 || !fits(g, rows) {
+            return (g, Along::rows(rows));
+        }
+        let blocks: Vec<Block> = Vec::with_capacity(g.blocks.len());
+        let left: Vec<Vec<int>> = Vec::with_capacity(rows.len());
+        let notes: Vec<Vec<Note>> = Vec::with_capacity(rows.len());
+        for i in 0..g.blocks.len() {
+            let b = g.blocks[i];
+            let here: Vec<Note> = [];
+            let ids: Vec<int> = Vec::with_capacity(b.params.len() + b.nodes.len());
+            for k in 0..b.params.len() {
+                ids.push(k);
+            }
+            let nodes: Vec<Node> = Vec::with_capacity(b.nodes.len());
+            let row: Vec<int> = Vec::with_capacity(b.nodes.len() + 1);
+            for k in 0..b.nodes.len() {
+                let next = b.params.len() + nodes.len();
+                if let Option::Some(one) = self.read(b.nodes[k]) {
+                    let (word, _, value) = one;
+                    // Nothing reads its result.
+                    ids.push(-1);
+                    if let Value::In(v) = value {
+                        value = settled(b.params.len(), nodes, ids[v]);
+                    }
+                    here.push(new Note(next, word, value));
+                    continue;
+                }
+                ids.push(next);
+                nodes.push(remap_node(b.nodes[k], ids));
+                row.push(rows[i][k]);
+            }
+            row.push(rows[i][b.nodes.len()]);
+            blocks
+                .push(
+                    if here.len() == 0 {
+                        b
+                    } else {
+                        new Block(b.params, nodes, remap_exit(b.exit, ids))
+                    },
+                );
+            left.push(row);
+            notes.push(here);
+        }
+        let clean = new Graph(blocks, g.result);
+        return (clean, new Along(left, spread(clean, notes)));
+    }
+}
+
+/// What value `v` of a block with these is.
+fn settled(int params, Vec<Node> nodes, int v) -> Value {
+    if v < 0 {
+        return Value::Gone;
+    }
+    if v >= params {
+        if let Node::Const(Width::I64, n) = nodes[v - params] {
+            return Value::Number(n);
+        }
+    }
+    return Value::In(v);
+}
+
+/// What is known of a word at one place: `seen` once something is, then the number that it
+/// is, or else the values of the block that are all the same as it.
+readonly class Known {
+    pub seen: bool,
+    pub number: Option<int>,
+    pub values: Vec<int>,
+}
+
+/// `notes` with one at the start of each block for what the words are there. A block takes
+/// what it and those after it still need, so a word is one of these or not known.
+fn spread(Graph g, Vec<Vec<Note>> notes) -> Vec<Vec<Note>> {
+    let n = g.blocks.len();
+    let words = 0;
+    for all in notes {
+        for x in all {
+            if x.word >= words {
+                words = x.word + 1;
+            }
+        }
+    }
+    if n < 2 || words == 0 || n * words > MOST {
+        return notes;
+    }
+    let froms: Vec<Vec<(int, Edge)>> = [];
+    for _ in 0..n {
+        froms.push([]);
+    }
+    for i in 0..n {
+        for e in edges(g.blocks[i].exit) {
+            froms[e.target].push((i, e));
+        }
+    }
+    let empty = new Known(false, Option::None, []);
+    let starts: Vec<Known> = Vec::with_capacity(n * words);
+    let ends: Vec<Known> = Vec::with_capacity(n * words);
+    for i in 0..n {
+        for _ in 0..words {
+            starts.push(new Known(i == 0, Option::None, []));
+            ends.push(empty);
+        }
+        finish(starts, ends, notes[i], i * words, words);
+    }
+    let again = true;
+    let round = 0;
+    while again {
+        round += 1;
+        if round > ROUNDS {
+            return notes;
+        }
+        again = false;
+        for i in 1..n {
+            let changed = false;
+            for w in 0..words {
+                let now = met(g, froms[i], ends, words, w);
+                if now != starts[i * words + w] {
+                    starts[i * words + w] = now;
+                    changed = true;
+                }
+            }
+            if changed {
+                finish(starts, ends, notes[i], i * words, words);
+                again = true;
+            }
+        }
+    }
+    let out: Vec<Vec<Note>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let at = g.blocks[i].params.len();
+        let all: Vec<Note> = [];
+        for w in 0..words {
+            let k = starts[i * words + w];
+            if let Option::Some(number) = k.number {
+                all.push(new Note(at, w, Value::Number(number)));
+            } else if k.values.len() > 0 {
+                all.push(new Note(at, w, Value::In(k.values[0])));
+            }
+        }
+        for x in notes[i] {
+            all.push(x);
+        }
+        out.push(all);
+    }
+    return out;
+}
+
+/// Writes what the words are at the end of the block whose first is at `first`.
+fn finish(Vec<Known> starts, Vec<Known> ends, Vec<Note> notes, int first, int words) {
+    for w in 0..words {
+        ends[first + w] = starts[first + w];
+    }
+    for x in notes {
+        ends[first + x.word] = match x.value {
+            Value::In(v) => new Known(true, Option::None, [v]),
+            Value::Number(n) => new Known(true, Option::Some(n), []),
+            Value::Gone => new Known(true, Option::None, []),
+        };
+    }
+}
+
+/// What word `w` is where all of `froms` come together.
+fn met(Graph g, Vec<(int, Edge)> froms, Vec<Known> ends, int words, int w) -> Known {
+    let out = new Known(false, Option::None, []);
+    for (from, e) in froms {
+        let there = ends[from * words + w];
+        if !there.seen {
+            continue;
+        }
+        let b = g.blocks[from];
+        let same: Vec<int> = [];
+        for j in 0..e.args.len() {
+            if out.seen && !has(out.values, j) {
+                continue;
+            }
+            if is(b, e.args[j], there) {
+                same.push(j);
+            }
+        }
+        out = new Known(
+            true,
+            if !out.seen || out.number == there.number {
+                there.number
+            } else {
+                Option::None
+            },
+            same,
+        );
+    }
+    return out;
+}
+
+fn is(Block b, int v, Known k) -> bool {
+    if let Option::Some(n) = k.number {
+        return settled(b.params.len(), b.nodes, v) == Value::Number(n);
+    }
+    return has(k.values, v);
+}
+
+fn has(readonly Vec<int> all, int v) -> bool {
+    for x in all {
+        if x == v {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn edges(Exit exit) -> Vec<Edge> {
+    return match exit {
+        Exit::Jump(e) => [e],
+        Exit::Branch(_, yes, no) => [yes, no],
+        default => [],
+    };
+}
+
+/// The notes of a block whose values have the numbers `ids` now, -1 for those that are
+/// gone, and where each place of the block is in `places`.
+fn moved(Vec<Note> notes, Vec<int> ids, Vec<int> places) -> Vec<Note> {
+    let out: Vec<Note> = [];
+    for x in notes {
+        let value = match x.value {
+            Value::In(v) => if ids[v] < 0 {
+                Value::Gone
+            } else {
+                Value::In(ids[v])
+            },
+            default => x.value,
+        };
+        let at = places[x.at];
+        if let Value::In(v) = value {
+            if at <= v {
+                at = v + 1;
+            }
+        }
+        // A word is what the last note says, wherever the values went.
+        if out.len() > 0 && at < out[out.len() - 1].at {
+            at = out[out.len() - 1].at;
+        }
+        out.push(new Note(at, x.word, value));
+    }
+    return out;
+}
+
+/// Whether `rows` has a number for each operation and each end of `g`.
+fn fits(Graph g, Vec<Vec<int>> rows) -> bool {
+    if rows.len() != g.blocks.len() {
+        return false;
+    }
+    for i in 0..rows.len() {
+        if rows[i].len() != g.blocks[i].nodes.len() + 1 {
+            return false;
+        }
+    }
+    return true;
+}

@@ -69,6 +69,40 @@ impl Described {
         };
     }
 
+    /// The words of local `name`, as `pair._0` and `pair._1`, each with its type and which
+    /// word it is.
+    pub fn parts_of(string name, Ty ty, int words) -> Vec<(string, Scalar, int)> {
+        let out: Vec<(string, Scalar, int)> = [];
+        self.add_parts(out, name, self.local(ty, words), words, 0);
+        return out;
+    }
+
+    fn add_parts(Vec<(string, Scalar, int)> out, string name, Scalar kind, int words, int at) {
+        if words == 1 {
+            out.push((name, kind, at));
+            return;
+        }
+        if let Scalar::Type(i) = kind {
+            if let Type::Record(_, size, fields) = self.types[i] {
+                for k in 0..fields.len() {
+                    let f = fields[k];
+                    let end = if k + 1 < fields.len() {
+                        fields[k + 1].offset
+                    } else {
+                        size
+                    };
+                    self.add_parts(
+                        out,
+                        name + "." + f.name,
+                        f.kind,
+                        (end - f.offset) / 8,
+                        at + f.offset / 8,
+                    );
+                }
+            }
+        }
+    }
+
     /// Type `text`, which `make` makes if it is not there yet. In itself it has a number
     /// already.
     fn made(string text, fn() -> Type make) -> Scalar {

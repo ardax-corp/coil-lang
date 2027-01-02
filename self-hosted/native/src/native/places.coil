@@ -1,10 +1,12 @@
-// Carries the places of operations (`native::trail`) through the passes on a graph. A pass
-// knows nothing of them, so what it did is found from what it was given and what it gave:
-// each way of changing a graph (`Moves`) has one way to find it. Where an operation cannot
-// be told it gets the place of the one before it.
+// Carries the places of operations (`native::trail`) and the notes of locals
+// (`native::noted`) through the passes on a graph. A pass knows nothing of them, so what it
+// did is found from what it was given and what it gave: each way of changing a graph
+// (`Moves`) has one way to find it. Where an operation cannot be told it gets the place of
+// the one before it, and a local whose value cannot is not known from there on.
 use armature::division::literal_divisor;
 use armature::division::lower;
 use armature::graph::Block;
+use armature::graph::Edge;
 use armature::graph::Exit;
 use armature::graph::Graph;
 use armature::graph::exit_inputs;
@@ -15,7 +17,8 @@ use armature::ir::fixed_inputs;
 use armature::ir::is_division;
 use armature::ir::variable_inputs;
 use armature::passes::remap_node;
-use native::trail::fits;
+use armature::places::Places;
+use native::noted::{Along, fits, Note, Noted, Value, edges, moved};
 
 /// How far to look for what became of an operation.
 const FAR: int = 200;
@@ -24,12 +27,14 @@ const FAR: int = 200;
 enum Moves {
     /// All stay where they are.
     Still,
+    /// The same, but it changes what blocks take.
+    Takes,
     /// It joins, drops and orders whole blocks.
     Blocks,
     /// It puts operations at the ends of blocks, and blocks at the end of the function.
     Adds,
-    /// It takes some away.
-    Drops,
+    /// It takes some away, and says which if it is asked so.
+    Drops(fn(Graph, Option<Places>) -> Graph),
     /// It takes some away in blocks that it then orders.
     DropsAndBlocks(fn(Graph) -> Vec<int>),
     /// It puts those of a block in another order.
@@ -40,34 +45,59 @@ enum Moves {
     Divides,
 }
 
-/// What `pass` makes of `g`, and the rows of that from `rows`, those of `g`.
-fn followed(
-    Graph g,
-    Vec<Vec<int>> rows,
-    Graph -> Graph pass,
-    Moves moves,
-) -> (Graph, Vec<Vec<int>>) {
+/// What `pass` makes of `g`, and what goes along with that from `along`, which goes with `g`.
+fn followed(Graph g, Along along, Graph -> Graph pass, Moves moves) -> (Graph, Along) {
     // A pass may write to the graph that it is given.
     let made = pass(copied(g));
+    let rows = along.rows;
+    let notes = along.notes;
     let out = match moves {
-        Moves::Still => rows,
-        Moves::Blocks => read_back(pass(drawn(g, rows))),
-        Moves::Adds => added(g, made, rows),
+        Moves::Still => along,
+        Moves::Takes => new Along(rows, kept(g, made, notes)),
+        Moves::Blocks => {
+            let noted = Noted::new();
+            read_back(pass(drawn(g, along, noted)), made, noted)
+        },
+        Moves::Adds => new Along(added(g, made, rows), notes),
         Moves::DropsAndBlocks(order) => {
-            let ordered: Vec<Vec<int>> = [];
+            let ordered = new Along([], []);
             let from: Vec<Block> = [];
+            let to: Vec<int> = [];
+            for _ in g.blocks {
+                to.push(0);
+            }
             for i in order(g) {
+                to[i] = from.len();
                 from.push(g.blocks[i]);
-                ordered.push(rows[i]);
+                ordered.rows.push(rows[i]);
+                if notes.len() > 0 {
+                    ordered.notes.push(notes[i]);
+                }
+            }
+            for k in 0..from.len() {
+                from[k].exit = sent(from[k].exit, to);
             }
             matched(new Graph(from, g.result), made, ordered, false)
         },
-        Moves::Drops => matched(g, made, rows, false),
-        Moves::Turns => matched(g, made, rows, true),
-        Moves::Scales => grown(g, made, rows, scaled_size),
-        Moves::Divides => grown(g, made, rows, divided_size),
+        Moves::Drops(tell) => dropped(g, made, along, tell),
+        Moves::Turns => matched(g, made, along, true),
+        Moves::Scales => grown(g, made, along, scaled_size),
+        Moves::Divides => grown(g, made, along, divided_size),
     };
-    return (made, fitted(made, out));
+    return (made, new Along(fitted(made, out.rows), out.notes));
+}
+
+/// `exit` where block `i` is `to[i]`.
+fn sent(Exit exit, Vec<int> to) -> Exit {
+    return match exit {
+        Exit::Jump(e) => Exit::Jump(new Edge(to[e.target], e.args)),
+        Exit::Branch(c, yes, no) => Exit::Branch(
+            c,
+            new Edge(to[yes.target], yes.args),
+            new Edge(to[no.target], no.args),
+        ),
+        default => exit,
+    };
 }
 
 fn copied(Graph g) -> Graph {
@@ -104,45 +134,81 @@ fn fitted(Graph g, Vec<Vec<int>> rows) -> Vec<Vec<int>> {
 }
 
 /// The graph `g` with the place of each operation as a number in its stead, and that of the
-/// end of a block as a condition behind them. A block that only goes on to another says
-/// nothing of its end: a pass may look for blocks without operations.
-fn drawn(Graph g, Vec<Vec<int>> rows) -> Graph {
+/// end of a block as a condition behind them, and then its notes. A block that only goes on
+/// to another says nothing of its end: a pass may look for blocks without operations.
+fn drawn(Graph g, Along along, Noted noted) -> Graph {
     let blocks: Vec<Block> = Vec::with_capacity(g.blocks.len());
     for i in 0..g.blocks.len() {
         let b = g.blocks[i];
+        let row = along.rows[i];
         let nodes: Vec<Node> = Vec::with_capacity(b.nodes.len() + 1);
         for k in 0..b.nodes.len() {
-            nodes.push(Node::Const(Width::I64, rows[i][k]));
+            nodes.push(Node::Const(Width::I64, row[k]));
         }
         let goes_on = match b.exit {
             Exit::Jump(_) => true,
             default => false,
         };
         if !goes_on || nodes.len() > 0 {
-            nodes.push(Node::Const(Width::Bool, rows[i][b.nodes.len()]));
+            nodes.push(Node::Const(Width::Bool, row[b.nodes.len()]));
+            if i < along.notes.len() {
+                for x in along.notes[i] {
+                    // Counted from the end, because another block may come to be before it.
+                    nodes.push(noted.node(x.word, x.value, b.params.len() + b.nodes.len() - x.at));
+                }
+            }
         }
         blocks.push(new Block(b.params, nodes, b.exit));
     }
     return new Graph(blocks, g.result);
 }
 
-/// The rows of a graph that `drawn` made and a pass changed.
-fn read_back(Graph g) -> Vec<Vec<int>> {
-    let out: Vec<Vec<int>> = Vec::with_capacity(g.blocks.len());
-    for b in g.blocks {
+/// What goes along with `made`, from the graph `g` that `drawn` made and the same pass
+/// changed.
+fn read_back(Graph g, Graph made, Noted noted) -> Along {
+    let out = new Along(Vec::with_capacity(g.blocks.len()), []);
+    for i in 0..g.blocks.len() {
+        let b = g.blocks[i];
         let row: Vec<int> = Vec::with_capacity(b.nodes.len());
+        let notes: Vec<Note> = [];
+        // The numbers of the values of `made`.
+        let ids: Vec<int> = Vec::with_capacity(b.params.len() + b.nodes.len());
+        for k in 0..b.params.len() {
+            ids.push(k);
+        }
         let end = -1;
         for x in b.nodes {
             if let Node::Const(w, place) = x {
                 if w == Width::Bool {
                     end = place;
                 } else {
+                    ids.push(b.params.len() + row.len());
                     row.push(place);
+                    continue;
                 }
+            } else if let Option::Some(one) = noted.read(x) {
+                let (word, back, value) = one;
+                if let Value::In(v) = value {
+                    value = if ids[v] < 0 {
+                        Value::Gone
+                    } else {
+                        Value::In(ids[v])
+                    };
+                }
+                notes.push(new Note(b.params.len() + row.len() - back, word, value));
             }
+            ids.push(-1);
         }
+        let right = i < made.blocks.len() &&
+                    made.blocks[i].nodes.len() == row.len() &&
+                    made.blocks[i].params.len() == b.params.len();
+        out.notes.push(if right {
+            notes
+        } else {
+            []
+        });
         row.push(end);
-        out.push(row);
+        out.rows.push(row);
     }
     return out;
 }
@@ -186,23 +252,200 @@ fn added(Graph g, Graph made, Vec<Vec<int>> rows) -> Vec<Vec<int>> {
 
 /// Finds each operation of `made` in the same block of `g`: the next one that is the same,
 /// or with `anywhere` the first that is not found yet.
-fn matched(Graph g, Graph made, Vec<Vec<int>> rows, bool anywhere) -> Vec<Vec<int>> {
-    let out: Vec<Vec<int>> = Vec::with_capacity(made.blocks.len());
+fn matched(Graph g, Graph made, Along along, bool anywhere) -> Along {
+    let rows: Vec<Vec<int>> = Vec::with_capacity(made.blocks.len());
+    let ids: Vec<Vec<int>> = [];
     for i in 0..made.blocks.len() {
-        out.push(
-            if i >= g.blocks.len() {
-                Vec::new()
-            } else if made.blocks[i].nodes.len() == g.blocks[i].nodes.len() && !anywhere {
-                rows[i]
-            } else {
-                match_block(g.blocks[i], made.blocks[i], rows[i], anywhere)
-            },
-        );
+        if i >= g.blocks.len() {
+            rows.push([]);
+            continue;
+        }
+        let old = g.blocks[i];
+        let now = made.blocks[i];
+        if now.nodes.len() == old.nodes.len() && now.params.len() == old.params.len() && !anywhere {
+            rows.push(along.rows[i]);
+            ids.push(up_to(old.params.len() + old.nodes.len()));
+            continue;
+        }
+        let (row, to) = match_block(old, now, along.rows[i], anywhere);
+        rows.push(row);
+        ids.push(to);
+    }
+    return new Along(rows, carried(g, made, along.notes, ids));
+}
+
+/// What `made` is of `g`, by what the pass `tell` says of the operations.
+fn dropped(Graph g, Graph made, Along along, fn(Graph, Option<Places>) -> Graph tell) -> Along {
+    let numbers: Vec<Vec<int>> = Vec::with_capacity(g.blocks.len());
+    for b in g.blocks {
+        numbers.push(up_to(b.nodes.len() + 1));
+    }
+    let map = new Places(numbers);
+    let _ = tell(copied(g), Option::Some(map));
+    if !fits(made, map.rows) || made.blocks.len() != g.blocks.len() {
+        return new Along([], []);
+    }
+    let rows: Vec<Vec<int>> = Vec::with_capacity(g.blocks.len());
+    let all: Vec<Vec<int>> = [];
+    for i in 0..g.blocks.len() {
+        let old = g.blocks[i];
+        let now = made.blocks[i];
+        let first = old.params.len();
+        let ids: Vec<int> = [];
+        for k in 0..first + old.nodes.len() {
+            ids.push(
+                if k < first && now.params.len() == first {
+                    k
+                } else {
+                    -1
+                },
+            );
+        }
+        let row: Vec<int> = Vec::with_capacity(now.nodes.len() + 1);
+        for j in 0..now.nodes.len() + 1 {
+            let k = map.rows[i][j];
+            row.push(along.rows[i][k]);
+            if j < now.nodes.len() && k < old.nodes.len() {
+                ids[first + k] = now.params.len() + j;
+            }
+        }
+        // What is gone is what its readers read now.
+        for k in 0..old.nodes.len() {
+            let j = ids[first + k] - now.params.len();
+            if j >= 0 {
+                learn(ids, inputs(old.nodes[k]), inputs(now.nodes[j]));
+            }
+        }
+        learn(ids, exit_reads(old.exit), exit_reads(now.exit));
+        rows.push(row);
+        all.push(ids);
+    }
+    return new Along(rows, carried(g, made, along.notes, all));
+}
+
+/// The numbers from 0 on, `n` of them.
+fn up_to(int n) -> Vec<int> {
+    let out: Vec<int> = Vec::with_capacity(n);
+    for k in 0..n {
+        out.push(k);
     }
     return out;
 }
 
-fn match_block(Block old, Block made, Vec<int> row, bool anywhere) -> Vec<int> {
+/// The notes of `g` for `made`, in whose blocks each value has the number in `ids`, or -1
+/// where that is not known. What only goes through a block is known by where it goes.
+fn carried(Graph g, Graph made, Vec<Vec<Note>> notes, Vec<Vec<int>> ids) -> Vec<Vec<Note>> {
+    if notes.len() == 0 || ids.len() < g.blocks.len() {
+        return [];
+    }
+    let again = true;
+    while again {
+        again = false;
+        let i = g.blocks.len();
+        while i > 0 {
+            i -= 1;
+            let from = edges(g.blocks[i].exit);
+            let to = edges(made.blocks[i].exit);
+            if from.len() != to.len() {
+                continue;
+            }
+            for k in 0..from.len() {
+                if from[k].target != to[k].target {
+                    continue;
+                }
+                for j in 0..from[k].args.len() {
+                    let there = ids[from[k].target][j];
+                    let v = from[k].args[j];
+                    if there >= 0 && there < to[k].args.len() && ids[i][v] < 0 {
+                        ids[i][v] = to[k].args[there];
+                        again = true;
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<Vec<Note>> = Vec::with_capacity(notes.len());
+    for i in 0..g.blocks.len() {
+        let b = g.blocks[i];
+        // What was behind an operation still is.
+        let places: Vec<int> = Vec::with_capacity(ids[i].len() + 1);
+        let next = made.blocks[i].params.len();
+        for k in 0..ids[i].len() + 1 {
+            if k > b.params.len() && ids[i][k - 1] >= 0 {
+                next = ids[i][k - 1] + 1;
+            }
+            places.push(next);
+        }
+        out.push(moved(notes[i], ids[i], places));
+    }
+    return out;
+}
+
+/// The notes of `g` for `made`, where only what blocks take is another list.
+fn kept(Graph g, Graph made, Vec<Vec<Note>> notes) -> Vec<Vec<Note>> {
+    if notes.len() == 0 {
+        return [];
+    }
+    let all: Vec<Vec<int>> = [];
+    for i in 0..g.blocks.len() {
+        let old = g.blocks[i];
+        let now = made.blocks[i];
+        if now.nodes.len() != old.nodes.len() {
+            return [];
+        }
+        let first = old.params.len();
+        let ids: Vec<int> = [];
+        for k in 0..first + old.nodes.len() {
+            ids.push(
+                if k < first {
+                    -1
+                } else {
+                    now.params.len() + k - first
+                },
+            );
+        }
+        for k in 0..old.nodes.len() {
+            learn(ids, inputs(old.nodes[k]), inputs(now.nodes[k]));
+        }
+        learn(ids, exit_reads(old.exit), exit_reads(now.exit));
+        if now.params.len() == first {
+            // If all that is known stays, the rest does too.
+            let still = true;
+            for k in 0..first {
+                still = still && (ids[k] < 0 || ids[k] == k) && now.params[k] == old.params[k];
+            }
+            if still && old.exit == now.exit {
+                ids = up_to(ids.len());
+            }
+        }
+        all.push(ids);
+    }
+    return carried(g, made, notes, all);
+}
+
+/// What read `old` reads `now`.
+fn learn(Vec<int> ids, Vec<int> old, Vec<int> now) {
+    if old.len() != now.len() {
+        return;
+    }
+    for i in 0..old.len() {
+        if old[i] >= 0 && ids[old[i]] < 0 {
+            ids[old[i]] = now[i];
+        }
+    }
+}
+
+/// What the end of a block reads but for what it hands on.
+fn exit_reads(Exit exit) -> Vec<int> {
+    return match exit {
+        Exit::Jump(_) => [],
+        Exit::Branch(c, _, _) => [c],
+        default => exit_inputs(exit),
+    };
+}
+
+/// The row of `made`, and the number there of each value of `old`.
+fn match_block(Block old, Block made, Vec<int> row, bool anywhere) -> (Vec<int>, Vec<int>) {
     let first = old.params.len();
     let n = old.nodes.len();
     // The number in `made` of each value of `old`, -1 where it is not known.
@@ -272,7 +515,8 @@ fn match_block(Block old, Block made, Vec<int> row, bool anywhere) -> Vec<int> {
         out.push(row[k]);
     }
     out.push(row[n]);
-    return out;
+    learn(ids, exit_reads(old.exit), exit_reads(made.exit));
+    return (out, ids);
 }
 
 /// What an operation reads, -1 where there is nothing.
@@ -308,18 +552,17 @@ fn agree(Vec<int> old, Vec<int> made, Vec<int> ids) -> bool {
 
 /// The rows where each operation became as many as `size` says, given its block, the
 /// position of the operation in it, and the operation where its first one would be.
-fn grown(
-    Graph g,
-    Graph made,
-    Vec<Vec<int>> rows,
-    fn(Block, int, Option<Node>) -> int size,
-) -> Vec<Vec<int>> {
+fn grown(Graph g, Graph made, Along along, fn(Block, int, Option<Node>) -> int size) -> Along {
+    let rows = along.rows;
     let out: Vec<Vec<int>> = Vec::with_capacity(rows.len());
+    let all: Vec<Vec<int>> = [];
     for i in 0..rows.len() {
         let b = g.blocks[i];
         let now = made.blocks[i].nodes;
+        let ids = up_to(b.params.len());
         if now.len() == b.nodes.len() {
             out.push(rows[i]);
+            all.push(up_to(b.params.len() + b.nodes.len()));
             continue;
         }
         let row: Vec<int> = Vec::with_capacity(now.len() + 1);
@@ -329,14 +572,24 @@ fn grown(
             } else {
                 Option::None
             };
-            for _ in 0..size(b, k, there) {
+            let n = size(b, k, there);
+            for _ in 0..n {
                 row.push(rows[i][k]);
             }
+            // The last one is its result.
+            ids.push(
+                if n == 0 {
+                    -1
+                } else {
+                    b.params.len() + row.len() - 1
+                },
+            );
         }
         row.push(rows[i][b.nodes.len()]);
         out.push(row);
+        all.push(ids);
     }
-    return out;
+    return new Along(out, carried(g, made, along.notes, all));
 }
 
 /// `native::shapes::scaled` makes a number and a shift of some products.
