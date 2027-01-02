@@ -313,7 +313,6 @@ class Walk {
     out: Vec<Inst>,
     block: int,
     pub changed: bool,
-    pure: Vec<bool>,
     /// How much was done so far that is more than to compute a value, and
     /// that number at each addition.
     done: int,
@@ -327,15 +326,10 @@ fn simplify(Func f, World world) -> bool {
     let shape = Shape::of(f);
     let made: Vec<Op> = [];
     let known: Vec<Known> = [];
-    let pure: Vec<bool> = [];
     let nothing = Op::Const { value: Const::I64(0) };
     for _ in f.types {
         made.push(nothing);
         known.push(Known::Nothing);
-        pure.push(false);
-    }
-    for v in f.sets.pure_calls {
-        pure[v] = true;
     }
     let memory: Vec<Memory> = [];
     let changes: Vec<int> = [];
@@ -370,7 +364,6 @@ fn simplify(Func f, World world) -> bool {
         [],
         0,
         false,
-        pure,
         0,
         HashMap::new(),
         [],
@@ -1228,28 +1221,28 @@ impl Walk {
                 more: _,
                 target,
                 args,
-            } => if !self.pure[dest] || hi.is_some() {
+            } => if hi.is_some() || !self.holds_number(dest) {
+                // An object would have one owner more.
                 []
-            } else if self.numbers(args) && args.len() <= 3 {
-                [CALL + target, word(args, 0), word(args, 1), word(args, 2)]
-            } else if args.len() <= 2 {
-                // It may look into its objects.
-                [CALL + target, word(args, 0), word(args, 1), -2 - m.latest()]
             } else {
-                []
+                match self.world.answer_of(target) {
+                    Option::None => [],
+                    Option::Some(read) => if read == 0 && args.len() <= 3 {
+                        [CALL + target, word(args, 0), word(args, 1), word(args, 2)]
+                    } else if args.len() <= 2 {
+                        [CALL + target, word(args, 0), word(args, 1), -2 - m.latest()]
+                    } else {
+                        []
+                    },
+                }
             },
             default => [],
         };
     }
 
-    fn numbers(Vec<int> args) -> bool {
-        for a in args {
-            let t = self.f.ty(a);
-            if t != Ty::I64 && t != Ty::F64 && t != Ty::Bool {
-                return false;
-            }
-        }
-        return true;
+    fn holds_number(int v) -> bool {
+        let t = self.f.ty(v);
+        return t == Ty::I64 || t == Ty::F64 || t == Ty::Bool;
     }
 
     /// What `op`, which may write memory, leaves of what is known.
@@ -1491,7 +1484,6 @@ impl Walk {
                             self.made.push(made);
                             self.known.push(Known::Int(z));
                             self.natural.push(z >= 0);
-                            self.pure.push(false);
                             self.out.push(new Inst(c, made));
                             if self.added.get(lhs).unwrap_or(-1) == self.done {
                                 self.covered.push(lhs);

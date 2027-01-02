@@ -902,6 +902,139 @@ test("a loop does not repeat what stays the same") {
     assert!(runs[1].steps < runs[0].steps - 150, func_text(f));
 }
 
+/// A function that adds the numbers up to its first argument, and word 1 of its second one if
+/// `reads`, in a loop that calls no other. With `keeps` it holds the sum in an array of its own.
+fn summed(bool reads, bool keeps) -> Func {
+    let more = if reads {
+        "load v1 1"
+    } else {
+        "const 3"
+    };
+    return func(
+        "summed",
+        [Ty::I64, Ty::HeapRef],
+        "
+        bb0
+        v2 i64 = const 0
+        v3 i64 = const 1
+        v4 heapref = array v2 v2
+        v5 bool = inc v4
+        jump bb1
+        bb1
+        v6 i64 = phi 0:v2 2:v11
+        v7 i64 = phi 0:v2 2:v10
+        v8 bool = lt v6 v0
+        br v8 bb2 bb3
+        bb2
+        v9 i64 = " +
+            more +
+            "
+        v10 i64 = add v7 v9
+        v11 i64 = add v6 v3
+        v12 i64 = " +
+            if keeps {
+                "set v4 v3 v10"
+            } else {
+                "add v2 v3"
+            } +
+            "
+        jump bb1
+        bb3
+        v13 i64 = elem v4 v3
+        v14 i64 = add v7 v13
+        v15 bool = dec v4
+        return v14",
+    );
+}
+
+/// Calls function 0 in each of `v0` turns with the same arguments. What is in the object it gives
+/// changes if `writes`.
+fn calls_it(bool writes) -> Func {
+    return func(
+        "main",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 0
+        v2 i64 = const 1
+        v3 heapref = tuple v2 v2
+        v4 bool = inc v3
+        jump bb1
+        bb1
+        v5 i64 = phi 0:v1 2:v12
+        v6 i64 = phi 0:v1 2:v10
+        v7 bool = lt v5 v0
+        br v7 bb2 bb3
+        bb2
+        v8 i64 = const 40
+        v9 i64 = call 0 v8 v3
+        v10 i64 = add v6 v9
+        v11 i64 = " +
+            if writes {
+                "store v3 v5 1"
+            } else {
+                "const 1"
+            } +
+            "
+        v12 i64 = add v5 v2
+        jump bb1
+        bb3
+        v13 bool = dec v3
+        return v6",
+    );
+}
+
+test("a call that only computes the same each time is made once") {
+    for reads in [false, true] {
+        for keeps in [false, true] {
+            let runs = both([summed(reads, keeps), calls_it(false)], [50]);
+            assert!(runs[1].steps < runs[0].steps / 20, func_text(summed(reads, keeps)));
+            // And not at all without a turn.
+            let none = both([summed(reads, keeps), calls_it(false)], [0]);
+            assert!(none[1].steps < 20, "no turn");
+        }
+    }
+}
+
+test("a call is made again where the loop changes what it reads") {
+    let other = both([summed(false, true), calls_it(true)], [50]);
+    assert!(other[1].steps < other[0].steps / 20, "it reads nothing that changes");
+    let same = both([summed(true, true), calls_it(true)], [50]);
+    assert!(same[1].steps > same[0].steps / 4, "it reads what changes");
+}
+
+test("a call that changes its argument is made each time") {
+    let f = func(
+        "f",
+        [Ty::I64, Ty::HeapRef],
+        "
+        bb0
+        v2 i64 = load v1 1
+        v3 i64 = add v2 v0
+        v4 i64 = store v1 v3 1
+        return v3",
+    );
+    // It is called, not copied: it calls itself.
+    let g = func(
+        "g",
+        [Ty::I64, Ty::HeapRef],
+        "
+        bb0
+        v2 i64 = const 1
+        v3 bool = lt v0 v2
+        br v3 bb1 bb2
+        bb1
+        v4 i64 = call 1 v0 v1
+        return v4
+        bb2
+        v5 i64 = sub v0 v2
+        v6 i64 = call 0 v5 v1
+        v7 i64 = add v6 v2
+        return v7",
+    );
+    let _ = both([g, f, calls_it(false)], [9]);
+}
+
 test("an object that stays is its words") {
     // A pair that a loop changes.
     let f = func(
