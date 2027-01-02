@@ -1,0 +1,14 @@
+use io::sync::println;
+use string::format;
+
+static let calls: int = 0;
+
+fn run(int argc) -> int {
+    calls = calls + 1;
+    let _ = println(format("entry %i", argc));
+    return calls;
+}
+
+extern fn SDL_main(int argc, ptr argv) -> int {
+    return run(argc);
+}

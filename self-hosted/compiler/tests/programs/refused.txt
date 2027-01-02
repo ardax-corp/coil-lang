@@ -1,0 +1,2255 @@
+== coil_debug_session__replace_function_breakpoints_empty_syncs_vm_so_continue_finishes_1 E0001
+empty fn replace must sync the runtime; reason={reason:?}
+== coil_debug_session__replace_function_breakpoints_replaces_fn_only_1 E0001
+line BP should survive fn replace, got {remaining:?}
+== coil_test_case_crash__a_crash_in_a_case_fails_that_case_1 E0410
+extern "c" {
+    fn strlen(int text) -> int;
+}
+
+test("it crashes") {
+    let _ = strlen(4096);
+}
+
+test("it runs") {}
+== coil_test_doc_tests__doc_tests_only_reads_files_without_compiling_them_1 E0111
+/// A stub.
+///
+/// ```
+/// let y = 1;
+/// ```
+fn stub() -> int {}
+== coil_test_file_paths__tree_6 E0102
+// @expected E0102
+fn main() {
+    let x: int = "s";
+}
+== coil_test_mutate_job__job_1 E0001
+fn f() -> int {
+    return 1:2;
+}
+== coil_test_runner__a_cell_list_applies_every_names_lines_1 E0102
+// @skip slow takes too long there
+test("no") {
+  let x: int = "s";
+}
+== coil_test_runner__a_cell_list_applies_every_names_lines_2 E0102
+// @skip gc counts frees
+test("no") {
+  let x: int = "s";
+}
+== coil_test_runner__a_cell_list_applies_every_names_lines_3 E0102
+// @xfail gc #1 broken there
+test("no") {
+  let x: int = "s";
+}
+== coil_test_runner__a_skip_line_keeps_a_file_out_of_its_cell_1 E0102
+// @skip slow #1 does not compile there
+test("no") {
+  let x: int = "s";
+}
+== coil_test_runner__run_test_suite_compile_fail_inversion_and_mixed_tree_1 E0102
+// @expected E0102 — a string is not an int.
+fn main() {
+  let x: int = "no";
+}
+== coil_test_runner__run_test_suite_compile_fail_inversion_and_mixed_tree_2 E0102
+// @expected E0209 — not what this file does.
+fn main() {
+  let x: int = "no";
+}
+== coil_test_runner__run_test_suite_fail_fast_stops_after_unexpected_compile_ok_1 E0102
+fn main() {
+  let x: int = "no";
+}
+== common_debug__resolve_lines_records_line_and_column_per_loc_1 E0001
+fn f() {
+  · x
+}
+== common_source_pos__line_index_matches_byte_to_position_1 E0001
+fn main() {
+    let s = "·✓";
+
+}
+end
+== compiler_attrs__noescape_attr_rejected_on_enum_1 E0119
+#[noescape] enum E { A } fn main() {}
+== compiler_attrs__noescape_attr_rejected_on_enum_2 E0001
+expected noescape-on-enum error, got: {:?}
+== compiler_codegen_lib__break_and_continue_outside_loop_emit_diagnostics_1 E0155
+fn main() { break; continue; }
+== compiler_codegen_lib__register_native_visible_to_emitter_1 E0101
+fn main() { native_print("hi"); }
+== compiler_compile_scaling__long_main_1 E0001
+fn main() {
+    let x = 1;
+    let s = "";
+== compiler_compile_scaling__shared_types_1 E0110 E0211
+fn f(E0 e, H h, R0 r, Vec<C0> cs) -> int { return match e { E0::Z => cs.len(), default => 2, }; }
+== compiler_cow_diagnostics__a_copy_used_after_the_write_does_not_warn_1 E0100
+fn main() {
+let f = fn () use (b) { b.n }; let _ = f();
+}
+== compiler_diagnostics__access_unknown_field_lists_known_fields_in_help_1 E0001
+fn main() {
+enum Point { Origin, Point { x: int, y: int } } let p = Point::Point { x: 1, y: 2 }; p.z;
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_10 E0102
+fn main() {
+let s: string = "1"; let y = s as bool;
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_13 E0102
+fn main() {
+let t = (1, 2); let y = t as float;
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_14 E0102
+fn main() {
+let n = 1; let y = n as string;
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_15 E0102
+fn main() {
+let n = 1; let y = n as int32;
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_16 E0110
+fn main() {
+let n = 1; let y = n as C;
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_17 E0102
+fn main() {
+let n = 1; let y = n as (int, int);
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_19 E0102
+fn main() {
+let n = 1; let y = n as [byte; 2];
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_2 E0102
+fn main() {
+let b = "a" as byte; let y = b as float;
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_3 E0102
+fn main() {
+let b = "a" as byte; let y = b as bool;
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_4 E0102
+fn main() {
+let f = 1.5; let y = f as byte;
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_5 E0102
+fn main() {
+let f = 1.5; let y = f as bool;
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_6 E0102
+fn main() {
+let t = true; let y = t as byte;
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_7 E0102
+fn main() {
+let t = true; let y = t as float;
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_8 E0102
+fn main() {
+let s: string = "1"; let y = s as int;
+}
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_9 E0102
+fn main() {
+let s: string = "1"; let y = s as float;
+}
+== compiler_diagnostics__constraint_messages_avoid_raw_tvar_ids_3 E0119
+class M { pub v: int }
+fn main() { let m = new M(1); let z = m.into(); }
+== compiler_diagnostics__constraint_messages_avoid_raw_tvar_ids_4 E0119
+fn apply_c<c: * -> Constraint, T: c>(T x) -> T { return x; }
+fn main() { let _ = apply_c(1); }
+== compiler_diagnostics__constructor_refinement_prints_as_its_enum_1 E0102
+enum Tree<T> { Leaf, Node(T, Tree<T>, Tree<T>) }
+fn main() { let t: Tree<int> = Tree::Node("a", Tree::Leaf, Tree::Leaf); }
+== compiler_diagnostics__constructor_refinement_prints_as_its_enum_2 E0102
+fn main() { let a: Option<Option<int>> = Option::Some(1); }
+== compiler_diagnostics__duplicate_overload_is_reported_once_per_declaration_1 E0121
+fn f(int x) -> int { return x; }
+fn f(int x) -> int { return x; }
+== compiler_diagnostics__operand_mismatch_does_not_cascade_into_unknown_operand_type_1 E0102
+fn main() { let v = Vec::new(); let x = v.pop(); let y = x + 1; }
+== compiler_diagnostics__operand_mismatch_does_not_cascade_into_unknown_operand_type_2 E0102
+fn main() { let b: byte = 65; let n = 32; let c = b - n; }
+== compiler_diagnostics__option_try_in_non_option_function_is_reported_once_with_payload_1 E0102
+fn f() -> Option<int> { return Some(1); }
+fn g() -> int { let x = f()?; return x; }
+fn main() { g(); }
+== compiler_diagnostics__orphan_instance_in_entry_file_names_the_file_and_the_foreign_argument_1 E0119
+class M {}
+impl Into<string> for M { fn into(M m) -> string { return "m"; } }
+== compiler_diagnostics__readonly_index_store_reports_only_the_readonly_violation_1 E0107
+fn main() { let v = readonly [1, 2, 3]; v[0] = 5; }
+== compiler_diagnostics__removed_string_trait_points_at_show_1 E0119
+class P { pub x: int }
+impl String for P { fn to_string(P p) -> string { return "p"; } }
+== compiler_diagnostics__removed_string_trait_points_at_show_2 E0101
+class P { pub x: int }
+fn main() { let _ = new P(1).to_string(); }
+== compiler_diagnostics__removed_string_trait_points_at_show_3 E0104
+enum C { R }
+fn main() { let _ = C::R.to_string(); }
+== compiler_diagnostics__scalar_enum_literal_mismatches_are_reported_once_1 E0102
+enum S { A = 1, B = 2 }
+fn main() { let s: S = 1; }
+== compiler_diagnostics__scalar_enum_literal_mismatches_are_reported_once_2 E0102
+enum S { A = 1, B = 2 }
+fn main() { let s = S::A; match s { 1 => {}, default => {} } }
+== compiler_diagnostics__type_mismatch_messages_avoid_raw_tvar_ids_1 E0102
+fn main() {
+  let p = (1, 2);
+  let q: (string, int) = p;
+}
+== compiler_hir_bounds__a_loop_that_appends_or_steps_down_stays_checked_1 E0119
+fn f(Vec<int> a) -> int { let s = 0; let i = 0; while i < a.len() { s = s + a[i]; a += [1]; i = i + 1; } return s; }
+== compiler_hir_cold__calling_a_diverging_function_diverges_1 E0111
+fn bail(string m) -> int { panic(m); }
+        fn wrap(int x) -> int { let m = x.show(); bail(m); }
+== compiler_hir_effects__a_broken_declaration_names_the_call_chain_1 E0413
+static let HITS: int = 0;
+fn bump() {
+    HITS = HITS + 1;
+}
+fn step(int x) -> int {
+    bump();
+    return x;
+}
+pure fn run(int x) -> int {
+    return step(x);
+}
+fn ok(int x) -> int uses {read, mutate} {
+    return step(x);
+}
+== compiler_hir_effects__an_extern_named_like_a_host_native_is_unknown_code_1 E0410
+extern "plugin" {
+    fn math_sin(float x) -> float;
+}
+fn wave(float x) -> float { return math_sin(x); }
+fn plain(float x) -> float { return x * 2.0; }
+== compiler_hir_effects__contract_checks_keep_a_function_pure_1 E0413
+static let HITS: int = 0;
+fn bump(int x) -> bool {
+    HITS = HITS + 1;
+    return x > 0;
+}
+fn half(int n) -> int
+    requires n >= 0
+    ensures result <= n
+{
+    return n / 2;
+}
+fn quarter(int n) -> int {
+    return half(half(n));
+}
+fn count(int n) -> int {
+    let i = 0;
+    while i < n
+        invariant i >= 0
+    {
+        i = i + 1;
+    }
+    return i;
+}
+fn strict(int n) -> int {
+    if n < 0 {
+        panic("negative");
+    }
+    return n;
+}
+fn noisy(int n) -> int
+    requires bump(n)
+{
+    return n;
+}
+== compiler_hir_effects__trait_declarations_bound_impls_and_calls_through_the_trait_1 E0413
+static let HITS: int = 0;
+trait Area<A> {
+    pure fn area(A self) -> int;
+}
+trait Plain<P> {
+    fn plain(P self) -> int;
+}
+class Sq {
+    pub side: int,
+}
+impl Area for Sq {
+    fn area(Sq self) -> int {
+        HITS = HITS + 1;
+        return self.side;
+    }
+}
+impl Plain for Sq {
+    fn plain(Sq self) -> int {
+        return 1;
+    }
+}
+fn total(Area a) -> int {
+    return a.area();
+}
+fn other(Plain p) -> int {
+    return p.plain();
+}
+== compiler_hir_par_loop_par__a_guard_ahead_of_the_loop_signs_a_capture_1 E0100
+fn main() {
+let w = (k & 7) + 1;
+}
+== compiler_hir_par_loop_par__a_guard_ahead_of_the_loop_signs_a_capture_2 E0100
+fn main() {
+let w = (k & 7) - 1;
+}
+== compiler_hir_par_loop_par__a_loop_invariant_signs_a_capture_1 E0100
+fn main() {
+
+    let acc = 0;
+    for i in 0..n
+        invariant k > 0
+    {
+        acc = acc + i * k;
+    }
+    return acc;
+}
+== compiler_hir_par_loop_par__admits_a_for_loop_under_checks_of_what_it_leaves_alone_1 E0101
+fn main() {
+
+    let k = 3;
+    let acc = 0;
+    for x in 0..100 invariant k > 0 {
+        acc = acc + sq(x) * k;
+    }
+}
+== compiler_hir_par_loop_par__admits_commuted_reduction_1 E0101
+fn main() {
+
+    let acc = 0;
+    let i = 0;
+    while i < 100 {
+        acc = sq(i) + acc;
+        i = i + 1;
+    }
+}
+== compiler_hir_par_loop_par__admits_enclosing_const_int_1 E0101
+fn main() {
+
+    let scale = 3;
+    let acc = 0;
+    let i = 0;
+    while i < 100 {
+        acc = acc + scale * sq(i);
+        i = i + 1;
+    }
+}
+== compiler_hir_par_loop_par__admits_loop_private_temps_1 E0101
+fn main() {
+
+    let acc = 0;
+    let i = 0;
+    while i < 100 {
+        let x = sq(i);
+        let y = x + i;
+        acc = acc + y;
+        i = i + 1;
+    }
+}
+== compiler_hir_par_loop_par__an_invariant_over_the_accumulator_keeps_a_for_loop_sequential_1 E0101
+fn main() {
+
+    let acc = 0;
+    for x in 0..100
+        invariant acc >= 0
+    {
+        acc = acc + sq(x);
+    }
+}
+== compiler_hir_par_loop_par__detects_add_reduction_over_pure_call_1 E0101
+fn main() {
+
+    let acc = 0;
+    let i = 0;
+    while i < 100 {
+        acc = acc + sq(i);
+        i = i + 1;
+    }
+}
+== compiler_hir_par_loop_par__detects_const_range_local_1 E0101
+fn main() {
+
+    let r = 0..100;
+    let acc = 0;
+    for x in r {
+        acc = acc + sq(x);
+    }
+}
+== compiler_hir_par_loop_par__detects_inclusive_for_range_1 E0101
+fn main() {
+
+    let acc = 0;
+    for x in 1..=60 {
+        acc += sq(x);
+    }
+}
+== compiler_hir_par_loop_par__detects_literal_for_range_1 E0101
+fn main() {
+
+    let acc = 0;
+    for x in 0..100 {
+        acc = acc + sq(x);
+    }
+}
+== compiler_hir_par_loop_par__detects_xor_reduction_1 E0101
+fn main() {
+
+    let acc = 0;
+    let i = 0;
+    while i < 40 {
+        acc = acc ^ sq(i);
+        i = i + 1;
+    }
+}
+== compiler_hir_par_loop_par__inclusive_bound_normalizes_half_open_1 E0101
+fn main() {
+
+    let acc = 0;
+    let i = 1;
+    while i <= 60 {
+        acc += sq(i);
+        i += 1;
+    }
+}
+== compiler_hir_par_loop_par__spreads_the_remainder_over_the_first_chunks_1 E0101
+fn main() {
+
+    let acc = 0;
+    let i = 0;
+    while i < 103 {
+        acc = acc + sq(i);
+        i = i + 1;
+    }
+}
+== compiler_hir_par_loop_par__the_arms_of_an_if_agree_on_the_sign_1 E0100 E0106
+fn main() {
+let d = i - 5; if d > 0 { acc = acc + d; }
+}
+== compiler_hir_par_par_hint__ffi_and_fd_multi_edge_lists_both_1 E0100 E0101
+fn leaf(int n) -> int {
+    write(stdout(), n);
+    invoke(lib, 0, n);
+    return n;
+}
+fn rec(int n) -> int {
+    if n <= 1 { return leaf(n); }
+    return rec(n - 1) + rec(n - 2);
+}
+fn main() { return; }
+== compiler_hir_par_par_hint__ffi_handles_and_bound_streams_are_named_1 E0100 E0102 E0115
+use io::{open, write, close};
+use string::{to_bytes};
+fn dump(int n) -> Result<int, string> {
+    let f = open("out.txt", "w")?;
+    write(f, to_bytes("x"))?;
+    close(f)?;
+    return Ok(n);
+}
+fn poke(int n) -> int {
+    let lib = dload("libc.so.6");
+    let h = declare(lib, "abs", 1, 1);
+    return invoke(h, n);
+}
+fn rec(int n) -> int {
+    if n <= 1 { return poke(n); }
+    return rec(n - 1) + rec(n - 2);
+}
+fn rec2(int n) -> int {
+    if n <= 1 { return 1; }
+    let a = dump(n) ?? 0;
+    return rec2(n - 1) + rec2(n - 2);
+}
+fn main() { return; }
+== compiler_hir_par_par_hint__stderr_and_stdout_are_both_listed_1 E0101
+fn leaf(int n) -> int {
+    write(stdout(), n);
+    write(stderr(), n);
+    return n;
+}
+fn rec(int n) -> int {
+    if n <= 1 { return leaf(n); }
+    return rec(n - 1) + rec(n - 2);
+}
+fn main() { return; }
+== compiler_hir_par_par_hint__stdin_is_a_named_fd_edge_1 E0101
+fn leaf(int n) -> int {
+    let s = stdin();
+    read(s, n);
+    return n;
+}
+fn rec(int n) -> int {
+    if n <= 1 { return leaf(n); }
+    return rec(n - 1) + rec(n - 2);
+}
+fn main() { return; }
+== compiler_hir_par_par_profit__rejects_let_bound_reused_name_2 E0001
+a + a must not fork the same let twice: {sites:?}
+== compiler_hir_sink_return__plain_returns_and_defers_stay_4 E0101
+fn f(Option<int> o) -> int { defer { print("d"); } return match o { Option::Some(x) => x + 1, Option::None => 0, }; }
+== compiler_hir_tables__an_index_out_of_range_stays_1 E0400
+fn f() -> int { const t = readonly [4, 5, 6]; return t[3]; }
+== compiler_macros_encode__encodes_class_fields_and_attrs_1 E0119
+#[derive(ToJson)]
+class Config {
+    #[json(rename = "p")]
+    pub port: int,
+    name: Vec<string>,
+}
+== compiler_macros_encode__skip_attrs_and_docs_1 E0119
+/// d
+#[derive(A)]
+#[x(y = "]")]
+class C {}
+== compiler_macros_lower__rename_skips_members_and_strings_1 E0001
+let obj = x.obj; "obj"; obj.set(obj)
+== compiler_macros_lower__rename_skips_members_and_strings_2 E0001
+let obj__m = x.obj; "obj"; obj__m.set(obj__m)
+== compiler_mir_frame_slots__an_object_that_holds_an_object_stays_in_the_heap_1 E0001
+func @f(v0: heapref) -> i64 {
+bb0:
+    v1 = alloc.enum 1, v0
+    v2 = call.i64 7 v1
+    return v2
+}
+== compiler_monomorphize__a_hot_method_does_not_heat_a_same_named_free_function_2 E0101
+class K { pub k: int, } impl K { #[hot] pub fn wrap<T>(T a) -> int { return side(a); } }
+== compiler_monomorphize__plans_ground_bounded_generic_call_1 E0101
+fn add<T: Num>(T a, T b) -> T { return a + b; } fn main() { write(stdout(), to_bytes(format("%i", add(1, 2)))); }
+== compiler_monomorphize__plans_named_arg_ground_bounded_generic_call_1 E0101
+fn add<T: Num>(T a, T b) -> T { return a + b; } fn main() { write(stdout(), to_bytes(format("%i", add(b: 2, a: 1)))); }
+== compiler_monomorphize__plans_rest_only_num_generic_with_element_arg_type_1 E0101
+fn twice_first<T: Num>(T... xs) -> T { return xs[0] + xs[0]; } fn main() { write(stdout(), to_bytes(format("%i", twice_first(21)))); }
+== compiler_monomorphize__plans_user_trait_ground_call_2 E0001
+ground user-trait calls specialize to CALL: {plan:?}
+== compiler_monomorphize__plans_when_num_mixed_with_show_or_user_trait_3 E0001
+Num+user-trait ground calls specialize: {with_user:?}
+== compiler_monomorphize__rejects_conflicting_type_param_instantiation_1 E0102
+fn same<T: Eq>(T a, T b) -> T { return a; } fn main() { same(1, "x"); }
+== compiler_pipeline__typecheck_project_runs_attr_expand_1 E0119
+#[ffi(lib = "c")] fn foo() -> int { return 0; } fn main() {}
+== compiler_pipeline__typecheck_project_sees_ffi_1 E0410
+extern "plugin" {
+    fn c_abs(int x) -> int;
+}
+
+== compiler_pipeline__with_reporter_emits_message_to_pretty_sink_1 E0102
+fn main() {
+    let x = 1;
+    x = "hi";
+}
+== compiler_pipeline__with_reporter_emits_message_to_pretty_sink_2 E0101
+fn main() { nope(); }
+== compiler_pipeline_reexports__reexport_qualified_paths_rewrite_and_restore_1 E0119 E0202 E0211
+fn f(facade::Item i) -> facade::Kind {
+            let k = facade::Kind::One(facade::next(new facade::Item(1).n));
+            return match k {
+                facade::Kind::One(n) => facade::Kind::One(facade::bump(n)),
+                facade::Kind::Two => k,
+            };
+        }
+== compiler_proptest_compile__broken_source_1 E0001
+fn main() { let x = ; }
+== compiler_proptest_compile__broken_source_2 E0001
+fn main() { match x { } }
+== compiler_proptest_compile__ill_typed_program_4 E0101
+fn main() { write(stdout(), to_bytes(format("%s", 1))); }
+== compiler_proptest_compile__ill_typed_program_8 E0102
+fn f(int a, int b) -> int { return a + b; }
+fn main() { f("x", "y"); }
+== compiler_proptest_compile__small_program_1 E0101
+enum Color {
+    Red,
+    Blue,
+}
+fn main() {
+    let c = Color::Red;
+    write(stdout(), to_bytes(format("%z", c == Color::Red)));
+}
+== compiler_strip_tests__strip_keeps_attr_decls_and_non_test_functions_1 E0119
+attr log<T>(fn(...args) -> T target, string message, ...args) -> T {
+    return target(...args);
+}
+#[log(message = "x")]
+fn keep_me() -> int { return 1; }
+#[test]
+fn drop_me() { if !(true) { raise "assertion failed"; } }
+fn main() { }
+== compiler_strip_tests__strip_removes_signature_only_test_functions_1 E0119
+#[test]
+fn sig_only() { if !(true) { raise "assertion failed"; } }
+fn main() { }
+== compiler_strip_tests__strip_removes_test_blocks_and_attributed_functions_1 E0119
+#[test]
+fn hidden() { if !(true) { raise "assertion failed"; } }
+test("block") { if !(true) { raise "assertion failed"; } }
+fn main() { }
+== compiler_typechecking_fn_value_escape__method_call_does_not_escape_method_name_1 E0100 E0104
+fn main() {
+    let c = new C();
+    let _ = c.checked(1);
+}
+== compiler_typechecking_fn_value_escape__qualified_access_as_value_escapes_1 E0100
+fn main() {
+    let g = arith::div;
+    let _ = g(1, 1);
+}
+== compiler_typechecking_fn_value_escape__qualified_call_does_not_escape_callee_1 E0101
+fn main() { let _ = arith::div(1, 1); }
+== compiler_typechecking_fn_value_escape__union_across_asts_closes_cross_file_hole_2 E0100
+fn main() {
+    let f = div;
+    let _ = f(10, 2);
+}
+== compiler_typechecking_infer_host_caps__extern_execve_call_without_ffi_exec_is_error_1 E0102 E0409 E0410
+extern "plugin" {
+    fn execve(ptr path, ptr argv, ptr envp) -> int;
+}
+fn main() { let _ = execve(0 as ptr, 0 as ptr, 0 as ptr); }
+== compiler_typechecking_infer_host_caps__extern_granted_stem_typechecks_1 E0410
+extern "plugin" {
+    fn f() -> int;
+}
+fn main() { let _ = f(); }
+== compiler_typechecking_infer_host_caps__extern_libc_denied_even_when_flagged_1 E0410
+extern "c" {
+    fn abs(int x) -> int;
+}
+fn main() { let _ = abs(1); }
+== compiler_typechecking_infer_host_caps__extern_ungranted_stem_is_error_1 E0410
+extern "notalist" {
+    fn f() -> int;
+}
+fn main() { let _ = f(); }
+== compiler_typechecking_infer_infer__adjacent_enum_and_let_declarations_parse_1 E0001
+enum E { A, B } let x = E::A; x
+== compiler_typechecking_infer_infer__annotated_let_of_enum_construct_expects_annotation_1 E0102
+fn main() {
+    let zz: int = Option::Some(1);
+}
+== compiler_typechecking_infer_infer__assignment_to_undeclared_message_includes_help_hint_1 E0001
+help should suggest `let undeclared;`, got: {:?}
+== compiler_typechecking_infer_infer__assoc_type_open_projection_under_bound_is_ok_1 E0153
+trait Collect<C> {
+    type Elem;
+    fn head(C xs) -> Elem;
+}
+fn peek<T: Collect>(T xs) -> T::Elem {
+    return head(xs);
+}
+== compiler_typechecking_infer_infer__diagnostic_messages_have_valid_ranges_1 E0102
+fn main() {
+let y: int = 1; y = "z";
+}
+== compiler_typechecking_infer_infer__for_over_type_param_never_picks_the_only_instance_1 E0119
+class Up {
+    pub i: int,
+}
+
+impl Iterator for Up {
+    type Item = int;
+    fn next(Up u) -> Option<int> {
+        return None;
+    }
+}
+
+class Bag {
+    pub i: int,
+}
+
+impl IntoIterator for Bag {
+    type Item = int;
+    type IntoIter = Up;
+    fn into_iter(Bag b) -> Up {
+        return new Up(b.i);
+    }
+}
+
+fn walk<T>(T x) {
+    for y in x { }
+}
+
+fn walk_into<T: IntoIterator>(T x) {
+    for y in x { }
+}
+
+fn walk_iter<I: Iterator>(I x) -> int {
+    let n = 0;
+    for y in x {
+        n += 1;
+    }
+    return n;
+}
+== compiler_typechecking_infer_infer__inferred_expr_ty_reads_trailing_program_expression_1 E0001
+let x: int = 1; let y: int = 2; x + y
+== compiler_typechecking_infer_infer__inferred_expr_ty_reads_trailing_program_expression_2 E0001
+class Foo { pub v: int } let x = new Foo(7); x.v
+== compiler_typechecking_infer_infer__logical_operand_mismatch_expects_bool_1 E0102
+fn main() {
+let a = 1 && 2;
+}
+== compiler_typechecking_infer_infer__not_a_function_message_uses_cannot_call_format_1 E0119
+fn main() {
+let x = 5; x(2);
+}
+== compiler_typechecking_infer_infer__not_iterable_type_param_message_names_the_param_1 E0119
+fn walk<T>(T x) {
+    for y in x { }
+}
+== compiler_typechecking_infer_infer__optional_access_on_result_prints_result_type_1 E0116
+fn main() {
+let r = Result::Ok({ v: 1 }); let x = r?.v;
+}
+== compiler_typechecking_infer_infer__pattern_error_span_points_at_arm_body_1 E0119
+fn main() {
+let x = Option::Some(1); match x { Option::Some(a, b) => 0 };
+}
+== compiler_typechecking_infer_infer__pre_walk_is_deterministic_1 E0001
+let a = 1; let b = 2; a + b
+== compiler_typechecking_infer_infer__rebound_prelude_option_still_rejects_user_enum_without_rebind_help_1 E0200
+use prelude::Option as PreludeOption;
+enum Option { Yes, No }
+== compiler_typechecking_infer_infer__rebound_prelude_option_still_rejects_user_enum_without_rebind_help_2 E0200
+enum Option { Yes, No }
+== compiler_typechecking_infer_infer__reserved_type_name_reports_only_e0200_1 E0200
+class Option { pub n: int, }
+impl Show for Option { pub fn show(Option o) -> string { return "x"; } }
+fn get(Option o) -> int { return o.n; }
+fn main() { let _ = get(new Option(3)); }
+== compiler_typechecking_infer_infer__reserved_type_name_reports_only_e0200_4 E0200
+enum Range { Open, Closed, }
+fn main() { let _ = show(Range::Open); }
+== compiler_typechecking_infer_infer__reserved_type_name_reports_only_e0200_5 E0200
+class IoError { pub n: int, }
+impl Show for IoError { pub fn show(IoError e) -> string { return "x"; } }
+fn main() { let _ = new IoError(3).n; }
+== compiler_typechecking_infer_infer__reserved_type_name_reports_only_e0200_6 E0200
+enum ThreadError { Busy, }
+fn main() { let _ = show(ThreadError::Busy); }
+== compiler_typechecking_infer_infer__self_recursive_call_checks_argument_against_signature_1 E0102
+fn out(string s) {
+    if s.len() > 100 {
+        out(5);
+    }
+}
+== compiler_typechecking_infer_infer__while_condition_expects_bool_1 E0102
+fn main() {
+    while "x" {
+        let _ = 1;
+    }
+}
+== compiler_typechecking_infer_infer_fn__infer_function_expr_3 E0001
+`#[test]` on `fn` is not supported; use `test("desc") { … }`
+== compiler_typechecking_pretty__display_constructor_1 E0001
+enum Option { None, Some(int) }::v1
+== compiler_typechecking_pretty__display_sum_with_payloads_1 E0200
+enum Option { None, Some(int) }
+== compiler_typechecking_purity__writes_that_a_caller_could_see_stay_impure_6 E0102
+fn rec(Vec<int> xs, int n) -> int { if n <= 1 { return n; } let a = [0]; a = xs; a[0] = n; return rec(xs, n - 1) + rec(xs, n - 2); }
+== compiler_typechecking_resolve__resolve_interns_extern_fn_into_local_defs_1 E0410
+extern "c" {
+    fn strlen(string s) -> int;
+}
+fn run() {}
+== compiler_unclosed_stream_lint__a_hand_off_quiets_it_1 E0100 E0101
+fn main() {
+let t = s;
+    return Ok(keep(t));
+}
+== compiler_unclosed_stream_lint__a_hand_off_quiets_it_2 E0100
+fn main() {
+let v = [s];
+    return Ok(v.len());
+}
+== compiler_unclosed_stream_lint__a_listener_only_queried_warns_1 E0101
+fn main() {
+    let srv = listen("127.0.0.1", 0)?;
+    let _ = local_addr(srv)?;
+    return Ok(0);
+}
+== comptime_macro_diagnostics__qualified_impl_head_in_source_1 E0001
+`use derive_macros::Summary;` and write `impl Summary for …`
+== comptime_macro_scaling__many_calls_1 E0001
+use gen::{check};
+
+fn main() {
+    let x = 1;
+== comptime_macro_vm_reuse__a_failing_macro_call_does_not_poison_later_calls_1 E0119
+fn main() {
+    let a: int = bump!(1);
+}
+== comptime_macro_vm_reuse__a_failing_macro_call_does_not_poison_later_calls_2 E0119
+fn main() {
+    let a: int = bump!(0);
+}
+== comptime_macro_vm_reuse__a_failing_macro_call_does_not_poison_later_calls_3 E0119
+fn main() {
+    let a: int = bump!(2);
+}
+== comptime_macro_vm_reuse__a_failing_macro_call_does_not_poison_later_calls_4 E0119
+fn main() {
+    let a: int = bump!(99);
+}
+== comptime_macro_vm_reuse__a_failing_macro_call_does_not_poison_later_calls_5 E0119
+fn main() {
+    let a: int = bump!(3);
+}
+== parser_doc_examples__hidden_lines_are_hash_space_or_a_lone_hash_1 E0001
+    # let x = 1;
+== parser_doc_examples__program_hoists_uses_and_wraps_in_main_1 E0101
+fn main() {
+let v = to_bytes("hi");
+}
+== parser_parse_at__parse_at_matches_padded_parse_on_errors_1 E0001
+fn __coil_m() {
+return (
+1 +
+);
+}
+== parser_parse_at__parse_at_matches_padded_parse_on_errors_2 E0001
+fn f(n: int) {}
+== parser_parse_at__parse_at_matches_padded_parse_on_errors_3 E0001
+class C { x int }
+== parser_parse_at__parse_at_matches_padded_parse_on_errors_4 E0001
+fn f() { let x = ; }
+== parser_proptest_parse__broken_shape_1 E0001
+fn main() { if { } }
+== parser_proptest_parse__broken_shape_2 E0001
+fn main() { match { } }
+== parser_proptest_parse__broken_shape_3 E0106
+fn main() { let = 1; }
+== parser_proptest_parse__broken_shape_4 E0001
+fn main() { ;;;; }
+== parser_proptest_parse__broken_shape_5 E0001
+fn main() { (1, 2, ; }
+== parser_proptest_parse__broken_shape_6 E0001
+fn main() { [1, 2, ; }
+== parser_proptest_parse__broken_shape_7 E0001
+fn main() { { a: ; } }
+== parser_proptest_parse__syntax_shape_1 E0101
+enum C { A, B }
+fn main() { let c = C::A; write_all(stdout(), to_bytes(format("%z", c == C::A))); }
+== parser_proptest_parse__syntax_shape_2 E0101
+fn main() { let i = 0; while i < 3 { i = i + 1; } write_all(stdout(), to_bytes(format("%i", i))); }
+== parser_proptest_parse__syntax_shape_3 E0101
+fn main() { let i = 0; while i < 3 { write_all(stdout(), to_bytes(format("%i", i))); i = i + 1; } }
+== parser_tests__async_fn_is_an_error_naming_gen_fn_1 E0001
+async fn coro() { yield 1; }
+== parser_tests__c_style_for_parses_let_init_and_step_1 E0001
+for (let i = 0; i < 10; i = i + 1) { continue; }
+== parser_tests__defer_parses_inside_function_body_1 E0101
+fn f() { defer { write("x"); } write("y"); }
+== parser_tests__defer_use_parses_captures_1 E0101
+fn f() { let x = 1; defer use (x) { write("%i", x); } }
+== parser_tests__if_let_parses_1 E0100
+fn main() {
+if let Option::Some(x) = o { x = x; }
+}
+== parser_tests__parse_extern_block_bare_ellipsis_only_1 E0410
+extern "c" { fn weird(...) -> int; }
+== parser_tests__parse_extern_block_multiple_functions_1 E0410
+extern "c" { fn puts(string s); fn strlen(string s) -> int; }
+== parser_tests__parse_extern_block_single_function_1 E0410
+extern "c" { fn puts(string s); }
+== parser_tests__parse_extern_block_variadic_ellipsis_1 E0410
+extern "c" { fn printf(string fmt, ...) -> int; }
+== parser_tests__parse_extern_function_requires_trailing_semicolon_1 E0001
+extern "c" { fn puts(string s) }
+== parser_tests__parse_extern_params_take_a_trailing_comma_1 E0410
+extern "c" { fn f(
+    int a,
+    int b,
+) -> int; }
+== parser_tests__parse_extern_params_take_a_trailing_comma_2 E0410
+extern "c" { fn g(
+    string fmt,
+    ...,
+) -> int; }
+== parser_tests__parse_extern_rejects_language_rest_syntax_1 E0001
+extern "c" { fn bad(int... xs) -> int; }
+== parser_tests__parse_if_else_if_no_final_else_1 E0111
+fn main() { if 1 > 0 { return 1; } else if 1 < 0 { return 2; } }
+== parser_tests__parse_if_with_dangling_else_fails_1 E0001
+fn main() { if 1 > 0 { return 1; } else }
+== parser_tests__parse_if_without_else_still_works_1 E0111
+fn main() { if 1 > 0 { return 1; } }
+== parser_tests__pratt_test_fn_declaration_1 E0101
+fn main() -> void {
+write("Hello, %s", 42);
+}
+== parser_tests__pratt_test_fn_declaration_2 E0101
+fn main() -> void {
+  write("Hello, %s", 42);
+  }
+== parser_tests__readonly_parameter_type_parses_1 E0110
+fn f(readonly Point p, Vec<readonly Point> ps) -> readonly Point { return readonly p; }
+== parser_tests__record_construct_parses_to_record_payload_1 E0202
+fn main() {
+let p = E::Foo { x: 1, y: 2 };
+}
+== parser_tests__test_case_display_round_trips_name_1 E0119
+test("x") { assert!(true); }
+== parser_tests__while_let_parses_1 E0101
+fn main() {
+while let Option::Some(x) = nxt() { x = x; }
+}
+== parser_tests_classes__parse_attr_then_pub_method_1 E0119
+class Counter { n: int }
+impl Counter {
+    #[log(message = "bump")]
+    pub fn bump() -> int { return self.n; }
+    pub #[log(message = "bump2")]
+    fn bump2() -> int { return self.n; }
+    pub fn bump3() -> int { return self.n; }
+}
+== parser_tests_contracts__contracts_follow_where_and_uses_1 E0119
+fn f<T: Num>(T x) -> T uses {read} requires x > 0 { return x; }
+== parser_tests_diagnostics__duplicate_construct_field_is_parse_error_1 E0208
+enum E { Foo { x: int, y: int } } fn main() { E::Foo { x: 1, x: 2 }; }
+== parser_tests_diagnostics__duplicate_enum_variant_field_decl_is_parse_error_1 E0208
+enum E { Foo { x: int, x: int } }
+== parser_tests_diagnostics__duplicate_match_record_pattern_field_is_parse_error_1 E0208
+enum P { P { x: int, y: int } } fn f(P p) -> int { return match p { P::P { x, x } => x, }; }
+== parser_tests_diagnostics__first_duplicate_name_is_reported_when_repeated_thrice_1 E0208
+fn main() { let x = { foo: 1, foo: 2, foo: 3 }; }
+== parser_tests_diagnostics__if_without_block_mentions_braces_1 E0001
+fn main() { if true }
+== parser_tests_diagnostics__let_missing_initializer_expr_is_parse_error_1 E0001
+fn main() { let x = }
+== parser_tests_diagnostics__missing_semicolon_says_so_1 E0001
+fn main() {
+    let x = 1
+}
+== parser_tests_diagnostics__missing_value_asks_for_an_expression_1 E0001
+fn main() {
+    let h = ;
+}
+== parser_tests_diagnostics__mixed_shorthand_and_explicit_duplicate_match_field_is_parse_error_1 E0208
+enum P { P { x: int, y: int } } fn f(P p) -> int { return match p { P::P { x, x: y } => x, }; }
+== parser_tests_diagnostics__nested_let_record_duplicate_field_is_parse_error_1 E0208
+fn main() { let { outer: { x: a, x: b } } = { outer: { x: 1, y: 2 } }; }
+== parser_tests_diagnostics__nested_match_record_duplicate_field_is_parse_error_1 E0208
+enum Outer { O { inner: Inner } } enum Inner { I { x: int, y: int } } fn f(Outer o) -> int { return match o { Outer::O { inner: Inner::I { x, x } } => x, }; }
+== parser_tests_diagnostics__non_adjacent_duplicate_fields_are_parse_errors_2 E0208
+enum E { Foo { x: int, y: int } } fn main() { E::Foo { x: 1, y: 2, x: 3 }; }
+== parser_tests_diagnostics__non_adjacent_duplicate_fields_are_parse_errors_3 E0208
+enum P { P { x: int, y: int } } fn f(P p) -> int { return match p { P::P { x, y, x: z } => x, }; }
+== parser_tests_diagnostics__non_adjacent_duplicate_fields_are_parse_errors_4 E0208
+fn main() { let { x: a, y: b, x: c } = { x: 1, y: 2 }; }
+== parser_tests_diagnostics__non_adjacent_duplicate_fields_are_parse_errors_5 E0208
+enum E { Foo { a: int, b: int, a: int } }
+== parser_tests_diagnostics__pub_on_a_top_level_item_is_named_2 E0001
+pub static let y = 2;
+== parser_tests_diagnostics__pub_on_a_top_level_item_is_named_4 E0001
+pub fn f() -> int { return 1; }
+== parser_tests_diagnostics__pub_on_a_top_level_item_is_named_5 E0001
+pub enum E { A }
+== parser_tests_diagnostics__pub_on_a_top_level_item_is_named_7 E0001
+fn main() {
+    pub let x = 1;
+}
+== parser_tests_diagnostics__pub_on_fields_and_methods_still_parses_1 E0204
+class C {
+    pub x: int,
+    pub static s: int = 1,
+    pub const k: int = 2,
+}
+impl C {
+    pub fn get() -> int { return self.x; }
+    pub static fn make() -> C { return new C(1); }
+}
+== parser_tests_diagnostics__rust_style_param_is_rejected_clearly_1 E0001
+fn fib(n: int) {}
+== parser_tests_diagnostics__trailing_comma_duplicate_fields_are_parse_errors_1 E0208
+fn main() { let x = { foo: 1, foo: 2, }; }
+== parser_tests_diagnostics__trailing_comma_duplicate_fields_are_parse_errors_2 E0208
+enum E { Foo { x: int, y: int } } fn main() { E::Foo { x: 1, x: 2, }; }
+== parser_tests_diagnostics__trailing_comma_duplicate_fields_are_parse_errors_3 E0208
+enum E { Foo { x: int, x: int, } }
+== parser_tests_diagnostics__unclosed_call_names_the_delimiters_1 E0001
+fn main() {
+    foo(1, 2;
+}
+== parser_tests_diagnostics__untyped_fn_param_with_comma_mentions_missing_type_1 E0001
+fn fib(n, int m) {}
+== parser_tests_fn_types__fn_type_parses_in_every_type_position_8 E0001
+expected one fn type in `{src}`
+== parser_tests_generics__assoc_type_def_in_impl_parses_1 E0119
+impl Collect for Option<int> { type Elem = int; fn head(Option<int> xs) -> int { return 0; } }
+== parser_tests_generics__call_site_spread_parses_1 E0101
+fn main() { pair_sum(...(1, 2)); }
+== parser_tests_generics__constraint_kind_annotation_parses_1 E0119 E0153
+fn apply_c<c: * -> Constraint, T: c>(T x) -> string { return show(x); }
+== parser_tests_generics__enum_with_single_type_param_parses_1 E0200
+enum Option<T> { None, Some(T), }
+== parser_tests_generics__enum_with_two_type_params_parses_1 E0200
+enum Result<T, E> { Ok(T), Err(E), }
+== parser_tests_generics__fn_with_multiparam_where_clause_parses_1 E0119
+fn f<A, B>(A x) -> B where Convert<A, B> {}
+== parser_tests_generics__fn_with_multiple_bounds_parses_1 E0111
+fn cmp<T: Eq + Ord>(T a, T b) -> bool {}
+== parser_tests_generics__fn_with_two_type_params_parses_1 E0111
+fn zip<A, B>(A a, B b) -> (A, B) {}
+== parser_tests_generics__fn_with_unary_where_clause_parses_1 E0119
+fn g<T>(T x) -> T where Num<T> {}
+== parser_tests_generics__generic_assoc_type_def_in_impl_parses_1 E0110 E0119
+impl Pointer for Box { type Ref<T> = T; fn get<T>(Box p) -> T { return 0; } }
+== parser_tests_generics__kind_annotation_can_be_followed_by_bound_1 E0119
+fn use_bi<F: * -> * -> *, Bifunctor, A, B>(F<A, B> xs) -> int { return 0; }
+== parser_tests_generics__parse_enum_trailing_junk_fails_1 E0001
+enum E { A B }
+== parser_tests_generics__parse_invalid_tuple_missing_comma_fails_1 E0001
+fn main() { let x = (1 2); }
+== parser_tests_generics__parse_match_arm_missing_arrow_fails_1 E0001
+fn main() { let x = match 1 { _ 1 }; }
+== parser_tests_generics__parse_unclosed_paren_in_call_fails_1 E0001
+fn main() { foo(1; }
+== parser_tests_generics__parse_unclosed_string_fails_1 E0001
+fn main() { write("hi); }
+== parser_tests_generics__stacked_attrs_parse_1 E0119
+#[derive(Show)] #[test] fn foo() { return; }
+== parser_tests_generics__test_attr_on_fn_parses_1 E0119
+#[test("desc")] fn foo() { return; }
+== parser_tests_generics__trait_impl_for_display_round_trips_1 E0110 E0119
+impl Show for Point {}
+== parser_tests_generics__trait_impl_for_display_round_trips_2 E0110 E0119
+impl Show for Point {  }
+== parser_tests_generics__trait_impl_for_display_round_trips_3 E0110 E0119
+impl Thing<string, int> for Message {}
+== parser_tests_generics__trait_impl_for_display_round_trips_4 E0110 E0119
+impl Thing<string, int> for Message {  }
+== parser_tests_generics__trait_impl_for_parses_and_prepends_self_1 E0110 E0111 E0119
+impl Show for Point { fn show(Point p) -> string {} }
+== parser_tests_generics__typeclass_angle_form_parses_as_inherent_impl_1 E0119
+impl Num<int> { fn add(int a, int b) -> int {} }
+== parser_tests_generics__typeclass_impl_display_round_trips_1 E0119
+impl Num for int {}
+== parser_tests_generics__typeclass_impl_display_round_trips_2 E0119
+impl Num for int {  }
+== parser_tests_generics__typeclass_impl_uses_for_form_1 E0111 E0119
+impl Num for int { fn add(int a, int b) -> int {} }
+== parser_tests_lambdas__lambda_short_form_parses_captures_and_arrow_body_1 E0100
+fn main() {
+    let f = fn (int x) use (y) => x + y;
+}
+== parser_tests_macros__bang_needs_paren_right_after_it_1 E0100
+fn f() { let x = a!=(b); }
+== parser_tests_macros__field_and_variant_attrs_parse_1 E0119
+class C {
+    #[json(rename = "p")]
+    pub port: int,
+}
+enum E {
+    #[json(skip)]
+    A,
+    B,
+}
+== parser_tests_macros__quote_splits_text_and_holes_2 E0001
+ impl Show for # { fn a() { @ } }
+== parser_tests_nesting__postfix_chains_are_counted_2 E0001
+for i in 0..10 { let x = 1.5; let y = t.0; let z = [1, 2][0]; }
+== reporting_ariadne_sink__pretty_sink_names_the_line_of_a_point_diagnostic_1 E0111
+fn f() -> bool {}
+== reporting_ariadne_sink__pretty_sink_renders_snippet_for_message_without_labels_1 E0102
+fn main() {
+let x: int = "hi";
+}
+== reporting_ariadne_sink__shown_range_widens_points_and_trims_trailing_blank_lines_1 E0001
+fn main() {
+fn f() {}
+
+let é = 1;
+}
+== tests_auto_par_cli__a_fork_combine_that_overflows_is_reported_as_the_sequential_run_does_2 E0101
+fn wide(int n) -> int {
+    return fib(n) * 4611686018427387;
+}
+
+fn top(int n) -> int {
+    return wide(n) * wide(n - 1);
+}
+== tests_auto_par_cli__a_fork_combine_that_overflows_is_reported_as_the_sequential_run_does_3 E0101
+fn low(int n) -> int {
+    return 0 - 9223372036854775807 + n;
+}
+
+fn top(int n) -> int {
+    return low(n) - fib(n);
+}
+== tests_auto_par_cli__a_fork_that_builds_a_value_prints_the_sequential_result_1 E0101
+enum Both {
+    Of(int, int),
+}
+
+fn pair(int n) -> (int, int) {
+    return (fib(n), fib(n - 1));
+}
+
+fn both(int n) -> Both {
+    return Both::Of(fib(n), fib(n - 1));
+}
+
+fn difference(int n) -> int {
+    return fib(n) - fib(n + 1);
+}
+
+fn total() -> int {
+    let (first, second) = pair(27);
+    let third = match both(26) {
+        Both::Of(x, y) => x * 1000000 + y,
+    };
+    return first + second + third + difference(27);
+}
+== tests_auto_par_cli__a_panic_in_a_fork_arm_is_the_one_the_sequential_run_reports_1 E0101
+fn top(int n) -> int {
+    return overflows(n) + divides(n);
+}
+== tests_auto_par_cli__a_panic_in_a_fork_arm_is_the_one_the_sequential_run_reports_2 E0101
+fn top(int n) -> int {
+    return fib(n) + divides(n);
+}
+== tests_auto_par_cli__a_panic_in_a_fork_arm_is_the_one_the_sequential_run_reports_3 E0101
+fn top(int n) -> int {
+    let a = overflows(n);
+    let b = divides(n);
+    return a + b;
+}
+== tests_auto_par_cli__a_panic_in_a_fork_arm_is_the_one_the_sequential_run_reports_4 E0101
+fn top(int n) -> int {
+    return fib(n) + overflows(n) + divides(n);
+}
+== tests_auto_par_cli__a_panic_in_a_fork_arm_the_worker_runs_itself_is_the_sequential_one_2 E0101
+fn slow(int n) -> int {
+    return fib(n + 10) + fib(n + 9);
+}
+
+fn top(int n) -> int {
+    if n <= 20 {
+        return 1 / (n - 20);
+    }
+    return top(n - 1) + slow(n);
+}
+== tests_auto_par_cli__a_panic_in_a_fork_arm_the_worker_runs_itself_is_the_sequential_one_3 E0101
+fn top(int n) -> int {
+    if n <= 1 {
+        return 1 / n;
+    }
+    return overflows(n) + top(n - 1);
+}
+== tests_auto_par_cli__a_panic_in_a_fork_combine_call_is_reported_as_the_sequential_run_does_1 E0101
+fn none(int n) -> int {
+    return fib(n) - fib(n);
+}
+
+fn ratio(int a, int b) -> int {
+    return a / b;
+}
+
+fn top(int n) -> int {
+    return ratio(fib(n), none(n));
+}
+== tests_auto_par_cli__a_panic_under_a_fork_has_the_frames_of_the_function_2 E0101
+fn checked(int n) -> int
+    requires n != 3
+{
+    if n <= 1 {
+        return n;
+    }
+    return checked(n - 1) + checked(n - 2);
+}
+
+fn top(int n) -> int {
+    return fib(n) + checked(n - 20);
+}
+== tests_bounds_proof_user_code_cli__route_10 E0100 E0104
+fn main() {
+let acc = new K(0);
+}
+== tests_bounds_proof_user_code_cli__route_11 E0101
+class Count {
+    pub cur: int,
+}
+impl Iterator for Count {
+    type Item = int;
+    fn next(Count c) -> Option<int> {
+        shrink();
+        return Option::None;
+    }
+}
+== tests_bounds_proof_user_code_cli__route_12 E0101
+gen fn ticks() -> coroutine<int> {
+    while true {
+        shrink();
+        yield 1;
+    }
+}
+== tests_bounds_proof_user_code_cli__route_13 E0101
+fn main() {
+let g = ticks();
+}
+== tests_bounds_proof_user_code_cli__route_14 E0202
+fn main() {
+let z = Pool::new(1);
+}
+== tests_bounds_proof_user_code_cli__route_15 E0202
+fn main() {
+let z = Pool::len();
+}
+== tests_bounds_proof_user_code_cli__route_16 E0202
+fn main() {
+let z = Pool::with_capacity(1);
+}
+== tests_bounds_proof_user_code_cli__route_17 E0202
+fn main() {
+let z = Pool::drain(1);
+}
+== tests_bounds_proof_user_code_cli__route_19 E0110 E0202
+fn main() {
+let z: K = K::default();
+}
+== tests_bounds_proof_user_code_cli__route_2 E0101
+class Pool {
+    pub n: int,
+}
+impl Pool {
+    pub static fn new(int n) -> int {
+        shrink();
+        return n;
+    }
+    pub static fn len() -> int {
+        shrink();
+        return 1;
+    }
+    pub static fn with_capacity(int n) -> int {
+        shrink();
+        return n;
+    }
+    pub static fn drain(int n) -> int {
+        shrink();
+        return n;
+    }
+}
+== tests_bounds_proof_user_code_cli__route_20 E0100
+fn main() {
+let z = k.len();
+}
+== tests_bounds_proof_user_code_cli__route_21 E0100
+fn main() {
+let z = Length::len(k);
+}
+== tests_bounds_proof_user_code_cli__route_6 E0100
+fn main() {
+let z = k < k;
+}
+== tests_bounds_proof_user_code_cli__route_8 E0100
+fn main() {
+let z = k == k;
+}
+== tests_code_cache_cli__shown_1 E0101
+#[inline(never)]
+fn work(int n) -> int { return n * 2; }
+fn main() { let _ = println(format("%i", work(21))); }
+== tests_coil_runtime_cli__a_hook_without_a_step_is_named_1 E0001
+impl Bump {
+    #[no_alloc]
+    pub static fn next_slot(int at, int slot) -> int {
+        return 0;
+    }
+== tests_coil_runtime_jit_cli__an_archive_with_a_c_library_runs_2 E0410
+extern "twice" {
+    fn twice(int x) -> int;
+}
+
+test("calls C") {
+    if twice(21) != 42 { raise "wrong"; }
+}
+== tests_coil_runtime_jit_cli__coil_test_reports_each_case_2 E0410
+extern "m_nowhere" {
+    fn nowhere(int x) -> int;
+}
+
+test("calls C") {
+    let _ = nowhere(1);
+}
+== tests_coil_runtime_wasm_cli__a_page_drives_the_frames_2 E0101
+fn main() {
+defer { let _ = println("deferred"); }
+next_frame();
+panic "lost";
+}
+== tests_coil_runtime_wasm_cli__exports_take_handles_and_structs_and_end_with_a_panic_2 E0001
+import { readFile } from "node:fs/promises";
+import { WASI } from "node:wasi";
+const wasi = new WASI({ version: "preview1", args: ["app.wasm"], env: {} });
+const { instance } = await WebAssembly.instantiate(await readFile(process.argv[2]), wasi.getImportObject());
+const x = instance.exports;
+wasi.start(instance);
+const c = x.counter(5n);
+const other = x.counter(100n);
+console.log(`hit ${x.hit(c, 2n)} ${x.hit(c, 3n)} ${x.hit(other, 1n)}`);
+console.log(`release ${x.coil_handle_release(c)}`);
+console.log(`again ${x.coil_handle_release(c)} stale ${x.hit(c, 1n)} other ${x.hit(other, 1n)}`);
+const p = x.coil_wasm_alloc(32);
+let view = new DataView(x.memory.buffer);
+view.setInt32(p, -7, true);
+view.setFloat64(p + 8, 1.5, true);
+x.moved(p, 0.25, p + 16);
+view = new DataView(x.memory.buffer);
+console.log(`moved ${view.getInt32(p + 16, true)} ${view.getFloat64(p + 24, true)}`);
+x.coil_wasm_free(p, 32);
+console.log(`fail ${x.fail(1n)} ${x.fail(3n)} ${x.fail(1n)}`);
+== tests_coil_runtime_wasm_cli__what_it_lacks_stops_the_package_1 E0410
+extern "c" {
+    fn abs(int32 x) -> int32;
+}
+
+fn main() {
+    let _ = abs(-1);
+}
+== tests_comptime_cache_cli__a_cached_block_result_is_checked_by_this_compiler_2 E0101
+fn main() {
+    let v = var("CT_VALUE") ?? "none";
+    return raw("fn value() -> string {\n    return \"" + v + "\";\n}\n");
+}
+== tests_cross_target_cli__comptime_if_decides_for_the_package_target_1 E0101
+use target;
+comptime if target::os() == "windows" && target::env() == "gnu" {
+    fn main() { windows_only(); }
+    fn windows_only() {}
+} else if target::os() == "macos" && target::arch() == "aarch64" {
+    fn main() { mac_only(); }
+    fn mac_only() {}
+} else {
+    fn main() { not_defined_anywhere(); }
+}
+== tests_default_run_cli__default_run_compile_error_exits_without_out_hyc_1 E0100
+fn main() {
+    return undeclared;
+}
+== tests_diagnostic_order_cli__e0107_reason_names_the_called_trait_impl_on_every_run_1 E0100 E0104 E0202
+fn main() {
+    let t = readonly new Tally(0, [1]);
+    Load::put(t, 2);
+}
+== tests_diagnostic_position_cli__an_unterminated_string_is_named_at_its_opening_quote_1 E0001
+fn main() {
+    let u = "http://x";
+    let s = "a \" b;
+}
+== tests_dissect_cli__dissect_hir_prints_typed_bodies_2 E0001
+--fn filters bodies: {stdout}
+== tests_hir_ffi_cli__callback_eight_params_and_float32_1 E0410
+extern "sum" {
+    fn apply_cb8(fn(int a, float b, float32 c, int d, bool e, int f, int g, int h) -> float cb) -> float;
+    fn apply_f32_cb(fn(float32 a, float32 b) -> float32 cb, float32 a, float32 b) -> float32;
+}
+
+fn eight(int a, float b, float32 c, int d, bool e, int f, int g, int h) -> float {
+    let k = if e {
+        100
+    } else {
+        0
+    };
+    return (a + d + f + g + h + k) as float + b + c as float;
+}
+
+fn mul(float32 a, float32 b) -> float32 {
+    return a * b;
+}
+
+fn main() {
+    if apply_cb8(eight) != 125.0 {
+        panic "eight-parameter callback failed";
+    }
+    if apply_f32_cb(mul, 1.5, 0.25) != 0.375 {
+        panic "float32 callback failed";
+    }
+}
+== tests_hir_ffi_cli__callback_program_buffers_and_structs_1 E0410
+use ffi::types::{Bytes, ConstBytes};
+use string::{to_bytes};
+
+extern struct Triple {
+    a: int,
+    b: int,
+    c: int,
+};
+
+extern "sum" {
+    fn fill_after_cb(Bytes buf, int n, int v, fn(int n) -> int cb) -> int;
+    fn fill_bytes(Bytes buf, int n, int v);
+    fn sum_bytes(ConstBytes buf, int n) -> int;
+    fn scale_doubles(Vec<float> xs, int n, float k);
+    fn triple_rot(Triple t) -> Triple;
+    fn triple_sum(int k, Triple t) -> int;
+}
+
+fn inner(int n) -> int {
+    let w: Vec<byte> = to_bytes("..");
+    fill_bytes(w, 2, 65);
+    let t = triple_rot({ a: n, b: 2, c: 3 });
+    return sum_bytes(w, 2) + t.c;
+}
+
+fn main() {
+    let v: Vec<byte> = to_bytes("abc");
+    let r = fill_after_cb(v, 3, 120, inner);
+    if r != 65 + 65 + 3 {
+        panic "callback's own buffers failed";
+    }
+    if v[0] != (120 as byte) || v[2] != (120 as byte) {
+        panic "Bytes write around a callback failed";
+    }
+    let fs = [1.5, 2.5];
+    scale_doubles(fs, 2, 2.0);
+    if fs[0] != 3.0 || fs[1] != 5.0 {
+        panic "Vec<float> in a callback program failed";
+    }
+    let t = triple_rot({ a: 1, b: 2, c: 3 });
+    if t.a != 2 || t.b != 3 || t.c != 1 || triple_sum(2, t) != 12 {
+        panic "large struct in a callback program failed";
+    }
+}
+== tests_hir_ffi_cli__closure_callbacks_through_userdata_1 E0410
+extern "sum" {
+    fn sum_with(fn(int x, userdata ud) -> int cb, userdata ud, int n) -> int;
+    fn keep_ud_cb(userdata ud, fn(int x, userdata ud) -> int cb);
+    fn run_kept(int x) -> int;
+}
+
+fn double(int x) -> int {
+    return x * 2;
+}
+
+fn main() {
+    let k = 10;
+    let add_k = fn (int x) use (k) => x + k;
+    if sum_with(add_k, 3) != 36 {
+        panic "closure callback failed";
+    }
+    if sum_with(double, 3) != 12 {
+        panic "function callback through userdata failed";
+    }
+    let total = 0;
+    let i = 0;
+    while i < 100 {
+        total = total + sum_with(fn (int x) use (i) => x + i, 2);
+        i = i + 1;
+    }
+    if total != 100 * 3 + 2 * 4950 {
+        panic "closure per call failed";
+    }
+    // C keeps the closure: it stays alive while `times` is still used.
+    let times = fn (int x) use (k) => x * k;
+    keep_ud_cb(times);
+    if run_kept(4) != 40 || run_kept(5) != 50 || times(1) != 10 {
+        panic "kept closure callback failed";
+    }
+}
+== tests_hir_ffi_cli__extern_byte_buffer_params_2 E0410
+extern "sum" {
+    fn str_len(string s) -> int;
+}
+
+fn main() {
+    let s = "a" + "\0" + "b";
+    let _ = str_len(s);
+}
+== tests_hir_ffi_cli__extern_byte_buffer_params_3 E0107 E0410
+use ffi::types::Bytes;
+use string::to_bytes;
+
+extern "sum" {
+    fn fill_bytes(Bytes buf, int n, int v);
+}
+
+fn main() {
+    let v: readonly Vec<byte> = to_bytes("ab");
+    fill_bytes(v, 2, 120);
+}
+== tests_hir_ffi_cli__extern_callback_named_in_a_module_1 E0410
+extern "sum" {
+    fn apply_cb(fn(int x) -> int cb, int x) -> int;
+}
+
+fn double(int x) -> int {
+    return x * 2;
+}
+
+fn run(int x) -> int {
+    return apply_cb(double, x);
+}
+== tests_hir_ffi_cli__extern_owned_string_results_1 E0410
+extern "sum" {
+    #[owned(free = "sum_free")]
+    fn owned_greeting(string name) -> string;
+    #[owned]
+    fn owned_plain(string name) -> string;
+    fn sum_free(ptr p);
+    fn sum_free_count() -> int;
+}
+
+fn main() {
+    let i = 0;
+    while i < 1000 {
+        if owned_greeting("coil") != "hello, coil" {
+            panic "owned string copy failed";
+        }
+        i = i + 1;
+    }
+    if sum_free_count() != 1000 {
+        panic "owned string not freed with sum_free";
+    }
+    if owned_plain("x") != "plain x" || sum_free_count() != 1000 {
+        panic "#[owned] with free failed";
+    }
+}
+== tests_hir_ffi_cli__extern_symbol_attribute_binds_one_c_function_twice_1 E0410
+extern "sum" {
+    fn sum_array(Vec<int> xs, int n) -> int;
+    #[symbol("sum_array")]
+    fn sum_prefix(Vec<int> xs, int n) -> int;
+    #[symbol("sum")]
+    fn add(int a, int b) -> int;
+}
+
+fn main() {
+    let xs = [1, 2, 3, 4, 5];
+    if sum_array(xs, 5) != 15 || sum_prefix(xs, 2) != 3 || add(40, 2) != 42 {
+        panic "#[symbol] did not bind the C function";
+    }
+}
+== tests_hir_ffi_cli__foreign_thread_callbacks_1 E0410
+extern "fthread" {
+    fn call_on_thread(fn(int x) -> int cb, int x) -> int;
+    fn sum_on_threads(fn(int x) -> int cb, int threads, int per) -> int;
+}
+
+const BASE = 1000;
+const NAMES = readonly ["zero", "one", "two"];
+
+fn plus_base(int x) -> int {
+    return x + BASE;
+}
+
+fn name_len(int x) -> int {
+    let s = NAMES[0];
+    let i = 1;
+    while i <= x % 3 {
+        s = s + "," + NAMES[i];
+        i = i + 1;
+    }
+    return s.len();
+}
+
+fn main() {
+    if call_on_thread(plus_base, 5) != 1005 {
+        panic "callback on a foreign thread failed";
+    }
+    if call_on_thread(name_len, 2) != 12 {
+        panic "allocating callback on a foreign thread failed";
+    }
+    // 4 threads at once, 500 calls each.
+    let want = 0;
+    let x = 0;
+    while x < 2000 {
+        want = want + name_len(x);
+        x = x + 1;
+    }
+    if sum_on_threads(name_len, 4, 500) != want {
+        panic "concurrent foreign-thread callbacks failed";
+    }
+}
+== tests_hir_ffi_cli__foreign_thread_callbacks_2 E0410
+extern "fthread" {
+    fn call_on_thread(fn(int x) -> int cb, int x) -> int;
+}
+
+fn boom(int x) -> int {
+    if x > 2 {
+        panic "boom on a foreign thread";
+    }
+    return x;
+}
+
+fn main() {
+    call_on_thread(boom, 3);
+    panic "not reached";
+}
+== tests_hir_ffi_cli__hir_lowers_and_runs_ffi_calls_1 E0410
+extern "sum" {
+    fn sum(int a, int b) -> int;
+    fn get_doubler() -> ptr;
+}
+
+fn keep(ptr p) -> ptr {
+    return p;
+}
+
+fn main() {
+    let p = keep(get_doubler());
+    let q = p;
+    if sum(sum(1, 2), sum(19, 20)) != 42 {
+        panic "sum failed";
+    }
+    let n = 1 + sum(40, 1);
+    if n != 42 {
+        panic "nested sum failed";
+    }
+}
+== tests_hir_ffi_cli__hir_lowers_and_runs_ffi_calls_2 E0410
+use thread::{join, spawn};
+
+extern "sum" {
+    fn sum(int a, int b) -> int;
+}
+
+fn work() -> int {
+    return sum(40, 2);
+}
+
+fn main() {
+    let t = match spawn(fn () => work()) {
+        Result::Ok(t) => t,
+        Result::Err(_) => panic "spawn failed",
+    };
+    let r = match join(t) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic "the thread's extern call failed",
+    };
+    if r + sum(0, 0) != 42 {
+        panic "wrong sum";
+    }
+}
+== tests_hir_ffi_cli__hir_lowers_and_runs_ffi_calls_3 E0410
+extern "sum" {
+    fn sum_array(Vec<int> arr, int n) -> int;
+}
+
+fn main() {
+    let v: Vec<int> = [1, 2, 3];
+    if sum_array(v, 3) != 6 {
+        panic "Vec argument failed";
+    }
+    let fixed: [int; 3] = [10, 20, 12];
+    if sum_array(fixed, 3) != 42 {
+        panic "fixed array argument failed";
+    }
+    if sum_array([4, 5], 2) != 9 {
+        panic "literal argument failed";
+    }
+}
+== tests_hir_ffi_cli__hir_lowers_and_runs_ffi_calls_4 E0410
+extern "sum" {
+    fn scale_floats(Vec<float32> xs, int n, float32 k);
+    fn sum_floats(Vec<float32> xs, int n) -> float;
+}
+
+fn main() {
+    let v: Vec<float32> = [0.5, 1.5, -2.0];
+    scale_floats(v, 3, 2.0);
+    if v[0] != 1.0 || v[1] != 3.0 || v[2] != -4.0 {
+        panic "Vec<float32> was not written in place";
+    }
+    if sum_floats(v, 3) != 0.0 {
+        panic "Vec<float32> sum failed";
+    }
+    let w: Vec<float32> = Vec::new();
+    w.push(0.1);
+    w.push(0.2);
+    scale_floats(w, 2, 10.0);
+    if w[0] != (1.0 as float32) || w[1] != (2.0 as float32) {
+        panic "pushed Vec<float32> was not written";
+    }
+    if sum_floats([1.0, 2.5], 2) != 3.5 {
+        panic "literal Vec<float32> argument failed";
+    }
+}
+== tests_hir_ffi_cli__hir_lowers_and_runs_ffi_calls_5 E0410
+use ffi::types::{ConstBytes};
+use string::{format, to_bytes};
+
+extern "sum" {
+    fn sum_bytes(ConstBytes data, int n) -> int;
+    fn sum_bytes_after_cb(ConstBytes data, int n, fn(int n) -> int cb) -> int;
+}
+
+fn churn(int n) -> int {
+    let i = 0;
+    let keep = "";
+    while i < 20000 {
+        keep = format("%i-%i", i, n);
+        i = i + 1;
+    }
+    return keep.len();
+}
+
+fn main() {
+    let s = format("%s%s", "AB", "C");
+    if sum_bytes(s, 3) != 65 + 66 + 67 {
+        panic "string view failed";
+    }
+    let v: Vec<byte> = to_bytes("ab");
+    let m = sum_bytes(v, 2);
+    if m != 97 + 98 || v[0] != (97 as byte) {
+        panic "Vec<byte> view failed";
+    }
+    let k = sum_bytes_after_cb(format("%s%s", "xy", "z"), 3, churn);
+    if k != 120 + 121 + 122 {
+        panic "view did not survive the callback";
+    }
+}
+== tests_hir_ffi_cli__hir_lowers_and_runs_ffi_calls_6 E0410
+extern "sum" {
+    fn sum(int a, int b) -> int;
+}
+
+fn forty() -> int {
+    return 40;
+}
+
+const FORTY = forty();
+static let two: int = 2;
+
+fn main() {
+    if sum(FORTY, two) != 42 {
+        panic "global arguments failed";
+    }
+}
+== tests_hir_ffi_cli__hir_lowers_and_runs_ffi_calls_7 E0410
+extern "sum" {
+    fn get_doubler() -> ptr;
+    fn apply_cb(ptr cb, int x) -> int;
+}
+
+class H {
+    pub handle: ptr,
+    live: bool,
+}
+
+impl H {
+    pub fn run(int x) -> int {
+        if self.live {
+            return apply_cb(self.handle, x);
+        }
+        return 0;
+    }
+
+    fn drop() {
+        if self.live {
+            if apply_cb(self.handle, 4) != 8 {
+                panic "drop read a bad handle";
+            }
+            self.live = false;
+        }
+    }
+}
+
+fn main() {
+    let h = new H(get_doubler(), true);
+    if h.run(21) != 42 {
+        panic "ptr field read failed";
+    }
+    h.handle = get_doubler();
+    let p = h.handle;
+    if apply_cb(p, 5) != 10 || h.run(6) != 12 {
+        panic "ptr field write failed";
+    }
+}
+== tests_hir_ffi_cli__hir_lowers_and_runs_ffi_calls_8 E0410
+extern "sum" {
+    fn get_doubler() -> ptr;
+    fn sum_note(ptr tag, int a, int b);
+    fn sum_reset();
+    fn sum_noted() -> int;
+}
+
+fn note(ptr p, int i) {
+    sum_reset();
+    sum_note(p, i, 1);
+}
+
+fn main() {
+    let p = get_doubler();
+    let n = 1100000;
+    let i = 0;
+    while i < n {
+        sum_note(p, 1, 0);
+        i = i + 1;
+    }
+    if sum_noted() != n {
+        panic "void calls in main lost a call";
+    }
+    let j = 0;
+    while j < n {
+        note(p, j);
+        j = j + 1;
+    }
+    if sum_noted() != n {
+        panic "void calls in a callee lost a call";
+    }
+}
+== tests_long_operator_chains_cli__program_1 E0001
+fn main() {
+    let a = 1;
+    let b = 2;
+    let s = "x";
+== tests_long_operator_chains_cli__program_2 E0001
+    let _ = println(C.show());
+}
+== tests_memory_strategy_cli__allocator_names_are_unique_and_the_flag_must_match_the_selected_class_1 E0001
+class Other {}
+class Batch {
+== tests_memory_strategy_cli__cycle_walk_external_classifier_closes_over_owned_paths_1 E0001
+impl RootDfs {
+== tests_memory_strategy_cli__cycle_walk_external_classifier_closes_over_owned_paths_2 E0001
+impl RootDfs {
+    #[no_alloc]
+    pub static fn cycle_keep(int owners, int incoming) -> bool {
+        return incoming >= 2;
+    }
+== tests_memory_strategy_cli__cycle_walk_rejects_non_scalar_and_unbounded_methods_1 E0001
+#[no_alloc] pub static fn cycle_walk(int a, int b) -> bool { return true; }
+== tests_memory_strategy_cli__cycle_walk_rejects_non_scalar_and_unbounded_methods_2 E0001
+#[no_alloc] pub static fn cycle_walk(int a, int b) -> int { if available() { return 1; } return 0; }
+== tests_memory_strategy_cli__cycle_walk_rejects_non_scalar_and_unbounded_methods_3 E0001
+#[no_alloc] pub static fn cycle_walk(int a, int b) -> int { while b > 0 { b = b >> 1; } return b; }
+== tests_memory_strategy_cli__cycle_walk_reuses_discovery_storage_for_counts_labels_and_deep_frames_1 E0001
+impl LongCycles {
+== tests_memory_strategy_cli__cycle_walk_reuses_discovery_storage_for_counts_labels_and_deep_frames_2 E0001
+impl LongCycles {
+    #[no_alloc]
+    pub static fn cycle_keep(int owners, int incoming) -> bool {
+        return incoming >= 2;
+    }
+== tests_namespace__macro_provider_parse_error_is_reported_at_the_use_sites_1 E0001
+use macro::{TypeDecl, Code, raw};
+pub trait Broken
+derive Named(TypeDecl t) -> Code { return raw(""); }
+derive Twice(TypeDecl t) -> Code { return raw(""); }
+== tests_native_jit_cli__extern_structs_are_named_from_another_module_1 E0410
+extern struct Point {
+    x: int32,
+    y: int32,
+};
+extern struct Flag {
+    at: Point,
+    on: bool,
+};
+extern "sum" {
+    fn flag_fill(mut Flag f, int x);
+}
+fn origin() -> Flag {
+    return { at: { x: 0, y: 0 }, on: false };
+}
+== tests_package_cache_cli__a_kept_package_repeats_its_warnings_1 E0001
+fn main() {
+    let n = 0;
+    let f = fn () use (mut n) { n += 1; };
+    f();
+== tests_package_cli__host_byte_allocator_handles_growth_and_failed_resize_1 E0414
+use mem::host::{alloc, resize, free};
+use mem::raw::{store64, load64};
+use string::{from_bytes, to_bytes};
+
+#[no_alloc]
+fn probe() -> int {
+    let p = alloc(16);
+    if p == 0 {
+        return -1;
+    }
+    store64(p, 42);
+    if resize(p, 16, 12345) != 0 {
+        return -2;
+    }
+    let q = resize(p, 16, 32);
+    if q == 0 {
+        free(p, 16);
+        return -3;
+    }
+    let answer = load64(q);
+    free(q, 32);
+    return answer;
+}
+
+extern fn check_host() -> int {
+    return probe();
+}
+
+extern fn roundtrip(int n) -> int {
+    let bytes: Vec<byte> = [];
+    for i in 0..n {
+        bytes.push(65 as byte);
+    }
+    let text = match from_bytes(bytes) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "invalid",
+    };
+    bytes[0] = 66 as byte;
+    let copy = to_bytes(text);
+    return (bytes[0] as int) + (copy[0] as int) + copy.len();
+}
+
+extern fn grow(int n) -> int {
+    let xs: Vec<int> = Vec::new();
+    let i = 0;
+    while i < n {
+        xs.push(i);
+        i += 1;
+    }
+    return xs[n - 1];
+}
+== tests_package_cli__host_code_coil_calls_may_call_an_extern_fn_1 E0410
+extern "engine" {
+    fn engine_step(int x) -> int;
+}
+extern fn twice(int x) -> int {
+    return x * 2;
+}
+extern fn run(int x) -> int {
+    return engine_step(x) * 10;
+}
+== tests_package_cli__loaded_programs_keep_apart_and_let_go_1 E0100
+use thread::{join, spawn};
+
+class Cell {
+    pub at: int,
+}
+
+static let total: int = 0;
+
+fn work(int n) -> int {
+    return n * SCALE;
+}
+
+extern fn cell(int n) -> Cell {
+    return new Cell(n * SCALE);
+}
+
+extern fn value(Cell c) -> int {
+    return c.at;
+}
+
+extern fn add(int n) -> int {
+    total = total + (match spawn(work, n) {
+        Result::Ok(t) => match join(t) {
+            Result::Ok(v) => v,
+            Result::Err(_) => -1,
+        },
+        Result::Err(_) => -2,
+    });
+    return total;
+}
+
+extern fn fails(int n) -> int {
+    if n >= 0 {
+        panic "it fails";
+    }
+    return n;
+}
+== tests_package_cli__package_with_native_lock_finds_library_in_cache_or_beside_exe_1 E0410
+extern "sum" {
+    fn sum(int a, int b) -> int;
+}
+
+fn main() {
+    let n = sum(40, 2);
+    if n != 42 {
+        panic "sum failed";
+    }
+}
+== tests_pipeline__auto_par_extern_call_hint_stays_sequential_1 E0410
+extern "plugin" {
+    fn noop(int x) -> int;
+}
+fn poke(int n) -> int {
+    let _ = noop(n);
+    return n;
+}
+fn rec(int n) -> int {
+    if n <= 1 { return poke(n); }
+    return rec(n - 1) + rec(n - 2);
+}
+fn main() {
+    rec(3);
+}
+== tests_pipeline__broken_effect_declarations_are_errors_3 E0413
+static let HITS: int = 0;
+trait Area<A> {
+    pure fn area(A self) -> int;
+}
+class Sq {
+    pub side: int,
+}
+impl Area for Sq {
+    fn area(Sq self) -> int {
+        HITS = HITS + 1;
+        return self.side;
+    }
+}
+== tests_pipeline__class_invariants_hold_after_construction_and_pub_methods_1 E0001
+class Account
+    invariant self.balance >= 0, "no overdraft"
+{
+    balance: int,
+}
+
+impl Account {
+    pub static fn open(int start) -> Account {
+        return new Account(start);
+    }
+
+    pub fn deposit(int amount) {
+        self.balance = self.balance + amount;
+    }
+
+    pub fn withdraw(int amount) -> int {
+        // A private helper may break the invariant for a while.
+        self.take(amount + 1);
+        self.balance = self.balance + 1;
+        return self.balance;
+    }
+
+    fn take(int amount) {
+        self.balance = self.balance - amount;
+    }
+}
+
+fn main() {
+    let a = Account::open(10);
+    a.deposit(5);
+    if !(a.withdraw(15) == 0) {
+        panic "assertion failed";
+    }
+    CASE
+}
+== tests_pipeline__class_invariants_hold_after_construction_and_pub_methods_2 E0202
+fn main() {
+let _ = Account::open(-1);
+}
+== tests_pipeline__class_invariants_hold_after_construction_and_pub_methods_3 E0102
+class C
+    invariant self.n
+{
+    pub n: int,
+}
+
+fn main() {
+    let _ = new C(1);
+}
+== tests_pipeline__compile_test_emits_nothing_when_checker_rejects_1 E0102
+fn main() {
+    let x: int = "nope";
+}
+== tests_pipeline__direct_wait_owner_is_site_specific_and_absent_from_archives_1 E0100 E0104
+fn main() {
+let token = new Token(11);
+}
+== tests_pipeline__extern_call_lowers_to_extern_call_1 E0410
+extern "plugin" {
+    fn add(int a, int b) -> int;
+}
+fn main() { let _ = add(1, 2); }
+== tests_pipeline__granted_extern_block_emits_ffi_load_1 E0410
+extern "plugin" {
+    fn noop(int x) -> int;
+}
+fn main() { let _ = noop(1); }
+== tests_pipeline__idiomatic_spellings_compile_like_the_longhand_1 E0100
+fn main() {
+let t = 0; let i = 0; while i < n { t += match o { Some(v) => v, None => i }; i += 1; } return t;
+}
+== tests_pipeline__idiomatic_spellings_compile_like_the_longhand_2 E0100
+fn main() {
+let t = 0; let i = 0; while i < n { t += o ?? i; i += 1; } return t;
+}
+== tests_pipeline__idiomatic_spellings_compile_like_the_longhand_3 E0100 E0101
+fn main() {
+let t = 0; for i in 0..n { let p = match slice_bytes(s, i, i + 2) { Ok(x) => x, Err(_) => "" }; t += p.len(); } return t;
+}
+== tests_pipeline__loop_invariants_and_decreases_are_checked_1 E0001
+fn sum_to(int n) -> int {
+    let i = 0;
+    let s = 0;
+    while i < n
+        invariant i <= n
+        decreases n - i
+    {
+        s = s + i;
+        i = i + 1;
+    }
+    return s;
+}
+
+fn stuck(int n) {
+    let i = 0;
+    while i < n
+        decreases n - i
+    {
+        if i == 2 {
+            continue;
+        }
+        i = i + 1;
+    }
+}
+
+fn total(Vec<int> xs) -> int {
+    let t = 0;
+    for x in xs
+        invariant t >= 0, "only positives"
+    {
+        t = t + x;
+    }
+    return t;
+}
+
+fn main() {
+    if !(sum_to(5) == 10) {
+        panic "assertion failed";
+    }
+    let v: Vec<int> = Vec::new();
+    v.push(3);
+    v.push(4);
+    if !(total(v) == 7) {
+        panic "assertion failed";
+    }
+    let w: Vec<int> = Vec::new();
+    w.push(3);
+    w.push(-9);
+    CASE
+}
+== tests_pipeline__rejected_module_reports_each_mistake_once_2 E0101
+fn main() {
+    missing_fn();
+}
+== tests_pipeline__rejected_module_reports_each_mistake_once_3 E0100
+fn main() {
+    let _ = not_defined + 1;
+}
+== tests_pipeline__run_contracts_src_1 E0001
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn say(string s) {
+    write(stdout(), to_bytes(s));
+}
+
+fn num(int n) -> string {
+    return format("%i", n);
+}
+
+fn half(int n) -> int
+    requires n >= 0, "negative"
+{
+    return n / 2;
+}
+
+fn clamp(int n) -> int
+    ensures result >= 0 && result <= 10
+{
+    if n < 0 {
+        return n;
+    }
+    return match n {
+        0 => 0,
+        default => cap(n),
+    };
+}
+
+fn cap(int n) -> int {
+    if n > 10 {
+        return 10;
+    }
+    return n;
+}
+
+fn parse(int n) -> Result<int, string>
+    ensures match result { Result::Ok(v) => v > 0, Result::Err(_) => true }
+{
+    let v = checked(n)?;
+    return Result::Ok(v - 5);
+}
+
+fn checked(int n) -> Result<int, string> {
+    if n < 0 {
+        return Result::Err("neg");
+    }
+    return Result::Ok(n);
+}
+
+class Counter {
+    pub n: int,
+}
+
+impl Counter {
+    pub fn bump(int by)
+        requires by > 0
+        ensures self.n > 0
+    {
+        self.n = self.n + by;
+    }
+}
+
+fn main() {
+    say(num(half(8)));
+    say(num(clamp(4)) + num(clamp(40)));
+    let c = new Counter(0);
+    c.bump(2);
+    say(num(c.n));
+    let ok = match parse(-1) {
+        Result::Ok(_) => "ok",
+        Result::Err(e) => e,
+    };
+    say(ok);
+    say("|");
+    CASE
+}
+== tests_pipeline__trait_method_contracts_apply_to_every_impl_1 E0001
+trait Area<T> {
+    fn area(T x) -> int
+        requires x > 0, "positive"
+        ensures result >= 0
+    {}
+}
+
+impl Area for int {
+    pub fn area(int n) -> int ensures result < 100 {
+        return n * n - 5;
+    }
+}
+
+fn show<T: Area>(T x) -> int {
+    return x.area();
+}
+
+fn main() {
+    if !(show(3) == 4) {
+        panic "assertion failed";
+    }
+    CASE
+}
+== tests_pipeline__trait_method_contracts_apply_to_every_impl_2 E0119 E0153
+trait Area<T> {
+    fn area(T x) -> int requires x > 0 {}
+}
+
+impl Area for int {
+    pub fn area(int n) -> int requires n < 10 { return n; }
+}
+
+fn main() {
+    let _ = area(2);
+}
+== tests_pipeline__variadic_extern_argument_from_unannotated_local_1 E0410
+extern "plugin" {
+    fn sum_n(int n, ...) -> int;
+}
+fn main() {
+    let i = 0;
+    let x = 1.5;
+    let _ = sum_n(2, i, x);
+}

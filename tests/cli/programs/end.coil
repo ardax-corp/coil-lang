@@ -1,0 +1,23 @@
+// @run []
+// @ends [1, "main\ndropped a\n", "panic: in a drop at main.coil:13:12"]
+use io::sync::println;
+
+class Res {
+    pub name: string,
+}
+
+impl Res {
+    fn drop() {
+        let _ = println("dropped " + self.name);
+        if self.name == "a" {
+            panic "in a drop";
+        }
+    }
+}
+
+static let kept: Vec<Res> = [];
+
+fn main() {
+    kept.push(new Res("a"));
+    let _ = println("main");
+}

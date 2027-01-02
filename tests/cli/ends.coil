@@ -1,0 +1,33 @@
+// Programs that end with a panic. In `ends.txt` each has a line `== NAME`, then the first line
+// of its errors, what it prints with `\n` for the end of a line, and its text.
+use cli::bench::{Folder, finished, with_library};
+use io::file::read_text;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+/// What is wrong with how the programs end at `level`, a line for each.
+fn wrong(string level) -> string {
+    let out: Vec<string> = [];
+    for part in ("\n" + read_text("tests/cli/ends.txt").unwrap_or("")).split("\n== ") {
+        if part != "" {
+            let lines = part.split("\n");
+            let name = lines.remove(0).unwrap_or("");
+            let panic_line = lines.remove(0).unwrap_or("");
+            let prints = lines.remove(0).unwrap_or("").replace_all("\\n", "\n");
+            let f = Folder::new("ends");
+            f.holds("main.coil", lines.join("\n") + "\n");
+            let r = f.ran(with_library(["run", level, "main.coil"]));
+            if r.code != 1 || r.out != prints || !r.err.contains(panic_line + "\n") {
+                out.push(name + " at " + level + ": " + r.told());
+            }
+        }
+    }
+    return out.join("\n");
+}
+
+test("each says why and where, and keeps what it printed") {
+    for level in ["-O0", "-O2"] {
+        let said = wrong(level);
+        assert!(said == "", said);
+    }
+}

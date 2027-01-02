@@ -1,0 +1,10 @@
+// library sum of examples/sum.c
+// ends with panic: FFI string contains an interior NUL
+extern "sum" {
+    fn str_len(string s) -> int;
+}
+
+fn main() {
+    let s = "a" + "\0" + "b";
+    let _ = str_len(s);
+}

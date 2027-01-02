@@ -1,0 +1,17 @@
+// @run []
+// @ends [1, "one\n20\n25\n", "panic: division by zero at main.coil:8:11"]
+use io::sync::println;
+use string::format;
+
+#[inline(never)]
+fn half(int n) -> int {
+    return 100 / n;
+}
+
+fn main() {
+    let _ = println("one");
+    let v: Vec<int> = [5, 4, 0];
+    for n in v {
+        let _ = println(format("%i", half(n)));
+    }
+}

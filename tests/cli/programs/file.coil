@@ -1,0 +1,21 @@
+// @run ["out", "text π"]
+// @ends [0, "", "", {"out": "text π"}]
+// @run ["out", ""]
+// @ends [0, "", "", {"out": ""}]
+// @run ["d", "a directory"] {"files": {"d/": ""}}
+// @ends [23, "", ""]
+// @run ["no/out", "no parent"]
+// @ends [23, "", ""]
+use env::{args, exit};
+use io::file::write_text;
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    match write_text(a[1], a[2]) {
+        Result::Ok(_) => exit(0),
+        Result::Err(_) => exit(23),
+    }
+}

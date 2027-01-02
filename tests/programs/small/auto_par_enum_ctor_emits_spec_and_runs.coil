@@ -1,0 +1,26 @@
+// @output 17711
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+enum Tree {
+    Leaf,
+    Node(Tree, Tree),
+}
+
+fn build(int n) -> Tree {
+    if n <= 1 {
+        return Tree::Leaf();
+    }
+    return Tree::Node(build(n - 1), build(n - 2));
+}
+
+fn leaves(Tree t) -> int {
+    return match t {
+        Tree::Leaf => 1,
+        Tree::Node(l, r) => leaves(l) + leaves(r),
+    };
+}
+
+fn main() {
+    write(stdout(), to_bytes(format("%i", leaves(build(21)))));
+}

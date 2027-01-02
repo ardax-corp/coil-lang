@@ -1,0 +1,17 @@
+// @output 328350
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn sq(int i) -> int {
+    return i * i;
+}
+
+fn main() {
+    let acc = 0;
+    let i = 0;
+    while i < 100 {
+        acc = acc + sq(i);
+        i = i + 1;
+    }
+    write(stdout(), to_bytes(format("%i", acc)));
+}

@@ -1,0 +1,38 @@
+// @run []
+// @ends [0, "", ""]
+// @run ["no match"]
+// @ends [0, "", ""]
+// @run ["="]
+// @ends [0, "", ""]
+// @run ["=right", "left="]
+// @ends [0, "rightrightleft", ""]
+// @run ["a=b=c", "α=🍎", "missing", "a=b"]
+// @ends [0, "b=cab=c🍎α🍎bab", ""]
+// @run ["xxxxxxxxxxxxxxxxxxxxxxxx=y"]
+// @ends [0, "yxxxxxxxxxxxxxxxxxxxxxxxxy", ""]
+// @run ["α=π", "", "=x", "none", "a=b=c", "α=π", "", "=x", "none", "a=b=c", "α=π", "", "=x", "none", "a=b=c", "α=π", "", "=x", "none", "a=b=c", "α=π", "", "=x", "none"]
+// @ends [0, "παπxxb=cab=cπαπxxb=cab=cπαπxxb=cab=cπαπxxb=cab=cπαπxx", ""]
+use text::Searchable;
+use env::{args, exit};
+use string::to_bytes;
+use io::{write, stdout};
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    let i = 1;
+    while i < a.len() {
+        match a[i].split_once("=") {
+            Option::Some(parts) => {
+                let (k, v) = parts;
+                let _ = write(stdout(), to_bytes(v));
+                let _ = write(stdout(), to_bytes(k));
+                let _ = write(stdout(), to_bytes(v));
+            },
+            Option::None => {},
+        }
+        i = i + 1;
+    }
+}

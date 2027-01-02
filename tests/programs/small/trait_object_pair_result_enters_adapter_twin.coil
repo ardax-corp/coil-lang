@@ -1,0 +1,52 @@
+// @output 106
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+trait Measure<T> {
+    fn span(T x) -> (int, int) {}
+    fn get(T x) -> Option<int> {}
+}
+
+class A {
+    pub n: int,
+}
+
+class B {
+    pub m: int,
+}
+
+impl Measure for A {
+    fn span(A a) -> (int, int) {
+        return (a.n, a.n + 1);
+    }
+    fn get(A a) -> Option<int> {
+        return Some(a.n);
+    }
+}
+
+impl Measure for B {
+    fn span(B b) -> (int, int) {
+        return (b.m, 0);
+    }
+    fn get(B b) -> Option<int> {
+        return None;
+    }
+}
+
+fn total(Vec<Measure> xs) -> int {
+    let t = 0;
+    for x in xs {
+        let (a, b) = x.span();
+        t = t + a + b;
+        t = t + match x.get() {
+            Some(v) => v,
+            None => 100,
+        };
+    }
+    return t;
+}
+
+fn main() {
+    let xs: Vec<Measure> = [new A(1), new B(2)];
+    let _ = write(stdout(), to_bytes(format("%i", total(xs))));
+}

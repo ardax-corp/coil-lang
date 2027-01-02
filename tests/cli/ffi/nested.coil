@@ -1,0 +1,27 @@
+// library sum of examples/sum.c
+// prints 8 8 100 300\n
+use io::sync::println;
+use string::format;
+
+extern struct Point {
+    x: int32,
+    y: int32,
+};
+
+extern struct Flag {
+    at: Point,
+    on: bool,
+};
+
+extern "sum" {
+    fn flag_flip(Flag f) -> Flag;
+    fn point_make(int x, int y) -> Point;
+}
+
+fn main() {
+    let g = flag_flip({ at: { x: 7, y: 8 }, on: false });
+    let a = g.at.x;
+    let p = point_make(100, 200);
+    let q = point_make(300, 400);
+    let _ = println(format("%i %i %i %i", a, g.at.x, p.x, q.x));
+}

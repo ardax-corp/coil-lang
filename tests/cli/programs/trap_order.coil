@@ -1,0 +1,30 @@
+// @run []
+// @ends [1, "", "panic: integer overflow at main.coil:26:10"]
+use io::stdout;
+use io::sync::write_all;
+use string::to_bytes;
+
+class Point {
+    pub x: int,
+    pub y: int,
+}
+
+impl Point {
+    pub fn sum() -> int {
+        return self.x + self.y;
+    }
+}
+
+fn noisy(int a) -> int {
+    write_all(stdout(), to_bytes("noisy ran\n"));
+    return a + 1;
+}
+
+fn main() {
+    let p = new Point(1, 2);
+    let acc = 9223372036854775806;
+    acc = acc + p.sum() + noisy(1);
+    if acc == 0 {
+        write_all(stdout(), to_bytes("zero\n"));
+    }
+}

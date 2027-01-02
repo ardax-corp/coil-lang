@@ -1,0 +1,7 @@
+// @run []
+// @ends [0, "hello, world\n", ""]
+use io::sync::println;
+
+fn main() {
+    let _ = println("hello, world");
+}

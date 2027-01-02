@@ -1,0 +1,42 @@
+// @output 499505 999008
+use thread::{join, spawn};
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+enum Mode {
+    Fast,
+    Slow,
+}
+
+class Job {
+    pub name: string,
+    pub mode: Mode,
+    pub data: Vec<int>,
+}
+
+fn weigh(Job j) -> int {
+    let t = j.name.len();
+    for x in j.data {
+        t += x;
+    }
+    return match j.mode {
+        Mode::Fast => t,
+        Mode::Slow => t * 2,
+    };
+}
+
+fn make(string name, Mode mode) -> Job {
+    let data: Vec<int> = Vec::new();
+    for i in 0..1000 {
+        data.push(i);
+    }
+    return new Job(name, mode, data);
+}
+
+fn main() {
+    let early = make("early", Mode::Fast());
+    let a = join(spawn(weigh, early)?)?;
+    let late = make("late", Mode::Slow());
+    let b = join(spawn(weigh, late)?)?;
+    write(stdout(), to_bytes(format("%i %i", a, b)));
+}

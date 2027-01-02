@@ -1,0 +1,30 @@
+// @output tasks 235\nthread 4950\n
+use io::sync::println;
+use string::format;
+use thread::{spawn, join};
+use task::{scope, Scope, yield_now};
+
+fn work(int n) -> int {
+    let i = 0;
+    let acc = 0;
+    while i < n {
+        acc = acc + i;
+        yield_now();
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn main() {
+    let t = match spawn(fn () => work(100)) {
+        Result::Ok(t) => t,
+        Result::Err(_) => panic "no thread",
+    };
+    let r = scope(fn (Scope s) {
+        let a = s.spawn(fn () => work(10));
+        let b = s.spawn(fn () => work(20));
+        return a.join().unwrap_or(0) + b.join().unwrap_or(0);
+    });
+    let _ = println(format("tasks %i", r.unwrap_or(-1)));
+    let _ = println(format("thread %i", join(t).unwrap_or(-1)));
+}

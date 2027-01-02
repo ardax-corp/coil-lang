@@ -1,0 +1,28 @@
+// @output 10.0
+use io::{stdout, write};
+use string::{format, to_bytes};
+use thread::SharedBuffer;
+
+fn fail(int i) {
+    panic format("bad %i", i);
+}
+
+#[inline(never)]
+fn sum(SharedBuffer<float32> b, Vec<int> v, int n) -> float {
+    let s = 0.0;
+    let i = 0;
+    while i < n {
+        if i >= v.len() {
+            fail(i);
+        }
+        s = s + (b.get(i) as float) + (v[i] as float);
+        i += 1;
+    }
+    return s;
+}
+
+fn main() {
+    let b: SharedBuffer<float32> = SharedBuffer::new(4);
+    let v: Vec<int> = Vec::from([1, 2, 3, 4]);
+    let _ = write(stdout(), to_bytes(format("%f", sum(b, v, 4))));
+}

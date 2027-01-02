@@ -1,0 +1,23 @@
+// @output 2
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+#[inline(never)]
+fn count(Vec<int> v) -> int
+    ensures result >= 0
+{
+    return v.len();
+}
+
+#[inline(never)]
+fn at(Vec<int> v, int i) -> int {
+    let n = count(v);
+    if i < 0 || i >= n {
+        return -1;
+    }
+    return n;
+}
+
+fn main() {
+    write(stdout(), to_bytes(format("%i", at(Vec::from([1, 2]), 1))));
+}

@@ -1,0 +1,15 @@
+use thread::{join, spawn};
+
+fn work() -> int {
+    return 21;
+}
+
+extern fn twice() -> int {
+    return match spawn(work) {
+        Result::Ok(t) => match join(t) {
+            Result::Ok(v) => v * 2,
+            Result::Err(_) => -1,
+        },
+        Result::Err(_) => -2,
+    };
+}

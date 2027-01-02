@@ -1,0 +1,40 @@
+// @run ["a"]
+// @ends [1, "", "panic: index out of bounds at main.coil:22:11"]
+// @run ["", "x"]
+// @ends [1, "", "panic: index out of bounds at main.coil:22:11"]
+// @run ["a", "x"]
+// @ends [97, "", ""]
+// @run ["a", "x", "x"]
+// @ends [1, "", "panic: index out of bounds at main.coil:22:11"]
+// @run ["a", "x", "x", "x"]
+// @ends [1, "", "panic: index out of bounds at main.coil:22:11"]
+// @run ["🍎", "x"]
+// @ends [240, "", ""]
+// @run ["🍎", "x", "x"]
+// @ends [159, "", ""]
+// @run ["🍎", "x", "x", "x", "x"]
+// @ends [142, "", ""]
+// @run ["🍎", "x", "x", "x", "x", "x"]
+// @ends [1, "", "panic: index out of bounds at main.coil:22:11"]
+use env::{args, exit};
+
+fn read(string s, int i) -> int {
+    return s[i] as int;
+}
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    if a.len() < 2 {
+        exit(88);
+    }
+    let rows: Vec<string> = Vec::new();
+    rows.push("saved:" + a[1]);
+    let code = read(a[1], a.len() - 3);
+    if rows.len() != 1 {
+        exit(89);
+    }
+    exit(code);
+}

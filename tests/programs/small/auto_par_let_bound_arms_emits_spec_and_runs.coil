@@ -1,0 +1,16 @@
+// @output 17711
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn fib(int n) -> int {
+    if n <= 1 {
+        return n;
+    }
+    let a = fib(n - 1);
+    let b = fib(n - 2);
+    return a + b;
+}
+
+fn main() {
+    write(stdout(), to_bytes(format("%i", fib(22))));
+}

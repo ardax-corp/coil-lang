@@ -1,0 +1,14 @@
+// @run []
+// @ends [7, "", ""]
+// @run [] {"env": {"SAMPLE": "π"}}
+// @ends [0, "", ""]
+// @run [] {"env": {"SAMPLE": "empty"}}
+// @ends [7, "", ""]
+use env::{var, exit};
+
+fn main() {
+    let s = var("SAMPLE").ok() ?? "empty";
+    if s == "empty" {
+        exit(7);
+    }
+}

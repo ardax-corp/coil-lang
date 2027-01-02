@@ -1,0 +1,24 @@
+// @output 20.0
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn at(Vec<float> v, int i) -> float {
+    let x = v[i];
+    return x + x;
+}
+
+#[realtime]
+fn total(Vec<float> v, int n) -> float {
+    let t = 0.0;
+    let i = 0;
+    while i < n {
+        t = t + at(v, i);
+        i += 1;
+    }
+    return t;
+}
+
+fn main() {
+    let v: Vec<float> = [1.0, 2.0, 3.0, 4.0];
+    write(stdout(), to_bytes(format("%f", total(v, 4))));
+}

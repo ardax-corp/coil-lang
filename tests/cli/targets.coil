@@ -1,0 +1,220 @@
+// `coil package --target` and `coil targets`: what is made for other machines without anything
+// of theirs here, and what is refused.
+use cli::bench::{Folder, Ran, finished, with_library};
+use io::file::read_bytes;
+use tests::assert;
+use text::{Joined, Searchable};
+
+/// Runs `coil` with no kit but those in the folder `kits` of `f`.
+fn alone(Folder f, Vec<string> args) -> Ran {
+    let c = f.coil(args);
+    c.env("COIL_TARGETS_DIR", f.at("kits"));
+    c.env("HOME", f.at("home"));
+    return finished(c);
+}
+
+/// A folder with a program.
+fn start() -> Folder {
+    let f = Folder::new("targets");
+    f.holds("app.coil", "use io::sync::println;\nfn main() { let _ = println(\"hello\"); }\n");
+    return f;
+}
+
+/// Packages `app.coil` as `file` with `more`.
+fn packaged(Folder f, string file, Vec<string> more) -> Ran {
+    let args: Vec<string> = ["package", "app.coil", "-o", file];
+    for x in more {
+        args.push(x);
+    }
+    return alone(f, with_library(args));
+}
+
+/// The number of `n` bytes at `at`, the lowest first.
+fn number(Vec<byte> held, int at, int n) -> int {
+    let out = 0;
+    for i in 0..n {
+        out = out * 256 + (held[at + n - 1 - i] as int);
+    }
+    return out;
+}
+
+/// The format of an object and the machine it is for.
+fn kind(Vec<byte> held) -> string {
+    let first = number(held, 0, 4);
+    if first == 0x464C457F {
+        return "elf " + number(held, 18, 2).show();
+    }
+    if first == 0xFEEDFACF {
+        return "mach-o " + (number(held, 4, 4) % 256).show();
+    }
+    return "coff " + number(held, 0, 2).show();
+}
+
+/// The platform of a Mach-O object and the oldest system it runs on.
+fn platform(Vec<byte> held) -> string {
+    let at = 32;
+    for _ in 0..number(held, 16, 4) {
+        if number(held, at, 4) == 0x32 {
+            return number(held, at + 8, 4).show() + " from " +
+                   (number(held, at + 12, 4) / 65536).show();
+        }
+        at = at + number(held, at + 4, 4);
+    }
+    return "none";
+}
+
+test("an object for every machine") {
+    let f = start();
+    for (triple, want) in [
+        ("x86_64-unknown-linux-musl", "elf 62"),
+        ("aarch64-unknown-linux-musl", "elf 183"),
+        ("x86_64-apple-darwin", "mach-o 7"),
+        ("aarch64-apple-darwin", "mach-o 12"),
+        ("x86_64-pc-windows-gnu", "coff 34404"),
+        ("aarch64-linux-android", "elf 183"),
+        ("x86_64-linux-android", "elf 62"),
+        ("aarch64-apple-ios", "mach-o 12"),
+    ] {
+        let r = packaged(f, triple + ".o", ["--target", triple, "--emit", "obj"]);
+        assert!(r.is_fine() && (r.out + r.err).contains("for " + triple), r.told());
+        let held = read_bytes(f.at(triple + ".o"))?;
+        assert!(kind(held) == want, triple + " is " + kind(held));
+    }
+}
+
+test("an object for a phone says which one and since when") {
+    let f = start();
+    for (triple, want) in [
+        ("aarch64-apple-ios", "2 from 14"),
+        ("aarch64-apple-ios-sim", "7 from 14"),
+    ] {
+        let r = packaged(f, "app.o", ["--target", triple, "--emit", "obj"]);
+        assert!(r.is_fine() && (r.out + r.err).contains("Xcode"), r.told());
+        let held = read_bytes(f.at("app.o"))?;
+        assert!(platform(held) == want, triple + " is " + platform(held));
+    }
+}
+
+test("a machine described in a file is as the one coil has") {
+    let f = start();
+    let text = "format = 1
+name = \"my-linux-arm64\"
+arch = \"aarch64\"
+object = \"elf\"
+c_abi = \"aapcs64\"
+os_name = \"linux\"
+env = \"gnu\"
+";
+    f.holds("board.toml", text);
+    f.holds("kits/my-linux-arm64/target.toml", text);
+    let own = packaged(f, "own.o", ["--target", "aarch64-unknown-linux-gnu", "--emit", "obj"]);
+    assert!(own.is_fine(), own.told());
+    let want = read_bytes(f.at("own.o"))?;
+    for named in [f.at("board.toml"), "my-linux-arm64"] {
+        let r = packaged(f, "told.o", ["--target", named, "--emit", "obj"]);
+        assert!(r.is_fine() && (r.out + r.err).contains("for my-linux-arm64"), r.told());
+        assert!(read_bytes(f.at("told.o"))? == want, named + " gives other bytes");
+    }
+    let whole = packaged(f, "app", ["--target", f.at("board.toml")]);
+    assert!(!whole.is_fine() && whole.err.contains("`--emit obj`"), whole.told());
+}
+
+test("constants take no section of their own on Windows") {
+    let f = Folder::new("targets");
+    let found: Vec<int> = [];
+    for n in [1, 300] {
+        let lines: Vec<string> = ["use io::sync::println;", "fn main() {"];
+        for i in 0..n {
+            lines.push("    let _ = println(\"constant number " + i.show() + "\");");
+        }
+        lines.push("}\n");
+        f.holds("app.coil", lines.join("\n"));
+        let r = packaged(f, "app.o", ["--target", "x86_64-pc-windows-gnu", "--emit", "obj"]);
+        assert!(r.is_fine(), r.told());
+        found.push(number(read_bytes(f.at("app.o"))?, 2, 2));
+    }
+    assert!(found[1] < found[0] + 150, found.show());
+}
+
+test("`comptime if` decides for the machine the program is for") {
+    let f = Folder::new("targets");
+    f.holds(
+        "app.coil",
+        "use target;
+comptime if target::os() == \"windows\" && target::env() == \"gnu\" {
+    fn main() { windows_only(); }
+    fn windows_only() {}
+} else if target::os() == \"macos\" && target::arch() == \"aarch64\" {
+    fn main() { mac_only(); }
+    fn mac_only() {}
+} else {
+    fn main() { not_defined_anywhere(); }
+}
+",
+    );
+    for triple in ["x86_64-pc-windows-gnu", "aarch64-apple-darwin"] {
+        let r = packaged(f, "app.o", ["--target", triple, "--emit", "obj"]);
+        assert!(r.is_fine(), r.told());
+    }
+    let other = packaged(f, "app.o", ["--target", "x86_64-unknown-linux-musl", "--emit", "obj"]);
+    assert!(!other.is_fine() && other.err.contains("not_defined_anywhere"), other.told());
+}
+
+test("what cannot be made is told with what can") {
+    let f = start();
+    let here = alone(f, ["targets", "--json"]).out;
+    // One that is not this machine, and whose processor is another.
+    let other = if here.contains("\"host\":\"aarch64-") {
+        "x86_64-pc-windows-gnu"
+    } else {
+        "aarch64-apple-darwin"
+    };
+    for (args, says) in [
+        (other, "kits"),
+        (other + " --emit obj --target-cpu native", "--target-cpu native"),
+        ("sparc-sun-solaris", "x86_64-pc-windows-gnu"),
+        ("x86_64-pc-windows-msvc", "builds only on"),
+        ("aarch64-apple-ios", "--emit lib"),
+        ("aarch64-apple-ios-sim --emit shared", "--emit lib"),
+        ("x86_64-pc-windows-gnu --emit shared", "Linux and Android"),
+        ("x86_64-apple-darwin --emit shared", "Linux and Android"),
+    ] {
+        let r = packaged(f, "app", ("--target " + args).split(" "));
+        assert!(!r.is_fine() && r.err.contains(says), args + ": " + r.told());
+    }
+}
+
+/// A kit for `triple` in `f`, of the coil `build`, with an empty library.
+fn kit(Folder f, string triple, string build) {
+    f.holds("kits/" + triple + "/libc.a", "");
+    f.holds(
+        "kits/" + triple + "/kit.toml",
+        "format = 1
+triple = \"" + triple + "\"
+coil_build_id = \"" + build + "\"
+lld_flavor = \"elf\"
+pre = []
+libs = [\"libc.a\"]
+post = []
+system = []
+",
+    );
+}
+
+test("a kit of another coil is refused, and `targets` says so") {
+    let f = start();
+    let triple = "x86_64-unknown-linux-musl";
+    kit(f, triple, "0.0.0-another-build");
+    let r = packaged(f, "app", ["--target", triple]);
+    assert!(!r.is_fine() && r.err.contains("another coil"), r.told());
+    let build = alone(f, ["targets", "--build-id"]).out.replace_all("\n", "");
+    let stale = alone(f, ["targets", "--json"]);
+    assert!(stale.out.starts_with("{\"build_id\":\"" + build + "\",\"host\":"), stale.told());
+    let entry = "{\"triple\":\"" + triple + "\",\"dir\":\"" + f.at("kits/" + triple) + "\",\"ok\":";
+    assert!(stale.out.contains(entry + "false,\"reason\":"), stale.told());
+    kit(f, triple, build);
+    let fresh = alone(f, ["targets", "--json"]);
+    assert!(fresh.out.contains(entry + "true,\"reason\":\"\"}"), fresh.told());
+    let table = alone(f, ["targets"]);
+    assert!(table.out.contains(triple) && table.out.contains(f.at("kits")), table.told());
+}

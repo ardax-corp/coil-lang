@@ -1,0 +1,386 @@
+// `coil package`: the program it makes runs as `coil` runs it, and has what was asked for.
+use cli::bench::{Folder, Ran, finished, with_library};
+use conv::parse_int;
+use env::var;
+use io::file::read_bytes;
+use io::file::read_text;
+use io::file::write_bytes;
+use io::fs::create_dir;
+use io::fs::metadata;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+/// The C compiler here.
+fn cc() -> string {
+    return var("CC").ok() ??
+           (if target::os() == "windows" {
+        "gcc"
+    } else {
+        "cc"
+    });
+}
+
+fn must(Ran r) {
+    if !r.is_fine() {
+        panic r.told();
+    }
+}
+
+/// Packages `main.coil` of `f` with `more` as the program `name`.
+fn packaged(Folder f, string name, Vec<string> more) -> Ran {
+    let args: Vec<string> = ["package", "main.coil", "-o", name];
+    for x in more {
+        args.push(x);
+    }
+    return f.ran(with_library(args));
+}
+
+/// Runs the program `name` of `f`.
+fn app(Folder f, string name, Vec<string> args) -> Ran {
+    return finished(f.starts(f.at(name), args));
+}
+
+/// A new folder with `source`, packaged with `more`.
+fn made(string source, Vec<string> more) -> Folder {
+    let f = Folder::new("package");
+    f.holds("main.coil", source);
+    must(packaged(f, "app", more));
+    return f;
+}
+
+fn size(Folder f, string file) -> int {
+    return match metadata(f.at(file)) {
+        Result::Ok(m) => m.size,
+        Result::Err(_) => 0,
+    };
+}
+
+static let HELLO: string = "use io::sync::println;\nfn main() { let _ = println(\"hello\"); }\n";
+
+test("it ends with a panic as `coil` does, with the same output") {
+    let f = Folder::new("package");
+    for part in ("\n" + read_text("tests/cli/ends.txt")?).split("\n== ") {
+        // Two of them: with a task, threads and a static.
+        if part.starts_with("aot_package_") || part.starts_with("a_panic_in_a_drop") {
+            let lines = part.split("\n");
+            for _ in 0..3 {
+                let _ = lines.remove(0);
+            }
+            f.holds("main.coil", lines.join("\n") + "\n");
+            must(packaged(f, "app", ["--profile", "dev"]));
+            let here = f.ran(with_library(["run", "main.coil"]));
+            let own = app(f, "app", []);
+            assert!(here.code == 1 && own.code == 1 && own.out == here.out, own.told());
+            assert!(own.err == here.err, own.err + "\nis not\n" + here.err);
+        }
+    }
+}
+
+test("consts, statics and then main") {
+    let f = made(
+        "use io::sync::println;
+use string::format;
+fn forty() -> int { return 40; }
+const VERSION = forty() + 2;
+const NAMES: Vec<string> = [\"a\", \"bc\", \"def\"];
+static let count: int = forty();
+static let greeting: string = format(\"hi %i\", count + 1);
+fn main() {
+    count = count + 1;
+    let _ = println(format(\"%i %i %s %s\", VERSION, count, greeting, NAMES[2]));
+}
+",
+        [],
+    );
+    let r = app(f, "app", []);
+    assert!(r.code == 0 && r.out == "42 41 hi 41 def\n" && r.err == "", r.told());
+}
+
+test("the program gets its arguments") {
+    let f = made(
+        "use env::args;
+use io::sync::println;
+fn main() {
+    let all = args().unwrap_or([\"\"]);
+    for i in 1..all.len() {
+        let _ = println(all[i]);
+    }
+}
+",
+        [],
+    );
+    let r = app(f, "app", ["one", "two words", "--help", "--root", ""]);
+    assert!(r.out == "one\ntwo words\n--help\n--root\n\n", r.told());
+}
+
+test("a file without main is no program") {
+    let f = Folder::new("package");
+    f.holds("main.coil", "fn side() -> int { return 4; }\n");
+    let r = packaged(f, "app", []);
+    assert!(!r.is_fine() && r.err.contains("has no `main`"), r.told());
+}
+
+test("the same program is the same bytes") {
+    let f = Folder::new("package");
+    f.holds("main.coil", read_text("examples/perf/elem_grid_hot.coil")?);
+    let first: Vec<byte> = Vec::new();
+    for i in 0..3 {
+        // An object: a linker may write down the time.
+        must(packaged(f, "app.o", ["--emit", "obj", "-j", (i + 1).show()]));
+        let held = read_bytes(f.at("app.o"))?;
+        if i == 0 {
+            first = held;
+        }
+        assert!(held == first, "the bytes differ");
+    }
+}
+
+test("a backtrace has the names and lines that the program kept") {
+    let f = Folder::new("package");
+    f.holds(
+        "main.coil",
+        "fn inner(int x) -> int {
+    if x > 2 {
+        panic(\"boom: x too large\");
+    }
+    return x;
+}
+
+fn main() {
+    let v: Vec<int> = [1, 2, 3];
+    let i = inner(v[2]);
+}
+",
+    );
+    let full = "panic: boom: x too large at main.coil:3:8
+  in inner at main.coil:3:8
+  in main at main.coil:10:12\n";
+    for (level, want) in [
+        ("-g2", full),
+        ("-g1", full),
+        ("-g0", "panic: boom: x too large\n  in <unknown>"),
+    ] {
+        must(packaged(f, "app" + level, ["-O0", level]));
+        let c = f.starts(f.at("app" + level), []);
+        c.env("COIL_BACKTRACE", "1");
+        let r = finished(c);
+        assert!(r.code == 1 && r.err.starts_with(want), level + ": " + r.told());
+    }
+}
+
+test("a function that was copied into its caller is in the backtrace") {
+    let f = made(
+        "use io::sync::println;
+fn boom(int i) -> int {
+    return 100 / (i - 1000);
+}
+fn run(int a, int b) -> int {
+    let total = 0;
+    for i in a..b {
+        total = total ^ boom(i);
+    }
+    return total;
+}
+fn main() {
+    let _ = println(run(0, 5000).show());
+}
+",
+        ["-O2", "--fold-calls", "off"],
+    );
+    let r = app(f, "app", []);
+    let want = "  in boom at main.coil:3:11\n  in run at main.coil:8:24\n  in main at main.coil:13:20\n";
+    assert!(r.code == 1 && r.err.contains(want), r.told());
+}
+
+test("symbols are kept or not, and the program is the same") {
+    let f = Folder::new("package");
+    f.holds("main.coil", HELLO);
+    let sizes: Vec<int> = [];
+    for kept in ["none", "debug", "all"] {
+        must(packaged(f, kept, ["--strip-symbols", kept]));
+        assert!(app(f, kept, []).out == "hello\n");
+        sizes.push(size(f, kept));
+    }
+    assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2], sizes.show());
+}
+
+test("the processors it is for") {
+    let f = Folder::new("package");
+    f.holds(
+        "main.coil",
+        "use io::sync::println;
+use string::format;
+fn main() {
+    let v = [1.5, 2.5, 3.5];
+    let _ = println(format(\"%f\", v[0] * v[1] + v[2]));
+}
+",
+    );
+    for cpu in ["baseline", "native"] {
+        must(packaged(f, "app", ["--target-cpu", cpu]));
+        assert!(app(f, "app", []).out == "7.25\n", cpu);
+    }
+    let r = packaged(f, "other", ["--target-cpu", "no-such-cpu"]);
+    assert!(!r.is_fine() && r.err.contains("--target-cpu no-such-cpu"), r.told());
+}
+
+test("the program needs no file but itself") {
+    if target::os() != "windows" {
+        let f = made(HELLO, []);
+        must(finished(f.starts("chmod", ["111", "app"])));
+        assert!(app(f, "app", []).out == "hello\n");
+    }
+}
+
+static let SUM: string = "long long sum_add(long long a, long long b) { return a + b; }\n";
+
+static let ADDS: string = "use io::sync::println;
+extern \"sum\" { fn sum_add(int a, int b) -> int; }
+fn main() { let _ = println(sum_add(5000000000, 2).show()); }
+";
+
+/// The library `sum` in the folder `lib` of `f`, and its file name.
+fn library(Folder f, string lib, string source) -> string {
+    let name = if target::os() == "windows" {
+        "sum.dll"
+    } else if target::os() == "macos" {
+        "libsum.dylib"
+    } else {
+        "libsum.so"
+    };
+    f.holds(lib + "/sum.c", source);
+    must(finished(f.starts(cc(), ["-shared", "-fPIC", "-o", lib + "/" + name, lib + "/sum.c"])));
+    return name;
+}
+
+test("a C library that is in the program") {
+    let f = Folder::new("package");
+    f.holds("sum.c", SUM);
+    f.holds("main.coil", ADDS);
+    must(finished(f.starts(cc(), ["-c", "sum.c", "-o", "sum.o"])));
+    must(finished(f.starts("ar", ["rcs", "libsum.a", "sum.o"])));
+    let trust: Vec<string> = [
+        "--allow-dload",
+        "sum",
+        "--dload-trusted",
+        "sum",
+        "--link-static",
+        "sum=libsum.a",
+    ];
+    must(packaged(f, "app", trust));
+    let r = app(f, "app", []);
+    assert!(r.out == "5000000002\n", r.told());
+}
+
+test("a C library that comes with the program") {
+    let f = Folder::new("package");
+    let name = library(f, "deps", SUM);
+    f.holds("main.coil", ADDS);
+    let row = "name=sum,version=1.0.0,path=" + f.at("deps");
+    let none = packaged(f, "app", ["--allow-dload", "sum", "--dload-trusted", "sum"]);
+    assert!(!none.is_fine() && none.err.contains("sum"), none.told());
+    let pinned = packaged(
+        f,
+        "app",
+        ["--allow-dload", "sum", "--dload-pin", "sum=" + "0".repeat(64), "--ffi-native", row],
+    );
+    assert!(!pinned.is_fine() && pinned.err.contains("is pinned to"), pinned.told());
+    must(
+        packaged(f, "app", ["--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-native", row]),
+    );
+    let dump = f.ran(["natives", "dump", "--tsv", "app"]);
+    assert!(dump.is_fine() && dump.out.contains("sum\t1.0.0\t" + name), dump.told());
+    assert!(!app(f, "app", []).is_fine());
+    // Beside the program on Windows, and in its `lib` elsewhere.
+    let lib = if target::os() == "windows" {
+        ""
+    } else {
+        let _ = create_dir(f.at("lib"));
+        "lib/"
+    };
+    let _ = write_bytes(f.at(lib + name), read_bytes(f.at("deps/" + name))?)?;
+    let r = app(f, "app", []);
+    assert!(r.out == "5000000002\n", r.told());
+}
+
+test("what a library or an object cannot be made of") {
+    let f = Folder::new("package");
+    let taken = if target::os() == "windows" {
+        "WriteFile"
+    } else {
+        "read"
+    };
+    f.holds("main.coil", "extern fn " + taken + "(int a) -> int { return a; }\n");
+    let named = packaged(f, "app.o", ["--emit", "obj"]);
+    assert!(
+        !named.is_fine() &&
+        named.err.contains("`extern fn " + taken + "` has the name of a C function"),
+        named.told(),
+    );
+    f.holds("main.coil", HELLO);
+    let arg = packaged(f, "libapp.a", ["--emit", "lib", "--link-arg", "-lm"]);
+    assert!(!arg.is_fine() && arg.err.contains("--link-arg"), arg.told());
+}
+
+test("memory that the system does not give") {
+    let f = made(
+        "fn main() {
+    let b: Vec<byte> = Vec::with_capacity(9223372036854775807);
+    b.push(1);
+}
+",
+        [],
+    );
+    let r = app(f, "app", []);
+    assert!(!r.is_fine() && r.err.contains("out of memory"), r.told());
+}
+
+test("a program starts where it may have few addresses") {
+    if target::os() == "linux" {
+        let f = made(HELLO, []);
+        let few = finished(f.starts("sh", ["-c", "ulimit -v 1000000; ./app"]));
+        assert!(few.out == "hello\n", few.told());
+    }
+}
+
+test("the stacks take no huge pages") {
+    if target::os() == "linux" {
+        let f = made(
+            "use io::file::read_text;
+use io::sync::println;
+fn depth(int n) -> int {
+    if n == 0 { return 0; }
+    return depth(n - 1) + 1;
+}
+fn main() {
+    if depth(1000) == 1000 { let _ = println(read_text(\"/proc/self/smaps\").unwrap_or(\"\")); }
+}
+",
+            ["--allow-read"],
+        );
+        let r = app(f, "app", []);
+        let big = 0;
+        let head = "";
+        for line in r.out.split("\n") {
+            let words = line.split(" ");
+            if words[0].contains("-") && words.len() > 4 {
+                head = if words[1] == "rw-p" && words[4] == "0" && !line.contains("[") {
+                    words[0]
+                } else {
+                    ""
+                };
+            }
+            if head != "" && words[0] == "Size:" {
+                let size = parse_int(words[words.len() - 2]).unwrap_or(0);
+                if size < 4096 || size > 1048576 {
+                    head = "";
+                }
+            }
+            if head != "" && words[0] == "VmFlags:" {
+                big += 1;
+                assert!(words.join(" ").contains(" nh"), head + " may take huge pages: " + line);
+            }
+        }
+        assert!(big > 0, r.told());
+    }
+}

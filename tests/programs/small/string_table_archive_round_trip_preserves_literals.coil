@@ -1,0 +1,7 @@
+// @output archive-35
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn main() {
+    write(stdout(), to_bytes(format("%s-%i", "archive", 35)));
+}

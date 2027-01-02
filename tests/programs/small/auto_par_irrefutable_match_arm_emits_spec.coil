@@ -1,0 +1,16 @@
+// @output 17711
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn fibm(int n) -> int {
+    if n <= 1 {
+        return n;
+    }
+    return match n {
+        default => fibm(n - 1) + fibm(n - 2),
+    };
+}
+
+fn main() {
+    write(stdout(), to_bytes(format("%i", fibm(22))));
+}

@@ -1,0 +1,17 @@
+// @run []
+// @ends [1, "x\ndefer ran\n", "panic: index out of bounds at main.coil:12:12"]
+use io::sync::println;
+
+fn f() {
+    defer {
+        println("defer ran");
+    }
+    let v = [1, 2];
+    let j = 4;
+    println("x");
+    let _ = v[j];
+}
+
+fn main() {
+    f();
+}

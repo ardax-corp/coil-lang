@@ -1,0 +1,54 @@
+use mem::host::alloc;
+use mem::host::resize;
+use mem::host::free;
+use mem::raw::store64;
+use mem::raw::load64;
+use string::{from_bytes, to_bytes};
+
+#[no_alloc]
+fn probe() -> int {
+    let p = alloc(16);
+    if p == 0 {
+        return -1;
+    }
+    store64(p, 42);
+    if resize(p, 16, 12345) != 0 {
+        return -2;
+    }
+    let q = resize(p, 16, 32);
+    if q == 0 {
+        free(p, 16);
+        return -3;
+    }
+    let answer = load64(q);
+    free(q, 32);
+    return answer;
+}
+
+extern fn check_host() -> int {
+    return probe();
+}
+
+extern fn roundtrip(int n) -> int {
+    let bytes: Vec<byte> = [];
+    for i in 0..n {
+        bytes.push(65 as byte);
+    }
+    let text = match from_bytes(bytes) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "invalid",
+    };
+    bytes[0] = 66 as byte;
+    let copy = to_bytes(text);
+    return (bytes[0] as int) + (copy[0] as int) + copy.len();
+}
+
+extern fn grow(int n) -> int {
+    let xs: Vec<int> = Vec::new();
+    let i = 0;
+    while i < n {
+        xs.push(i);
+        i += 1;
+    }
+    return xs[n - 1];
+}

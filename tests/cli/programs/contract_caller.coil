@@ -1,0 +1,14 @@
+// @run []
+// @ends [1, "", "panic: contract violated: requires n != 27 in f, called from main.coil:13:12"]
+fn f(int n) -> int
+    requires n != 27
+{
+    if n <= 2 {
+        return 1;
+    }
+    return f(n - 1) + f(n - 2);
+}
+
+fn main() {
+    let r = f(27);
+}

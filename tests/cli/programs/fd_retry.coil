@@ -1,0 +1,28 @@
+// @run []
+// @ends [0, "all opened\n", ""]
+use io::open;
+use io::IoError;
+use io::sync::println;
+use io::sync::write_all;
+use string::to_bytes;
+
+fn leak() -> Result<unit, IoError> {
+    let f = open("/tmp/coil_fd_retry_26459/out.txt", "w")?;
+    write_all(f, to_bytes("x"))?;
+    return Result::Ok(());
+}
+
+fn main() {
+    let i = 0;
+    while i < 2000 {
+        match leak() {
+            Result::Ok(_) => {},
+            Result::Err(e) => {
+                let _ = println("failed at " + i.show() + ": " + e.show());
+                return;
+            },
+        }
+        i = i + 1;
+    }
+    let _ = println("all opened");
+}

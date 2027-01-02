@@ -32,8 +32,9 @@ It finds the runtime's text and keeps the runtime's code in the folders beside i
 
     self-hosted/check.py
 
-runs the tests of the packages and the corpus with it. `known_failures.txt` has what fails in the
-corpus, and nothing else may. `self-hosted.yml` does both for each pull request here, and keeps
+runs the tests of the packages, the corpus and the tests in `tests/cli`, which start `coil` as
+someone in a shell does. `check.py cli tests/cli/run.coil` runs one file of those.
+`known_failures.txt` has what fails in the corpus, and nothing else may. `self-hosted.yml` does all for each pull request here, and keeps
 the compiler that it made with the run for a week.
 
     self-hosted/measure.py

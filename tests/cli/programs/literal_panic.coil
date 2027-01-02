@@ -1,0 +1,19 @@
+// @run ["ok"]
+// @ends [0, "", ""]
+// @run ["fail"]
+// @ends [1, "", "panic: invalid %s argument at main.coil:9:8"]
+use env::args;
+
+fn check(string value) {
+    if value == "fail!" {
+        panic "invalid %s argument";
+    }
+}
+
+fn main() {
+    let a = match args() {
+        Result::Ok(v) => v,
+        Result::Err(_) => Vec::new(),
+    };
+    check(a[1] + "!");
+}

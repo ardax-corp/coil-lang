@@ -1,0 +1,15 @@
+// @output 0
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn main() {
+    let done = false;
+    let n = 0;
+    while n < 10 {
+        if !done {
+            break;
+        }
+        n = n + 1;
+    }
+    write(stdout(), to_bytes(format("%i", n)));
+}

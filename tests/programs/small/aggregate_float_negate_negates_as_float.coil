@@ -1,0 +1,14 @@
+// @output -1.5,-2.0
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+static let half: float = 1.5;
+
+fn reset() {
+    half = 1.5;
+}
+
+fn main() {
+    let d = -(half, half + 0.5);
+    write(stdout(), to_bytes(format("%f,%f", d[0], d[1])));
+}

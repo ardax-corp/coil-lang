@@ -2218,6 +2218,8 @@ fn with(Option<int> owned, int v) -> Option<int> {
 /// Whether what it makes has no owner yet.
 fn is_fresh(Op op) -> bool {
     return match op {
+        // The runtime makes the string or the record of what C gives.
+        Op::ExternCall { sig: _, args: _ } => true,
         Op::HostInvoke {
             hi: _,
             id: _,

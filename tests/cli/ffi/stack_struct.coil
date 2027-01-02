@@ -1,0 +1,25 @@
+// library sum of examples/sum.c
+// prints 13\n
+use io::sync::println;
+use string::format;
+
+extern struct Triple {
+    a: int,
+    b: int,
+    c: int,
+};
+
+extern "sum" {
+    fn triple_sum(int k, Triple t) -> int;
+}
+
+#[inline(never)]
+fn total(int k) -> int {
+    let t = { a: k, b: 2, c: 3 };
+    let n = triple_sum(2, t);
+    return n + t.a;
+}
+
+fn main() {
+    let _ = println(format("%i", total(1)));
+}

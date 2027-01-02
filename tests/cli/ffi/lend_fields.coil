@@ -1,0 +1,64 @@
+// library sum of examples/sum.c
+// prints 4000000131 4000000131 4000000182 8000000313 102 2\n
+use io::sync::println;
+use string::format;
+
+extern struct Point {
+    x: int32,
+    y: int32,
+};
+
+extern struct Tail {
+    k: int32,
+};
+
+extern struct Info {
+    origin: readonly Point,
+    pts: readonly Vec<Point>,
+    npts: int,
+    code: readonly Vec<uint32>,
+    ncode: int,
+    names: readonly Vec<string>,
+    nnames: int,
+    bytes: readonly Vec<byte>,
+    nbytes: int,
+    fl: readonly Vec<float32>,
+    nfl: int,
+    next: readonly Vec<Tail>,
+};
+
+extern "sum" {
+    fn info_digest(readonly Info i) -> int;
+    fn info_digest_val(Info i) -> int;
+    fn info_sum(readonly Vec<Info> v, int n) -> int;
+    fn info_touch(mut Info i);
+}
+
+fn info(Vec<Tail> next) -> Info {
+    let b: Vec<byte> = [7, 8];
+    let f: Vec<float32> = [1.5, 2.5];
+    return {
+        origin: { x: 1, y: 2 },
+        pts: [{ x: 10, y: 20 }, { x: 30, y: 40 }],
+        npts: 2,
+        code: [4000000000, 5],
+        ncode: 2,
+        names: ["ab", "cde"],
+        nnames: 2,
+        bytes: b,
+        nbytes: 2,
+        fl: f,
+        nfl: 2,
+        next: next,
+    };
+}
+
+fn main() {
+    let i = info([]);
+    let j = info([{ k: 50 }]);
+    let a = info_digest(i);
+    let v = info_digest_val(i);
+    let s = info_sum(Vec::from([i, j]), 2);
+    info_touch(mut i);
+    let _ = println(format("%i %i %i %i %i %i", a, v, info_digest(j), s, i.npts, i.code.len()));
+}

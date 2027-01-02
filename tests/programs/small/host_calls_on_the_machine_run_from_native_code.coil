@@ -1,0 +1,21 @@
+// @output line 0\nline 1\nline 2\nline 3\nline 4\n10\n
+use io::stdout;
+use io::sync::write_all;
+use io::sync::println;
+use string::{to_bytes, format};
+
+#[inline(never)]
+fn emit(int i) -> int {
+    let _ = write_all(stdout(), to_bytes(format("line %i\n", i)));
+    return i;
+}
+
+fn main() {
+    let t = 0;
+    let i = 0;
+    while i < 5 {
+        t = t + emit(i);
+        i = i + 1;
+    }
+    let _ = println(format("%i", t));
+}

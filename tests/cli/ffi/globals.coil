@@ -1,0 +1,19 @@
+// library sum of examples/sum.c
+// prints nothing
+extern "sum" {
+    fn sum(int a, int b) -> int;
+}
+
+fn forty() -> int {
+    return 40;
+}
+
+const FORTY = forty();
+
+static let two: int = 2;
+
+fn main() {
+    if sum(FORTY, two) != 42 {
+        panic "global arguments failed";
+    }
+}

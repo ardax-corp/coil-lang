@@ -1,0 +1,30 @@
+// @output bounded\n
+use gc::heap_bytes;
+use io::sync::print;
+
+shared class Ring {
+    pub payload: Vec<int>,
+    pub next: Option<Ring>,
+}
+
+fn ring(int i) {
+    let a = new Ring(Vec::from([i, i + 1, i + 2]), Option::None);
+    let b = new Ring(Vec::from([i]), Option::Some(a));
+    a.next = Option::Some(b);
+}
+
+fn main() {
+    let before = heap_bytes();
+    let i = 0;
+    while i < 200000 {
+        ring(i);
+        i += 1;
+    }
+    let _ = print(
+        if heap_bytes() - before < 16000000 {
+            "bounded\n"
+        } else {
+            "grew\n"
+        },
+    );
+}

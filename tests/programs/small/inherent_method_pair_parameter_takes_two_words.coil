@@ -1,0 +1,32 @@
+// @output 31
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+class H {
+    pub d: int,
+}
+
+impl H {
+    pub fn get(Option<int> o) -> int {
+        return match o {
+            Some(v) => v,
+            None => self.d,
+        };
+    }
+}
+
+fn main() {
+    let h = new H(1);
+    let s = 0;
+    let i = 0;
+    while i < 10 {
+        let o = if i % 3 == 0 {
+            None
+        } else {
+            Some(i)
+        };
+        s += h.get(o);
+        i += 1;
+    }
+    let _ = write(stdout(), to_bytes(format("%i", s)));
+}

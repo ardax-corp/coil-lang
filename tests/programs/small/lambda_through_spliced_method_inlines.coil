@@ -1,0 +1,40 @@
+// @output 3 24
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+class Slots {
+    pub vals: Vec<int>,
+    pub at: int,
+}
+
+impl Slots {
+    pub fn update(int -> int f) -> Slots {
+        if self.at >= 0 {
+            self.vals[self.at] = f(self.vals[self.at]);
+        }
+        return self;
+    }
+}
+
+fn counts(int n) -> int {
+    let s = new Slots([0, 0, 0], 0);
+    for i in 0..n {
+        s.at = i % 3;
+        let _ = s.update(fn (int c) => c + 1);
+    }
+    return s.vals[0];
+}
+
+fn scaled(int n) -> int {
+    let s = new Slots([0, 0], 0);
+    for i in 0..n {
+        let step = i + 10;
+        s.at = i % 2;
+        let _ = s.update(fn (int c) use (step) => c + step);
+    }
+    return s.vals[1];
+}
+
+fn main() {
+    let _ = write(stdout(), to_bytes(format("%i %i", counts(7), scaled(4))));
+}

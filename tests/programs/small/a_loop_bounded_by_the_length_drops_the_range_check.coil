@@ -1,0 +1,19 @@
+// @output 7
+use io::{stdout, write};
+use string::{format, to_bytes};
+use thread::SharedBuffer;
+
+#[inline(never)]
+fn sum(SharedBuffer<int> b) -> int {
+    let s = 0;
+    for i in 0..b.len() {
+        s = s + b.get(i);
+    }
+    return s;
+}
+
+fn main() {
+    let b: SharedBuffer<int> = SharedBuffer::new(4);
+    b.set(2, 7);
+    write(stdout(), to_bytes(format("%i", sum(b))));
+}

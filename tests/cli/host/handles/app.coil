@@ -1,0 +1,45 @@
+use io::sync::println;
+use string::format;
+
+class Player {
+    pub name: string,
+    pub hp: int,
+}
+
+impl Player {
+    fn drop() {
+        let _ = println(format("drop %s", self.name));
+    }
+}
+
+extern fn spawn(string name, int hp) -> Player {
+    return new Player(name, hp);
+}
+
+extern fn hit(Player p, int dmg) -> int {
+    p.hp = p.hp - dmg;
+    return p.hp;
+}
+
+extern fn describe(Player p) -> string {
+    return format("%s has %i hp", p.name, p.hp);
+}
+
+extern fn mix(
+    int a,
+    float b,
+    int c,
+    float d,
+    int e,
+    float f,
+    int g,
+    float h,
+    int i,
+    bool j,
+) -> float {
+    let n = a + c + e + g + i;
+    if j {
+        n = n + 1;
+    }
+    return (n as float) + b + d + f + h;
+}

@@ -1,0 +1,37 @@
+// library sum of examples/sum.c
+// prints nothing
+extern "sum" {
+    fn sum_with(fn(int x, userdata ud) -> int cb, userdata ud, int n) -> int;
+    fn keep_ud_cb(userdata ud, fn(int x, userdata ud) -> int cb);
+    fn run_kept(int x) -> int;
+}
+
+fn double(int x) -> int {
+    return x * 2;
+}
+
+fn main() {
+    let k = 10;
+    let add_k = fn (int x) use (k) => x + k;
+    if sum_with(add_k, 3) != 36 {
+        panic "closure callback failed";
+    }
+    if sum_with(double, 3) != 12 {
+        panic "function callback through userdata failed";
+    }
+    let total = 0;
+    let i = 0;
+    while i < 100 {
+        total = total + sum_with(fn (int x) use (i) => x + i, 2);
+        i = i + 1;
+    }
+    if total != 100 * 3 + 2 * 4950 {
+        panic "closure per call failed";
+    }
+    // C keeps the closure: it stays alive while `times` is still used.
+    let times = fn (int x) use (k) => x * k;
+    keep_ud_cb(times);
+    if run_kept(4) != 40 || run_kept(5) != 50 || times(1) != 10 {
+        panic "kept closure callback failed";
+    }
+}

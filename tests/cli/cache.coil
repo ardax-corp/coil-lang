@@ -1,0 +1,218 @@
+// What compile-time code read stays with the program (`--comptime-cache`, `--comptime-refresh`,
+// `--comptime-offline`): a const, a macro or a block that read the environment keeps what it
+// gave until it is refreshed, and one that read a file is run again when the file changes.
+use cli::bench::{Folder, Ran, finished, with_library};
+use clock::mono_nanos;
+use io::Stream;
+use io::close;
+use io::fs::remove_dir_all;
+use io::net::tcp::accept;
+use io::net::tcp::listen;
+use io::net::tcp::local_addr;
+use io::sync::accept_wait;
+use io::sync::write_all;
+use string::to_bytes;
+use tests::assert;
+use text::{Searchable, Text};
+use thread::{ChannelError, Sender, channel, detach, recv, send, spawn};
+
+const PRINT = "use io::sync::print;\n";
+
+/// Runs `main.coil` with `CT_VALUE` as `value`, and `more`.
+fn run(Folder f, string value, Vec<string> more) -> Ran {
+    let args = with_library(
+        ["run", "--root", ".", "--comptime-cache", "cache", "--comptime-env", "CT_VALUE"],
+    );
+    for a in more {
+        args.push(a);
+    }
+    args.push("main.coil");
+    let c = f.coil(args);
+    c.env("CT_VALUE", value);
+    return finished(c);
+}
+
+/// Whether `r` ended well and printed `out`.
+fn gave(Ran r, string out) -> bool {
+    return r.code == 0 && r.out == out;
+}
+
+test("what the environment gave is kept until it is refreshed") {
+    let f = Folder::new("cache");
+    f.holds(
+        "main.coil",
+        "use env::var;\n" + PRINT +
+        "const V = var(\"CT_VALUE\").ok() ?? \"none\";\nfn main() { let _ = print(V); }\n",
+    );
+    assert!(gave(run(f, "one", []), "one"));
+    assert!(gave(run(f, "two", []), "one"));
+    let r = run(f, "two", ["--comptime-refresh"]);
+    assert!(
+        gave(r, "two") && r.err.contains("E0135") && r.err.contains("has a new value"),
+        r.told(),
+    );
+    assert!(gave(run(f, "three", ["--comptime-offline"]), "two"));
+    remove_dir_all(f.at("cache"))?;
+    let none = run(f, "three", ["--comptime-offline"]);
+    assert!(
+        !none.is_fine() &&
+        none.err.contains("--comptime-offline") &&
+        none.err.contains("`CT_VALUE`"),
+        none.told(),
+    );
+}
+
+test("a file that changed is read again") {
+    let f = Folder::new("cache");
+    f.holds(
+        "main.coil",
+        "use io::file::read_text;\nuse env::var;\n" + PRINT + "const V = (read_text(\"data/v.txt\").ok() ?? \"\") + (var(\"CT_VALUE\").ok() ?? \"\");\nfn main() { let _ = print(V); }\n",
+    );
+    f.holds("data/v.txt", "a");
+    assert!(gave(run(f, "1", ["--comptime-read", "data"]), "a1"));
+    assert!(gave(run(f, "2", ["--comptime-read", "data"]), "a1"));
+    f.holds("data/v.txt", "b");
+    assert!(gave(run(f, "2", ["--comptime-read", "data"]), "b2"));
+    // It may not read the environment offline.
+    f.holds("data/v.txt", "c");
+    assert!(!run(f, "3", ["--comptime-read", "data", "--comptime-offline"]).is_fine());
+}
+
+test("what a macro gave is kept") {
+    let f = Folder::new("cache");
+    f.holds(
+        "gen.coil",
+        "use macro::{Expr, Code, lit};\nuse env::var;\n\nmacro env_text(Expr name) -> Code {\n    return lit(var(name.src()).ok() ?? \"\");\n}\n",
+    );
+    f.holds(
+        "main.coil",
+        "use gen::env_text;\n" + PRINT + "fn main() { let _ = print(env_text!(CT_VALUE)); }\n",
+    );
+    assert!(gave(run(f, "one", []), "one"));
+    assert!(gave(run(f, "two", []), "one"));
+    let r = run(f, "two", ["--comptime-refresh"]);
+    assert!(
+        gave(r, "two") && r.err.contains("E0135") && r.err.contains("has new output"),
+        r.told(),
+    );
+    assert!(gave(run(f, "three", ["--comptime-offline"]), "two"));
+}
+
+test("a value of a class is kept when other types come before it") {
+    let f = Folder::new("cache");
+    f.holds("m/a.coil", "class A1 {\n    pub x: int,\n}\n");
+    f.holds(
+        "m/b.coil",
+        "use env::var;\n\nclass P {\n    pub name: string,\n    pub n: int,\n}\n\nconst X = new P(var(\"CT_VALUE\").ok() ?? \"none\", 7);\n",
+    );
+    f.holds(
+        "main.coil",
+        "use m::a::A1;\nuse m::b::X;\nuse string::format;\n" + PRINT + "fn main() {\n    let a = new A1(1);\n    let _ = print(format(\"%s %i\", X.name, X.n + a.x));\n}\n",
+    );
+    assert!(gave(run(f, "one", []), "one 8"));
+    f.holds("m/a.coil", "class A0 {\n    pub y: int,\n}\n\nclass A1 {\n    pub x: int,\n}\n");
+    assert!(gave(run(f, "two", []), "one 8"));
+}
+
+test("what a block gave is kept") {
+    let f = Folder::new("cache");
+    f.holds(
+        "gen.coil",
+        "use macro::{Code, raw};\n\nfn value_fn(string v) -> Code {\n    return raw(\"fn value() -> string {\\n    return \\\"\" + v + \"\\\";\\n}\\n\");\n}\n",
+    );
+    let main = "use env::var;\nuse gen::value_fn;\n" + PRINT + "comptime {\n    return value_fn(var(\"CT_VALUE\").ok() ?? \"none\");\n}\n\nfn main() { let _ = print(value()); }\n";
+    f.holds("main.coil", main);
+    assert!(gave(run(f, "one", []), "one"));
+    // It does not depend on the rest of its file.
+    f.holds("main.coil", main.replace_all("value())", "value() + \"!\")"));
+    assert!(gave(run(f, "two", []), "one!"));
+    let r = run(f, "two", ["--comptime-refresh"]);
+    assert!(
+        gave(r, "two!") &&
+        r.err.contains("E0135") &&
+        r.err.contains("`comptime` block has new output"),
+        r.told(),
+    );
+    assert!(gave(run(f, "three", ["--comptime-offline"]), "two!"));
+}
+
+test("a block with a mistake is told whatever was kept") {
+    let f = Folder::new("cache");
+    let main = "use env::var;\nuse macro::{Code, raw};\n" + PRINT + "comptime {\n    let v = var(\"CT_VALUE\").ok() ?? \"none\";\n    return raw(\"fn value() -> string { return \\\"\" + v + \"\\\"; }\\n\");\n}\n\nfn main() { let _ = print(value()); }\n";
+    f.holds("main.coil", main);
+    assert!(gave(run(f, "one", []), "one"));
+    f.holds("main.coil", main.replace_all(".ok() ??", " ??"));
+    let r = run(f, "one", []);
+    assert!(!r.is_fine() && r.err.contains("E0115"), r.told());
+}
+
+/// Tells `tx` its port, and answers each that connects with `text`, or never when there is none.
+fn serves(Sender tx, string text) -> Result<(), IoError> {
+    let l = listen("127.0.0.1", 0)?;
+    let _ = send(tx, local_addr(l)?[1]);
+    let held: Vec<Stream> = [];
+    while let Result::Ok(s) = accept_wait(l) {
+        if text == "" {
+            held.push(s);
+        } else {
+            let _ = write_all(s, to_bytes(text));
+            let _ = close(s);
+        }
+    }
+    close(l)?;
+    return Result::Ok(());
+}
+
+/// The port of a server that answers with `text`.
+fn served(string text) -> Result<int, ChannelError> {
+    let (tx, rx) = channel()?;
+    match spawn(fn () use (tx, text) => serves(tx, text)) {
+        Result::Ok(x) => {
+            let _ = detach(x);
+        },
+        Result::Err(_) => panic "no thread",
+    }
+    return recv(rx);
+}
+
+/// A program that prints what a server at `port` said.
+fn fetches(int port) -> string {
+    return "use io::{IoError, close};\nuse io::sync::read_to_end;\nuse io::net::tcp::connect;\nuse string::from_bytes;\n" +
+           PRINT + "fn fetch() -> Result<string, IoError> {\n    let s = connect(\"127.0.0.1\", " +
+           port.show() + ")?;\n    let text = match from_bytes(read_to_end(s)?) {\n        Result::Ok(t) => t,\n        Result::Err(_) => raise IoError::InvalidInput,\n    };\n    close(s)?;\n    return Result::Ok(text);\n}\n\nconst GOT = fetch().ok() ?? \"failed\";\n\nfn main() { let _ = print(GOT); }\n";
+}
+
+test("the network is read where that is granted, and what it gave is kept") {
+    let port = served("from the network")?;
+    let f = Folder::new("cache");
+    f.holds("main.coil", fetches(port));
+    let none = run(f, "", []);
+    assert!(!none.is_fine() && none.err.contains("--comptime-net"), none.told());
+    let r = run(f, "", ["--comptime-net", "127.0.0.1"]);
+    assert!(gave(r, "from the network"), r.told());
+    assert!(
+        gave(run(f, "", ["--comptime-net", "127.0.0.1", "--comptime-offline"]), "from the network"),
+    );
+    let other = Folder::new("cache");
+    other.holds("main.coil", fetches(port));
+    let host = run(other, "", ["--comptime-net", "localhost"]);
+    assert!(
+        !host.is_fine() && host.err.contains("--comptime-net 127.0.0.1:" + port.show()),
+        host.told(),
+    );
+    let offline = run(other, "", ["--comptime-net", "127.0.0.1", "--comptime-offline"]);
+    assert!(!offline.is_fine() && offline.err.contains("--comptime-offline"), offline.told());
+}
+
+test("a server that says nothing takes the time there is") {
+    let port = served("")?;
+    let f = Folder::new("cache");
+    f.holds("main.coil", fetches(port));
+    let before = mono_nanos();
+    let r = run(f, "", ["--comptime-net", "127.0.0.1", "--comptime-timeout", "1"]);
+    assert!(
+        !r.is_fine() && r.err.contains("ran out of time") && r.err.contains("--comptime-timeout"),
+        r.told(),
+    );
+    assert!(mono_nanos() - before < 20000000000);
+}

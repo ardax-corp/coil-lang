@@ -1,0 +1,20 @@
+// @output 300
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn run(int k) -> int {
+    if k < 0 {
+        return 0;
+    }
+    let acc = 0;
+    let i = 0;
+    while i < 100 {
+        acc = acc + k;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn main() {
+    write(stdout(), to_bytes(format("%i", run(3))));
+}

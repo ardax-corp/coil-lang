@@ -1,0 +1,1785 @@
+== compiler_diagnostics__cast_refusals_name_the_side_that_is_wrong_1
+class C {
+    pub x: int,
+}
+
+enum E {
+    A,
+    B,
+}
+== compiler_diagnostics__const_immutable_enum_does_not_warn_shallow_1
+use thread::channel;
+enum Color { Red, Green, }
+enum Shape { Circle(float), Rect(int, int), }
+const C = Color::Red;
+fn main() {
+    const ends = channel();
+    const o: Option<int> = Some(1);
+    const r: Result<string, int> = Ok("x");
+    const c = Color::Green;
+    const s = Shape::Rect(1, 2);
+    const oc: Option<Color> = Some(Color::Red);
+}
+== compiler_diagnostics__const_readonly_does_not_warn_shallow_1
+class P { pub x: int, }
+fn main() { const a = readonly [1, 2, 3]; const p = readonly new P(1); }
+== compiler_diagnostics__discarded_non_result_values_do_not_warn_1
+fn o(int n) -> Option<int> {
+    return Some(n);
+}
+fn i(int n) -> int {
+    return n;
+}
+fn main() {
+    o(1);
+    i(2);
+}
+== compiler_diagnostics__result_assignment_statements_do_not_warn_1
+class Cell {
+    pub r: Result<int, string>,
+}
+fn main() {
+    let x = Ok(1);
+    x = Err("a");
+    let c = new Cell(Ok(2));
+    c.r = Err("b");
+    let v = Vec::from([Ok(3)]);
+    v[0] = Err("c");
+    let _ = x;
+}
+== compiler_hir_bounds__a_bound_from_a_len_let_counts_until_a_resize_1
+fn f(Vec<int> a) -> int { let n = a.len(); let s = 0; let i = 0; while i < n { s = s + a[i]; i = i + 1; } return s; }
+== compiler_hir_bounds__a_bound_from_a_len_let_counts_until_a_resize_2
+fn f(Vec<int> a, Vec<int> b) -> int { let n = a.len(); a = b; let s = 0; let i = 0; while i < n { s = s + a[i]; i = i + 1; } return s; }
+== compiler_hir_bounds__a_counted_while_proves_reads_and_stores_1
+fn f(Vec<int> a) -> int { let s = 0; let i = 0; while i < a.len() { s = s + a[i]; a[i] = 0; i = i + 1; } return s; }
+== compiler_hir_bounds__a_fill_loop_makes_its_bound_a_length_1
+fn f(int n) -> int { let v: Vec<int> = Vec::with_capacity(n); let i = 0; while i < n { v.push(1); i = i + 1; } let s = 0; let j = 0; while j < n { s = s + v[j]; j = j + 1; } return s; }
+== compiler_hir_bounds__a_fill_loop_makes_its_bound_a_length_2
+fn f(int n) -> int { let v: Vec<int> = Vec::with_capacity(n); let i = 0; while i < n { v.push(1); v.push(2); i = i + 1; } let s = 0; let j = 0; while j < n { s = s + v[j]; j = j + 1; } return s; }
+== compiler_hir_bounds__a_loop_that_appends_or_steps_down_stays_checked_2
+fn f(Vec<int> a) -> int { let s = 0; let i = 2; while i < a.len() { s = s + a[i]; i = i - 1; } return s; }
+== compiler_hir_bounds__a_negative_or_unknown_start_stays_checked_1
+fn f(Vec<int> a, int k) -> int { let s = 0; let i = k; while i < a.len() { s = s + a[i]; i = i + 1; } return s; }
+== compiler_hir_bounds__a_range_loop_proves_reads_unless_it_writes_its_index_1
+fn f(Vec<int> a) -> int { let s = 0; for i in 0..a.len() { s = s + a[i]; } return s; }
+== compiler_hir_bounds__a_range_loop_proves_reads_unless_it_writes_its_index_2
+fn f(Vec<int> a) -> int { let s = 0; for i in 0..a.len() { s = s + a[i]; i = i + 1; } return s; }
+== compiler_hir_bounds__a_read_after_the_bump_stays_checked_1
+fn f(Vec<int> a) -> int { let s = 0; let i = 0; while i < a.len() { i = i + 1; s = s + a[i]; } return s; }
+== compiler_hir_bounds__a_stride_from_a_counted_index_proves_its_store_1
+fn f(int n) -> int { let v: Vec<int> = Vec::with_capacity(n); let i = 0; while i < n { v.push(1); i = i + 1; } let p = 2; while p < n { if v[p] == 1 { let k = p + p; while k < n { v[k] = 0; k = k + p; } } p = p + 1; } return 0; }
+== compiler_hir_bounds__a_stride_of_unknown_size_stays_checked_1
+fn f(Vec<int> a, int s) -> int { let k = 0; while k < a.len() { a[k] = 0; k = k + s; } return 0; }
+== compiler_hir_build__a_dropped_tail_try_falls_off_into_ok_1
+fn g() -> Result<int, string> { return Result::Ok(1); }
+fn f() -> Result<(), string> { g()?; }
+== compiler_hir_build__a_returned_function_type_stays_the_return_type_1
+fn adder(int k) -> fn(int x) -> int { return fn (int y) use (k) => y + k; }
+fn ident() -> int -> int { return fn (int y) => y; }
+class P { pub x: int, }
+impl P { pub fn by(int k) -> int -> int { let x = self.x; return fn (int y) use (x, k) => y + x + k; } }
+== compiler_hir_build__an_overload_takes_its_own_signature_1
+fn p(float a, float b) -> float { return a + b; }
+fn p(int a, int b) -> int { return a - b; }
+== compiler_hir_build__coalesce_is_a_match_with_the_default_1
+fn f(Option<int> o) -> int { return o ?? 7; }
+== compiler_hir_build__for_in_keeps_the_checker_protocol_1
+fn f(int n) -> int { let s = 0; for i in 0..n { s = s + i; } return s; }
+== compiler_hir_build__if_let_is_a_match_1
+fn f(Option<int> o) -> int { if let Option::Some(v) = o { return v; } return 0; }
+== compiler_hir_build__lambda_is_its_own_body_with_captures_1
+fn f(int k) -> int { let add = fn (int x) use (k) => x + k; return add(1); }
+== compiler_hir_build__match_patterns_carry_tags_and_payload_types_1
+enum Shape { Circle(float), Rect { w: float, h: float }, Empty }
+fn area(Shape s) -> float { return match s { Shape::Circle(r) => r * r, Shape::Rect { w, h } => w * h, Shape::Empty => 0.0 }; }
+== compiler_hir_build__methods_take_an_implicit_self_1
+class P { pub x: int, }
+impl P { pub fn get() -> int { return self.x; } }
+fn f() -> int { let p = new P(3); p.x += 1; return p.get(); }
+== compiler_hir_build__operators_resolve_their_lane_1
+fn f(int a, float x, string s) -> int { let t = s + "!"; let y = x * 2.0; return a + 1 + t[0] as int; }
+== compiler_hir_build__opt_hints_are_carried_on_function_and_method_bodies_1
+#[inline]
+fn a(int x) -> int { return x; }
+#[cold]
+fn b(int x) -> int { return x; }
+fn c(int x) -> int { return x; }
+#[inline(always)]
+fn e(int x) -> int { return x; }
+#[inline(never)]
+fn f(int x) -> int { return x; }
+class K { pub n: int, }
+impl K {
+    #[hot]
+    pub fn d() -> int { return self.n; }
+}
+== compiler_hir_build__result_mode_falls_off_into_an_explicit_ok_1
+fn f() -> Result<(), string> { let x = 1; }
+== compiler_hir_build__try_is_a_match_that_returns_the_error_1
+fn g(int n) -> Result<int, string> { if n < 0 { raise "neg"; } return n; }
+fn f(int n) -> Result<int, string> { let v = g(n)?; return v * 2; }
+== compiler_hir_build__while_is_a_loop_and_compound_assign_is_an_assign_1
+fn f(int n) -> int { let i = 0; while i < n { i += 2; } return i; }
+== compiler_hir_effects__a_bound_call_does_not_copy_what_the_trait_keeps_readonly_1
+use io::IoError;
+trait Put<S> {
+    fn put(S s, readonly Vec<byte> buf) -> Result<int, IoError> {}
+}
+shared class Sink {
+    pub n: int,
+}
+impl Put for Sink {
+    fn put(Sink s, readonly Vec<byte> buf) -> Result<int, IoError> {
+        s.n += buf.len();
+        return Ok(buf.len());
+    }
+}
+fn send<W: Put>(W w, readonly Vec<byte> buf) -> Result<int, IoError> {
+    return w.put(buf);
+}
+fn send_qualified<W: Put>(W w, readonly Vec<byte> buf) -> Result<int, IoError> {
+    return Put::put(w, buf);
+}
+fn main() {
+    let a: Vec<byte> = [1, 2, 3];
+    let b = a;
+    let s = new Sink(0);
+    let _ = send(s, b);
+    let _ = send(s, a);
+}
+== compiler_hir_effects__a_bound_call_on_values_read_from_a_parameter_resolves_at_the_outer_call_1
+trait Blend<T> {
+    fn blend(T a, T b, float t) -> T;
+}
+impl Blend for float {
+    pub fn blend(float a, float b, float t) -> float {
+        return a + (b - a) * t;
+    }
+}
+class Track<T> {
+    pub values: Vec<T>,
+}
+impl Track<T: Blend> {
+    pub fn sample(float t) -> T {
+        return Blend::blend(self.values[0], self.values[1], t);
+    }
+}
+fn mid<T: Blend>(Track<T> tr) -> T {
+    return tr.sample(0.5);
+}
+class Holder {
+    pub track: Track<float>,
+}
+fn main() {
+    let h = new Holder(new Track([1.0, 3.0]));
+    let tr = h.track;
+    let _ = mid(tr);
+}
+== compiler_hir_effects__a_bound_call_on_values_read_from_self_does_not_copy_the_receiver_1
+trait Blend<T> {
+    fn blend(T a, T b, float t) -> T;
+}
+readonly class P {
+    pub x: float,
+}
+impl Blend for P {
+    pub fn blend(P a, P b, float t) -> P {
+        return new P(a.x + (b.x - a.x) * t);
+    }
+}
+impl Blend for float {
+    pub fn blend(float a, float b, float t) -> float {
+        return a + (b - a) * t;
+    }
+}
+class Track<T> {
+    pub values: Vec<T>,
+}
+impl Track<T: Blend> {
+    pub fn sample(float t) -> T {
+        return Blend::blend(self.values[0], self.values[1], t);
+    }
+    pub fn sample_method(float t) -> T {
+        return self.values[0].blend(self.values[1], t);
+    }
+}
+class Holder {
+    pub track: Option<Track<P>>,
+    pub floats: Track<float>,
+}
+impl Holder {
+    pub fn get(float t) -> float {
+        let tr = self.floats;
+        return tr.sample(t) + tr.sample_method(t);
+    }
+}
+fn main() {
+    let tr: Track<P> = new Track([new P(0.0), new P(10.0)]);
+    let h = new Holder(Option::Some(tr), new Track([1.0, 3.0]));
+    let out = new P(0.0);
+    if let Option::Some(t) = h.track {
+        out = t.sample(0.5);
+        out = t.sample_method(0.5);
+    }
+    let _ = h.get(0.5);
+}
+== compiler_hir_effects__a_buffer_read_after_its_conversion_keeps_its_bytes_1
+use string::{from_bytes};
+fn word(int n) -> int {
+    let out: Vec<byte> = Vec::new();
+    out.push("a" as byte);
+    return match from_bytes(out) {
+        Result::Ok(s) => out.len(),
+        Result::Err(_) => 0,
+    };
+}
+== compiler_hir_effects__a_buffer_returned_as_a_string_gives_up_its_bytes_1
+use string::{from_bytes};
+fn word(int n) -> string {
+    let out: Vec<byte> = Vec::new();
+    let i = 0;
+    while i < n {
+        out.push("a" as byte);
+        i = i + 1;
+    }
+    return match from_bytes(out) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "",
+    };
+}
+== compiler_hir_effects__a_byte_buffer_a_method_appends_to_is_still_freed_1
+use string::{from_bytes};
+class P {
+    pub i: int,
+}
+impl P {
+    pub fn esc(Vec<byte> out) {
+        out.push("x" as byte);
+        self.i = self.i + 1;
+    }
+    pub fn parse() -> Result<string, int> {
+        let out: Vec<byte> = Vec::new();
+        while self.i < 10 {
+            if self.i == 3 {
+                self.esc(out);
+                continue;
+            }
+            out.push("a" as byte);
+            self.i = self.i + 1;
+        }
+        return match from_bytes(out) {
+            Result::Ok(s) => s,
+            Result::Err(_) => raise 1,
+        };
+    }
+}
+== compiler_hir_effects__a_byte_buffer_a_method_appends_to_is_still_freed_2
+class Node {
+    pub v: int,
+    pub next: Option<Node>,
+}
+
+fn step(int i) -> Result<Node, Node> {
+    if i % 2 == 0 {
+        return Result::Ok(new Node(i, Option::None));
+    }
+    return Result::Err(new Node(i, Option::None));
+}
+
+fn build(int n) -> Option<Node> {
+    let head: Option<Node> = Option::None;
+    let i = 0;
+    while i < n {
+        head = Option::Some(new Node(i, head));
+        i = i + 1;
+    }
+    return head;
+}
+
+fn len_of(Option<Node> head) -> int {
+    let n = 0;
+    let cur = head;
+    let go = true;
+    while go {
+        match cur {
+            Option::Some(node) => {
+                n = n + 1;
+                cur = node.next;
+            },
+            Option::None => {
+                go = false;
+            },
+        }
+    }
+    return n;
+}
+== compiler_hir_effects__a_byte_buffer_a_method_appends_to_is_still_freed_3
+fn line(string a, int i) -> Option<string> {
+    if i % 2 == 0 {
+        return Option::Some(a + "cd");
+    }
+    return Option::None;
+}
+== compiler_hir_effects__a_byte_copy_only_indexed_reads_the_string_instead_1
+use string::{to_bytes};
+fn commas(string s) -> int {
+    let b = to_bytes(s);
+    let n = 0;
+    let i = 0;
+    while i < b.len() {
+        if b[i] == "," {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+== compiler_hir_effects__a_byte_copy_that_is_changed_stays_a_copy_1
+use string::{to_bytes};
+fn bump(string s) -> int {
+    let b = to_bytes(s);
+    b[0] = "x";
+    return b.len();
+}
+== compiler_hir_effects__a_call_a_field_is_read_off_stays_a_call_1
+class Rec {
+    pub n: int,
+    pub tag: string,
+}
+fn make(int n) -> Rec {
+    return new Rec(n, "r");
+}
+fn later(Rec r) -> Rec {
+    return make(r.n * 2);
+}
+fn run(int n) -> int {
+    return later(make(n)).n;
+}
+fn kept(int n) -> int {
+    let r = later(make(n));
+    return r.n;
+}
+== compiler_hir_effects__a_captured_parameter_escapes_and_a_literal_counts_as_fresh_1
+fn later(string s) -> () -> int {
+    return fn () use (s) => s.len();
+}
+fn name() -> string {
+    return "coil";
+}
+== compiler_hir_effects__a_drop_that_writes_a_field_or_a_static_leaves_lengths_alone_1
+static let HITS: int = 0;
+fn f(int a, int b) -> int {
+    HITS = HITS + 1;
+    return a + b;
+}
+fn f(int a) -> int { return a + 1; }
+fn one(int a) -> int { return f(a); }
+fn two(int a) -> int { return f(a, a); }
+class C {
+    pub n: int,
+}
+impl C {
+    pub fn m(int a, int b) -> int {
+        HITS = HITS + 1;
+        return a + b;
+    }
+    pub fn m(int a) -> int { return a + self.n; }
+}
+fn mone(C c) -> int { return c.m(1); }
+fn mtwo(C c) -> int { return c.m(1, 2); }
+== compiler_hir_effects__a_fresh_concat_operand_is_freed_after_the_concat_1
+use string::{format};
+fn piece(int i) -> string {
+    return format("<%i>", i);
+}
+fn wrap(int i) -> string {
+    return "[" + piece(i) + "]";
+}
+== compiler_hir_effects__a_fresh_object_given_to_a_mutating_callee_comes_back_shared_1
+class Holder {
+    pub items: Vec<string>,
+}
+fn add(Holder h, string s) {
+    h.items.push(s);
+}
+fn build(string s) -> Holder {
+    let h = new Holder(Vec::new());
+    add(h, s);
+    return h;
+}
+== compiler_hir_effects__a_function_value_from_anywhere_else_is_unknown_1
+fn pick(bool b) -> int -> int {
+    return fn (int x) => x;
+}
+fn call_it(int x) -> int {
+    let f = pick(true);
+    return f(x);
+}
+== compiler_hir_effects__a_getter_hands_back_what_its_receiver_reaches_1
+class Holder {
+    pub name: string,
+}
+impl Holder {
+    pub fn get() -> string {
+        return self.name;
+    }
+}
+== compiler_hir_effects__a_local_byte_copy_is_freed_before_every_return_1
+use string::{to_bytes};
+fn needs_quote(string s) -> bool {
+    let b = to_bytes(s);
+    // Changed, so it stays a copy.
+    b.push("." as byte);
+    let i = 0;
+    while i < b.len() {
+        if b[i] == "," {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+== compiler_hir_effects__a_local_byte_copy_keeps_nothing_1
+use string::{to_bytes};
+fn count_commas(string s) -> int {
+    let b = to_bytes(s);
+    // Changed, so it stays a copy.
+    b.push("." as byte);
+    let n = 0;
+    let i = 0;
+    while i < b.len() {
+        if b[i] == "," {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+== compiler_hir_effects__a_new_vec_holding_a_parameter_returns_it_1
+fn wrap(string s) -> Vec<string> {
+    let out: Vec<string> = Vec::new();
+    out.push(s);
+    return out;
+}
+fn fresh_vec(int n) -> Vec<int> {
+    let out: Vec<int> = Vec::new();
+    out.push(n);
+    return out;
+}
+== compiler_hir_effects__a_parameter_buffer_keeps_its_bytes_1
+use string::{from_bytes};
+fn text(Vec<byte> b) -> string {
+    return match from_bytes(b) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "",
+    };
+}
+== compiler_hir_effects__a_partial_application_keeps_its_arguments_1
+class Box {
+    pub n: int,
+}
+fn weigh(Box b, int k) -> int {
+    return b.n * k;
+}
+fn bind(Box b) -> (int) -> int {
+    return weigh(b);
+}
+== compiler_hir_effects__a_returned_field_is_returned_inner_1
+class Box {
+    pub items: Vec<int>,
+}
+fn items_of(int n, Box b) -> Vec<int> {
+    return b.items;
+}
+fn fresh(Box b) -> Vec<int> {
+    let v: Vec<int> = Vec::new();
+    return v;
+}
+== compiler_hir_effects__a_returned_field_is_returned_inner_2
+use string::{to_bytes};
+fn sign(string s, int n) -> int {
+    let b = to_bytes(s);
+    b.push("." as byte);
+    if n > b.len() {
+        return 1;
+    } else {
+        return 0;
+    }
+}
+fn shout(string s) -> Option<string> {
+    if s.len() > 0 {
+        return Option::Some(s + "!");
+    }
+    return Option::None;
+}
+fn loud(string s) -> int {
+    match shout(s) {
+        Option::Some(t) => {
+            return t.len();
+        },
+        Option::None => {
+            return 0;
+        },
+    }
+}
+== compiler_hir_effects__a_returned_parameter_is_returned_not_kept_1
+class Box {
+    pub items: Vec<int>,
+}
+fn add(Vec<int> vs) -> Vec<int> {
+    vs.push(1);
+    return vs;
+}
+fn stash(Box b, Vec<int> vs) -> Vec<int> {
+    b.items = vs;
+    return vs;
+}
+== compiler_hir_effects__a_shared_buffer_through_a_write_bound_is_not_copied_1
+use io::{IoError, Write};
+shared class Sink {
+    pub n: int,
+}
+impl Write for Sink {
+    fn write(Sink s, Vec<byte> buf) -> Result<int, IoError> {
+        s.n += buf.len();
+        return Ok(buf.len());
+    }
+    fn wait_writable(Sink s) -> Result<unit, IoError> {
+        return Ok(());
+    }
+}
+fn put<W: Write>(W w, Vec<byte> buf) -> Result<int, IoError> {
+    let _ = w.write_from(buf, 1);
+    return w.write(buf);
+}
+fn main() {
+    let a: Vec<byte> = [1, 2, 3];
+    let b = a;
+    let s = new Sink(0);
+    let _ = put(s, b);
+    let _ = put(s, a);
+}
+== compiler_hir_effects__a_store_into_a_static_or_a_parameter_keeps_the_value_1
+class Box2 { pub v: string }
+static let LOG: Vec<string> = Vec::new();
+fn remember(string s) {
+    LOG.push(s);
+}
+fn put(Box2 b, string s) {
+    b.v = s;
+}
+== compiler_hir_effects__a_stored_returned_or_aliased_object_is_not_freed_1
+use string::{to_bytes};
+fn keep(Vec<string> out, string s) {
+    let t = s + "!";
+    out.push(t);
+}
+fn give(string s) -> string {
+    let t = s + "!";
+    return t;
+}
+fn alias(string s) -> int {
+    let a = to_bytes(s);
+    let b = a;
+    return b.len();
+}
+== compiler_hir_effects__a_string_copied_before_a_rebuild_is_not_freed_1
+fn snapshot(int n) -> string {
+    let s = "x";
+    let keep = s;
+    let i = 0;
+    while i < n {
+        s = s + "y";
+        i = i + 1;
+    }
+    return keep + s;
+}
+== compiler_hir_effects__a_string_rebuilt_in_place_frees_its_old_value_1
+fn build(int n) -> string {
+    let s = "";
+    let i = 0;
+    while i < n {
+        s = s + "ab";
+        i = i + 1;
+    }
+    return s;
+}
+== compiler_hir_effects__a_value_of_literals_is_no_object_to_free_1
+fn tagged(int n) -> int {
+    return match (if n % 3 == 0 { Option::Some("hit") } else { Option::None }) {
+        Option::Some(_) => 1,
+        Option::None => 0,
+    };
+}
+fn built(int n, string s) -> int {
+    return match (if n % 3 == 0 { Option::Some(s + "!") } else { Option::None }) {
+        Option::Some(t) => t.len(),
+        Option::None => 0,
+    };
+}
+== compiler_hir_effects__an_unknown_function_value_keeps_its_arguments_1
+fn give(string s, string -> int f) -> int {
+    return f(s);
+}
+== compiler_hir_effects__descriptions_name_mutated_parameters_1
+class Counter {
+    pub n: int,
+}
+impl Counter {
+    pub fn bump() {
+        self.n = self.n + 1;
+    }
+    pub fn twice() {
+        self.bump();
+        self.bump();
+    }
+}
+static let G: int = 0;
+== compiler_hir_effects__growing_a_fresh_vec_is_pure_but_a_parameter_is_not_1
+fn fresh() -> Vec<int> {
+    let v: Vec<int> = Vec::new();
+    v.push(1);
+    return v;
+}
+fn grow(Vec<int> v) {
+    v.push(1);
+}
+fn leak(Vec<Vec<int>> all) {
+    let v: Vec<int> = Vec::new();
+    all.push(v);
+    v.push(1);
+}
+== compiler_hir_effects__of_1
+fn map<T, U>(Vec<T> xs, T -> U f) -> Vec<U> {
+    let out: Vec<U> = Vec::new();
+    let i = 0;
+    while i < xs.len() {
+        out.push(f(xs[i]));
+        i = i + 1;
+    }
+    return out;
+}
+static let HITS: int = 0;
+== compiler_hir_effects__operators_on_built_in_operands_are_pure_1
+class Money {
+    pub cents: int,
+}
+impl Lt for Money {
+    pub fn lt(Money a, Money b) -> bool { return a.cents < b.cents; }
+}
+fn sum2([int; 2] a, [int; 2] b) -> [int; 2] { return a + b; }
+fn scaled(Vec<float> xs, float k) -> Vec<float> { return xs * k; }
+fn empty(Option<int> o) -> bool { return o == Option::None; }
+fn same((int, string) a, (int, string) b) -> bool { return a == b; }
+fn less(Money a, Money b) -> bool { return a < b; }
+fn less_of<T: Lt>(T a, T b) -> bool { return a < b; }
+fn has(Option<Money> o, Money m) -> bool { return o == Option::Some(m); }
+== compiler_hir_effects__panics_are_not_user_visible_1
+fn pick(Vec<int> v, int i) -> int {
+    if i > 9 {
+        panic("too far");
+    }
+    return v[i];
+}
+== compiler_hir_effects__pure_names_list_trait_impl_methods_by_their_own_name_1
+static let HITS: int = 0;
+class P {
+    pub x: int,
+}
+impl P {
+    pub fn size() -> int { return self.x; }
+}
+trait Weigh<T> {
+    fn weigh(T x) -> int;
+    fn size(T x) -> int;
+}
+impl Weigh for P {
+    fn weigh(P p) -> int { return p.x * 2; }
+    fn size(P p) -> int {
+        HITS = HITS + 1;
+        return p.x;
+    }
+}
+== compiler_hir_fold__a_local_bound_once_to_a_literal_folds_into_its_reads_1
+fn f() -> int { let m = 1; let b = m * 2 + 1; if b > 100 { return 0; } return b; }
+== compiler_hir_fold__a_local_bound_once_to_a_literal_folds_into_its_reads_2
+fn f() -> int { let m = 1; let k = m + 1; let j = k * 3; return j; }
+== compiler_hir_fold__a_local_bound_once_to_a_literal_folds_into_its_reads_3
+fn f(int x) -> int { let m = 1; if x > 0 { m = 2; } return m * 2; }
+== compiler_hir_fold__a_match_on_a_local_bound_to_a_constructor_takes_its_arm_1
+fn f(int i) -> int { let o = Option::Some(i); return match o { Option::Some(x) => x, Option::None => 0, }; }
+== compiler_hir_fold__a_match_on_a_local_bound_to_a_constructor_takes_its_arm_2
+enum Color { Red, Green } fn f() -> int { let o = Option::Some(Color::Green); return match o { Option::Some(c) => match c { Color::Red => 1, Color::Green => 2, }, Option::None => 0, }; }
+== compiler_hir_fold__a_match_on_a_local_bound_to_a_constructor_takes_its_arm_3
+fn f(int i) -> int { let o = Option::Some(i); o = Option::None; return match o { Option::Some(x) => x, Option::None => 0, }; }
+== compiler_hir_fold__a_match_on_a_local_bound_to_a_constructor_takes_its_arm_4
+fn f(int i) -> int { let o = Option::Some(i); i = 2; return match o { Option::Some(x) => x, Option::None => 0, }; }
+== compiler_hir_fold__a_self_assignment_goes_1
+fn f(int x) -> int { let y = x; y = y; return y; }
+== compiler_hir_fold__a_self_assignment_goes_2
+fn f(int x) -> int { let y = x; y = y + 0; return y; }
+== compiler_hir_fold__a_self_assignment_goes_3
+fn f(int x) -> int { let y = x; y = x; return y; }
+== compiler_hir_fold__an_int_literal_moves_to_the_right_1
+fn f(int x) -> int { return 3 * x; }
+== compiler_hir_fold__an_int_literal_moves_to_the_right_2
+fn f(int x) -> bool { return 1 < x; }
+== compiler_hir_fold__an_int_literal_moves_to_the_right_3
+fn f(int x) -> bool { return 1 >= x; }
+== compiler_hir_fold__an_int_literal_moves_to_the_right_4
+fn f(int x) -> int { return 3 - x; }
+== compiler_hir_fold__stores_to_a_local_nothing_reads_go_1
+fn f(int x) -> int { let j = 0; j = x; j = 3; let y = x; y = 4; return y; }
+== compiler_hir_fold__stores_to_a_local_nothing_reads_go_2
+fn g() -> int { return 1; } fn f(int x) -> int { let j = 0; j = g(); return x; }
+== compiler_hir_refusal__bytes_casts_and_unit_tries_are_in_the_subset_1
+fn f(byte c) -> int {
+            let z: byte = "0";
+            if c >= z && c <= "9" {
+                return (c as int) - (z as int);
+            }
+            return ((c as int) as float) as int;
+        }
+== compiler_hir_refusal__bytes_casts_and_unit_tries_are_in_the_subset_2
+fn check(int n) -> Result<(), string> {
+            if n < 0 {
+                raise "negative";
+            }
+            return Result::Ok(());
+        }
+        fn twice(int n) -> Result<int, string> {
+            check(n)?;
+            return Result::Ok(n * 2);
+        }
+== compiler_hir_refusal__counted_for_in_is_in_the_subset_1
+fn f(int n) -> int { let s = 0; for i in 0..n { s += i; } return s; }
+== compiler_hir_refusal__counted_for_in_is_in_the_subset_2
+fn f(Vec<int> xs) -> int { let s = 0; for x in xs { s += x; } return s; }
+== compiler_hir_refusal__counted_for_in_is_in_the_subset_3
+fn f(Vec<(int, int)> xs) -> int { let s = 0; for (a, b) in xs { s += a + b; } return s; }
+== compiler_hir_refusal__counted_for_in_is_in_the_subset_4
+fn f() -> int { let s = 0; for i in 0..4 { s += i; } return s; }
+== compiler_hir_refusal__len_of_a_call_or_index_is_in_the_subset_1
+fn g() -> Vec<int> { let v: Vec<int> = []; return v; } fn f() -> int { return g().len(); }
+== compiler_hir_refusal__len_of_a_call_or_index_is_in_the_subset_2
+fn f(Vec<Vec<int>> xs) -> int { return xs[0].len(); }
+== compiler_hir_refusal__len_of_a_call_or_index_is_in_the_subset_3
+fn f() -> int { return [1, 2].len(); }
+== compiler_hir_refusal__len_of_a_call_or_index_is_in_the_subset_4
+fn f(string a) -> int { return (a + "x").len(); }
+== compiler_hir_refusal__result_mode_bodies_are_in_the_subset_1
+fn f(int n) -> Result<int, string> { return n; }
+== compiler_hir_refusal__scalar_loops_calls_and_returns_are_in_the_subset_1
+fn g(int a) -> int { return a * 2; }
+        fn f(int n, float x) -> int {
+            let s = 0;
+            let i = 0;
+            while i < n {
+                if i % 2 == 0 && x > 1.0 {
+                    s += g(i);
+                } else if i > 5 {
+                    break;
+                }
+                i++;
+            }
+            return s;
+        }
+== compiler_hir_refusal__strings_enums_and_matches_are_in_the_subset_1
+fn f(string s) -> string { return s; }
+== compiler_hir_refusal__strings_enums_and_matches_are_in_the_subset_2
+enum Shape { Circle(int), Square(int, int), Empty }
+        fn area(Shape s) -> int {
+            return match s {
+                Shape::Circle(r) => r * r * 3,
+                Shape::Square(w, h) => w * h,
+                Shape::Empty => 0,
+            };
+        }
+== compiler_hir_refusal__strings_enums_and_matches_are_in_the_subset_3
+fn f(Option<int> o) -> int { return o ?? 0; }
+== compiler_hir_refusal__strings_enums_and_matches_are_in_the_subset_4
+fn f(Option<int> o) -> Option<int> { let v = o?; return Option::Some(v + 1); }
+== compiler_hir_refusal__typeof_and_let_patterns_are_in_the_subset_1
+fn f(Vec<int> xs) -> string { return typeof xs; }
+== compiler_hir_refusal__typeof_and_let_patterns_are_in_the_subset_2
+fn f((int, (string, int)) t) -> int { let (a, (_, c)) = t; return a + c; }
+== compiler_hir_refusal__unit_functions_and_bare_returns_are_in_the_subset_1
+fn h(int n) { let x = n + 1; return; }
+== compiler_hir_refusal__variants_built_and_matched_at_their_enum_are_in_the_subset_1
+enum Shape { Circle(int), Rect { w: int, h: int }, Empty }
+        fn make(int n) -> Shape {
+            if n == 0 {
+                return Shape::Empty;
+            }
+            if n == 1 {
+                return Shape::Circle(n);
+            }
+            return Shape::Rect { w: n, h: n };
+        }
+        fn size(Shape s) -> int {
+            return match s {
+                Shape::Circle(r) => r,
+                Shape::Empty => 0,
+                default => 1,
+            };
+        }
+== compiler_hir_refusal__variants_built_and_matched_at_their_enum_are_in_the_subset_2
+fn f(Option<Result<int, string>> o) -> int {
+            return match o {
+                Option::Some(Result::Ok(v)) => v,
+                Option::Some(Result::Err(_)) => -1,
+                Option::None => 0,
+            };
+        }
+        fn g(int n) -> Result<Option<int>, string> { return Result::Ok(Option::Some(n)); }
+== compiler_local_scopes__bare_unit_cases_are_not_locals_1
+enum Color {
+    Red,
+    Green,
+}
+fn f(Option<Color> o) -> int {
+    let n = match o {
+        None => 0,
+        Some(Red) => 1,
+        Some(Other) => { let _ = Other; return 2; },
+    };
+    return n;
+}
+== compiler_local_scopes__lambda_sees_outer_only_through_captures_1
+fn main() {
+    let k = 1;
+    let f = fn(int a) use (k) { return a + k; };
+}
+== compiler_local_scopes__let_binding_and_uses_1
+fn main() {
+    let p = 1;
+    let q = p + p;
+}
+== compiler_local_scopes__params_loops_and_patterns_1
+fn f(int n) -> int {
+    for i in [1, 2] {
+        let _ = i + n;
+    }
+    match Some(n) {
+        Option::Some(v) => { return v; },
+        Option::None => { return n; },
+    };
+}
+== compiler_local_scopes__record_shorthand_binds_a_case_name_1
+enum Color {
+    Red,
+}
+enum Box {
+    Item { Red: int },
+}
+fn f(Box b) -> int {
+    return match b {
+        Item { Red } => Red,
+    };
+}
+== compiler_local_scopes__same_name_in_two_functions_is_two_bindings_1
+fn a() {
+    let p = 1;
+    let _ = p;
+}
+fn b() {
+    let p = 2;
+    let _ = p;
+}
+== compiler_local_scopes__shadowing_splits_bindings_1
+fn main() {
+    let x = 1;
+    let x = x + 1;
+    let y = x;
+}
+== compiler_monomorphize__a_hot_method_does_not_heat_a_same_named_free_function_1
+fn wrap<T>(T a) -> int { return 2; } fn side<T>(T a) -> int { return 3; }
+== compiler_monomorphize__a_hot_method_does_not_heat_a_same_named_free_function_3
+class K { pub k: int, } impl K { #[cold] pub fn wrap<T>(T a) -> int { return 1; } }
+== compiler_monomorphize__mutual_polymorphic_recursion_stops_at_the_first_repeat_1
+fn f<T>(T x, int n) -> int { if n == 0 { return 0; } return 1 + g((x, 1), n - 1); } fn g<T>(T x, int n) -> int { if n == 0 { return 0; } return 1 + f((x, 2), n - 1); } fn main() { f(1, 20); }
+== compiler_monomorphize__plans_ground_ord_and_eq_calls_1
+fn less<T: Ord>(T a, T b) -> bool { return a < b; } fn main() { less(1, 2); }
+== compiler_monomorphize__plans_ground_ord_and_eq_calls_2
+fn same<T: Eq>(T a, T b) -> bool { return a == b; } fn main() { same(1, 1); }
+== compiler_monomorphize__plans_show_or_length_ground_call_1
+fn show_it<T: Show>(T x) -> T { return x; } fn main() { show_it(1); }
+== compiler_monomorphize__plans_show_or_length_ground_call_2
+fn n<T: Length>(T x) -> int { return 0; } fn main() { n("ab"); }
+== compiler_monomorphize__plans_unbounded_id_as_direct_call_1
+fn id<T>(T x) -> T { return x; } fn main() { id(1); }
+== compiler_monomorphize__plans_user_trait_ground_call_1
+trait Describable<T> { fn describe_val(T x) -> int; } impl Describable for int { pub fn describe_val(int x) -> int { return x; } } fn show<T: Describable>(T x) -> int { return x.describe_val(); } fn main() { show(42); }
+== compiler_monomorphize__plans_when_num_mixed_with_show_or_user_trait_1
+fn mix<T: Num + Show>(T a, T b) -> T { return a + b; } fn main() { mix(1, 2); }
+== compiler_monomorphize__plans_when_num_mixed_with_show_or_user_trait_2
+trait Tagged<T> { fn tag(T x) -> int; } impl Tagged for int { pub fn tag(int x) -> int { return x; } } fn mix<T: Num + Tagged>(T a, T b) -> T { return a + b; } fn main() { mix(1, 2); }
+== compiler_monomorphize__records_escaped_generic_refs_1
+fn add<T: Num>(T a, T b) -> T { return a + b; } fn main() { let f = add; }
+== compiler_monomorphize__variant_constructor_args_share_the_enum_clone_1
+fn id<T>(T x) -> T { return x; } fn main() { let a = id(Option::Some(1)); let b: Option<int> = id(Option::None); let x: Option<int> = Option::Some(2); let c = id(x); }
+== compiler_symbols__all_reference_sites_flattens_every_name_1
+trait Area<T> { fn size(T s) -> int {} }
+trait Volume<T> { fn size(T s) -> int {} }
+class Sq { pub w: int, }
+impl Area for Sq { pub fn size(Sq s) -> int { return s.w; } }
+impl Volume for Sq { pub fn size(Sq s) -> int { return s.w * 2; } }
+fn main() { let a = Area::size(new Sq(1)); }
+== compiler_symbols__indexes_top_level_definition_kinds_1
+use io::stdout as out;
+type Id = int;
+static let hits = 0;
+enum Color { Red, Green }
+class Point { pub x: int, pub y: int }
+fn add(int a, int b) -> int { return a + b; }
+== compiler_symbols__use_alias_name_range_skips_path_substring_1
+use io::stdout as out;
+fn main() { return; }
+== compiler_symbols__use_without_alias_keeps_imported_name_1
+use io::stdout;
+fn main() { return; }
+== compiler_typechecking_bare_cases__declared_and_prelude_cases_do_not_bind_1
+enum Light {
+    Red,
+    Green,
+}
+fn f(Option<Light> o) -> int {
+    return match o {
+        Some(Red) => 1,
+        Some(other) => 2,
+        None => 3,
+        Missing => 4,
+    };
+}
+== compiler_typechecking_class_facts__a_clause_that_does_not_bound_below_is_no_fact_1
+readonly class C invariant self.n > -2 { n: int }
+== compiler_typechecking_class_facts__a_clause_that_does_not_bound_below_is_no_fact_2
+readonly class C invariant self.n <= 9 { n: int }
+== compiler_typechecking_class_facts__a_clause_that_does_not_bound_below_is_no_fact_3
+readonly class C invariant self.n >= 0 || self.m >= 0 { n: int, m: int }
+== compiler_typechecking_class_facts__a_clause_that_does_not_bound_below_is_no_fact_4
+readonly class C invariant self.n != 0 { n: int }
+== compiler_typechecking_class_facts__a_lower_bound_of_zero_or_more_is_a_fact_1
+readonly class C invariant self.n >= 0 { n: int }
+== compiler_typechecking_class_facts__a_lower_bound_of_zero_or_more_is_a_fact_2
+readonly class C invariant self.n > -1 { n: int }
+== compiler_typechecking_class_facts__a_lower_bound_of_zero_or_more_is_a_fact_3
+readonly class C invariant self.n == self.n && 0 <= self.n { n: int }
+== compiler_typechecking_class_facts__a_lower_bound_of_zero_or_more_is_a_fact_4
+readonly class C invariant self.n >= 3 && self.m > 0 { n: int, m: int }
+== compiler_typechecking_class_facts__a_lower_bound_of_zero_or_more_is_a_fact_5
+readonly class C invariant self.n >= 0 invariant self.m == 4 { n: int, m: int }
+== compiler_typechecking_class_facts__an_ensures_that_bounds_the_result_below_is_a_fact_1
+fn f(int x) -> int ensures result >= 0 { return 1; }
+== compiler_typechecking_class_facts__an_ensures_that_bounds_the_result_below_is_a_fact_2
+fn f(int x) -> int ensures result > -1 { return 1; }
+== compiler_typechecking_class_facts__an_ensures_that_bounds_the_result_below_is_a_fact_3
+fn f(int x) -> int ensures x == x && 0 <= result { return 1; }
+== compiler_typechecking_class_facts__an_ensures_that_bounds_the_result_below_is_a_fact_4
+fn f(int x) -> int ensures result <= x && result >= 2 { return 2; }
+== compiler_typechecking_class_facts__an_ensures_that_bounds_the_result_below_is_a_fact_5
+fn f(int x) -> int requires x > 0 ensures result == 3 { return 3; }
+== compiler_typechecking_class_facts__an_ensures_that_bounds_the_result_below_is_a_fact_6
+fn f(int x) -> int ensures result > -2 { return 1; }
+== compiler_typechecking_class_facts__an_ensures_that_bounds_the_result_below_is_a_fact_7
+fn f(int x) -> int ensures result >= x { return 1; }
+== compiler_typechecking_class_facts__an_ensures_that_bounds_the_result_below_is_a_fact_8
+fn f(int x) -> int ensures result >= 0 || x > 0 { return 1; }
+== compiler_typechecking_class_facts__an_ensures_that_bounds_the_result_below_is_a_fact_9
+fn f(int x) -> int requires x >= 0 { return x; }
+== compiler_typechecking_covered_checks__a_callee_ensures_covers_the_caller_check_2
+fn pos(int x) -> int ensures result > 0 { if x > 0 { return x; } return 1; }
+fn f(int x) -> int { let p = pos(x); p = p - 1; if p <= 0 { return 0; } return p; }
+== compiler_typechecking_covered_checks__a_callee_ensures_covers_the_caller_check_3
+fn pos(int x) -> int ensures result > 0 { return 1; }
+fn pos(string x) -> int ensures result > 0 { return 1; }
+fn f(int x) -> int { let p = pos(x); if p <= 0 { return 0; } return p; }
+== compiler_typechecking_fn_value_escape__bare_reference_escapes_1
+fn f(int n) -> int { return n; }
+fn main() { let g = f; let _ = g(1); }
+== compiler_typechecking_fn_value_escape__call_records_its_argument_count_1
+fn f(int a, int b) -> int { return a; }
+fn main() { let g = f(1); let _ = f(1, 2); }
+== compiler_typechecking_fn_value_escape__direct_call_does_not_escape_1
+fn f(int n) -> int { return n; }
+fn main() { let _ = f(1); }
+== compiler_typechecking_fn_value_escape__passed_as_argument_escapes_1
+fn f(int n) -> int { return n; }
+fn main() {
+    let g = f;
+    let arr = [g];
+    let _ = arr[0](1);
+}
+== compiler_typechecking_fn_value_escape__union_across_asts_closes_cross_file_hole_1
+fn div(int a, int b) -> Result<int, int> {
+    return Result::Ok(a / b);
+}
+== compiler_typechecking_index_facts__a_continue_or_break_carries_its_own_facts_1
+fn f(Vec<int> a, int n) -> int { let t = 0; let j = 0; let k = 0; while k < n { if j < a.len() { t = t + a[j]; } k = k + 1; if k > 2 { j = 0 - 1; continue; } j = 0; } return t; }
+== compiler_typechecking_index_facts__a_continue_or_break_carries_its_own_facts_2
+fn f(Vec<int> a, int n) -> int { let j = 0; let k = 0; while k < n { if k > 2 { j = 0 - 1; break; } j = 0; k = k + 1; } if j < a.len() { return a[j]; } return 0; }
+== compiler_typechecking_index_facts__a_fact_the_loop_breaks_holds_only_on_the_first_trip_1
+fn f(Vec<int> a) -> int { let t = 0; let j = 1; let k = 0; while k < 4 { if j < a.len() { t = t + a[j]; } j = j - 1; k = k + 1; } return t; }
+== compiler_typechecking_index_facts__a_fact_the_loop_breaks_holds_only_on_the_first_trip_2
+fn f(Vec<int> a, int n) -> int { let t = 0; let i = 0; if i < a.len() { let k = 0; while k < n { t = t + a[i]; i = i + 1; k = k + 1; } } return t; }
+== compiler_typechecking_index_facts__a_fact_the_loop_keeps_holds_on_every_trip_1
+fn f(Vec<int> a, int n) -> int { let t = 0; let i = 0; if i < a.len() { let k = 0; while k < n { t = t + a[i]; k = k + 1; } } return t; }
+== compiler_typechecking_index_facts__a_rebound_array_drops_its_facts_1
+fn f(Vec<int> a, Vec<int> b) -> int { let i = 0; if i < a.len() { a = b; return a[i]; } return 0; }
+== compiler_typechecking_index_facts__a_step_down_stays_checked_1
+fn f(Vec<int> a) -> int { let i = 0; i--; if i < a.len() { return a[i]; } return 0; }
+== compiler_typechecking_index_facts__after_a_loop_only_what_held_on_every_trip_holds_1
+fn f(Vec<int> a, int n) -> int { let j = 0; let k = 0; while k < n { j = j - 1; k = k + 1; } if j < a.len() { return a[j]; } return 0; }
+== compiler_typechecking_index_facts__after_a_loop_only_what_held_on_every_trip_holds_2
+fn f(Vec<int> a, int n) -> int { let j = 0; for k in 0..n { j = j - 1; } if j < a.len() { return a[j]; } return 0; }
+== compiler_typechecking_index_facts__after_a_loop_only_what_held_on_every_trip_holds_3
+fn f(Vec<int> a, int n) -> int { let j = 0; let k = 0; while k < n { k = k + 1; } if j < a.len() { return a[j]; } return 0; }
+== compiler_typechecking_index_facts__counted_loop_marks_index_1
+fn main() -> int {
+    let b: Vec<int> = Vec::new();
+    let n = 4;
+    let i = 0;
+    while i < n {
+        b.push(i);
+        i = i + 1;
+    }
+    let acc = 0;
+    let j = 0;
+    while j < b.len() {
+        acc = acc + b[j];
+        j = j + 1;
+    }
+    return acc;
+}
+== compiler_typechecking_index_facts__counted_loop_marks_nonneg_dividend_1
+fn pack(int n) -> int {
+    let i = 0;
+    let s = 0;
+    let xs = [0, 0, 0];
+    while i < n {
+        s = s + xs[i % 3];
+        i = i + 1;
+    }
+    return s;
+}
+fn main() {
+    pack(4);
+}
+== compiler_typechecking_index_facts__helper_caller_records_pin_param_1
+fn at(Vec<int> a, int i) -> int {
+    let t = 0;
+    let k = 0;
+    while k < 4 {
+        t = t + 1;
+        k = k + 1;
+    }
+    return a[i] + t - 4;
+}
+fn main() -> int {
+    let b: Vec<int> = Vec::new();
+    let n = 8;
+    let i = 0;
+    while i < n {
+        b.push(i);
+        i = i + 1;
+    }
+    let acc = 0;
+    let j = 0;
+    while j < b.len() {
+        acc = acc + at(b, j);
+        j = j + 1;
+    }
+    return acc;
+}
+== compiler_typechecking_index_facts__yield_loop_refuses_index_fact_1
+gen fn scan(Vec<int> b) {
+    let j = 0;
+    while j < b.len() {
+        yield b[j];
+        j = j + 1;
+    }
+}
+fn main() {
+    let b: Vec<int> = Vec::new();
+    b.push(1);
+    let h = scan(b);
+    resume h;
+}
+== compiler_typechecking_infer_infer__abstract_constraint_kind_uses_superclass_method_after_binding_1
+trait Equal<T> { fn eq_val(T a, T b) -> bool; }
+trait Ordered<T: Equal> { fn lt_val(T a, T b) -> bool; }
+impl Equal for int {
+    pub fn eq_val(int a, int b) -> bool { return a == b; }
+}
+impl Ordered for int {
+    pub fn lt_val(int a, int b) -> bool { return a < b; }
+}
+fn choose<c: * -> Constraint, T: c>(T a, T b) -> int {
+    if a.lt_val(b) { return 0; }
+    if a.eq_val(b) { return 42; }
+    return 1;
+}
+fn main() {
+    let x = choose(7, 7);
+}
+
+== compiler_typechecking_infer_infer__add_bound_alone_allows_plus_1
+fn just_add<T: Add>(T a, T b) -> T { return a + b; }
+fn main() { let x = just_add(1, 2); }
+
+== compiler_typechecking_infer_infer__block_trailing_expr_without_semi_is_block_value_1
+fn f() { 42; }
+== compiler_typechecking_infer_infer__builtin_option_type_app_builds_ty_app_1
+fn f(Option<int> x) -> int { return 0; }
+== compiler_typechecking_infer_infer__class_registers_nominal_constructor_1
+class Foo { name: String, }
+== compiler_typechecking_infer_infer__class_visibility_is_per_field_1
+class Foo { pub a: int, b: int, pub c: int, }
+== compiler_typechecking_infer_infer__class_with_all_private_fields_1
+class Foo { x: int, y: int, }
+== compiler_typechecking_infer_infer__class_with_pub_field_marks_visibility_1
+class Foo { pub age: int, name: String, }
+== compiler_typechecking_infer_infer__discharge_constraints_populates_call_site_dicts_for_user_typeclass_1
+trait Describable<T> { fn describe_val(T x) -> int; }
+impl Describable for int { pub fn describe_val(int x) -> int { return x; } }
+fn show<T: Describable>(T x) -> int { return 0; }
+fn main() { show(42); }
+== compiler_typechecking_infer_infer__enum_decl_cache_aligned_with_id_table_1
+enum Color { Red, Green(int) }
+== compiler_typechecking_infer_infer__enum_decl_cache_aligned_with_id_table_2
+enum E { A, B, C }
+== compiler_typechecking_infer_infer__enum_decl_cache_aligned_with_id_table_3
+enum Tree { Leaf, Node(int, Tree, Tree) }
+== compiler_typechecking_infer_infer__enum_tags_assigned_in_declaration_order_1
+enum E { Z, A, M, B }
+== compiler_typechecking_infer_infer__enum_with_payload_registers_constructor_1
+enum Box { Empty, Full(int) }
+== compiler_typechecking_infer_infer__field_type_for_returns_correct_types_for_each_field_1
+enum Point { Origin, Point { x: int, y: int } }
+== compiler_typechecking_infer_infer__field_type_for_returns_enum_type_for_nested_field_1
+enum Inner { Inner { v: int } } enum Outer { Outer { x: Inner, y: int } }
+== compiler_typechecking_infer_infer__field_type_for_returns_record_field_type_1
+enum Inner { Inner { v: int } }
+== compiler_typechecking_infer_infer__field_type_for_returns_tuple_index_types_1
+enum T { Wrap(int, string) }
+== compiler_typechecking_infer_infer__forall_annotation_pretty_or_ty_forall_1
+fn app(forall T: Num. T -> T f, int x) -> int { return x; }
+== compiler_typechecking_infer_infer__gat_decl_records_params_and_kind_1
+trait Pointer<P: * -> *> {
+    type Ref<T>;
+    fn deref<T>(P<T> ptr) -> Ref<T>;
+}
+== compiler_typechecking_infer_infer__generic_call_records_concrete_instance_dict_1
+fn add<T: Num>(T a, T b) -> T { return a + b; }
+fn main() { let x = add(1, 2); }
+
+== compiler_typechecking_infer_infer__generic_class_fields_stored_as_param_placeholders_1
+class Cell<T> { pub value: T }
+== compiler_typechecking_infer_infer__impl_head_accepts_module_qualified_trait_name_1
+trait Rank<T> { fn rank(T x) -> int {} }
+== compiler_typechecking_infer_infer__impl_method_can_call_module_helper_after_impl_1
+fn helper(int n) -> int { return n + 1; }
+class Foo { pub v: int, }
+impl Foo {
+    pub fn bump(Foo f) -> int { return helper(f.v); }
+}
+fn main() {
+    let f = new Foo(1);
+    let x = f.bump();
+}
+== compiler_typechecking_infer_infer__impl_method_can_call_module_helper_before_impl_1
+class Foo { pub v: int, }
+impl Foo {
+    pub fn bump(Foo f) -> int { return helper(f.v); }
+}
+fn helper(int n) -> int { return n + 1; }
+fn main() {
+    let f = new Foo(1);
+    let x = f.bump();
+}
+== compiler_typechecking_infer_infer__impl_method_forward_generic_id_helper_1
+class Foo { pub v: int, }
+impl Foo {
+    pub fn bump(Foo f) -> int { return id(f.v); }
+}
+fn id<T>(T x) -> T { return x; }
+fn main() {
+    let f = new Foo(1);
+    let x = f.bump();
+}
+== compiler_typechecking_infer_infer__impl_method_forward_nullary_and_inferred_return_1
+class Foo { pub v: int, }
+impl Foo {
+    pub fn bump(Foo f) -> int { return one() + helper(f.v); }
+}
+fn one() { return 1; }
+fn helper(int n) { return n; }
+fn main() {
+    let f = new Foo(1);
+    let x = f.bump();
+}
+== compiler_typechecking_infer_infer__implied_superclass_bound_allows_superclass_method_1
+trait Equal<T> { fn eq_val(T a, T b) -> bool; }
+trait Ordered<T: Equal> { fn lt_val(T a, T b) -> bool; }
+impl Equal for int {
+    pub fn eq_val(int a, int b) -> bool { return a == b; }
+}
+impl Ordered for int {
+    pub fn lt_val(int a, int b) -> bool { return a < b; }
+}
+fn cmp_eq<T: Ordered>(T a, T b) -> bool {
+    return a.eq_val(b);
+}
+fn main() {
+    let x = cmp_eq(1, 1);
+}
+
+== compiler_typechecking_infer_infer__lambda_arg_node_ids_cached_before_body_1
+fn main() {
+let f = fn (int x) => x; let _ = f(1);
+}
+== compiler_typechecking_infer_infer__lambda_multi_arg_node_ids_cached_1
+fn main() {
+let f = fn (int x, int y) => x + y; let _ = f(1, 2);
+}
+== compiler_typechecking_infer_infer__let_with_annotation_1
+fn main() {
+let x: int = 42;
+}
+== compiler_typechecking_infer_infer__lt_bound_alone_allows_less_than_1
+fn just_lt<T: Lt>(T a, T b) -> bool { return a < b; }
+fn main() { let x = just_lt(1, 2); }
+
+== compiler_typechecking_infer_infer__module_enum_fqn_retained_across_check_program_1
+enum Traffic { Go, Stop, }
+== compiler_typechecking_infer_infer__module_enum_fqn_retained_across_check_program_2
+enum Local { A, B, }
+== compiler_typechecking_infer_infer__module_qualified_type_overloads_resolve_bare_calls_1
+fn min(int a, int b) -> int { return a; }
+fn min(float a, float b) -> float { return a; }
+fn max(int a, int b) -> int { return a; }
+fn max(float a, float b) -> float { return a; }
+fn clamp(int x, int lo, int hi) -> int { return min(max(x, lo), hi); }
+fn clamp(float x, float lo, float hi) -> float { return min(max(x, lo), hi); }
+== compiler_typechecking_infer_infer__multiparam_where_clause_discharges_at_call_site_1
+trait Convert<A, B> { fn cast(A x) -> B; }
+impl Convert<int> for int { pub fn cast(int x) -> int { return x; } }
+fn apply_cast<A, B>(A x) -> B where Convert<A, B> { return x.cast(); }
+fn main() { let y = apply_cast(42); }
+== compiler_typechecking_infer_infer__named_partial_records_fill_mask_1
+fn add(int a, int b) -> int { return a + b; }
+fn main() { let g = add(a: 1); }
+== compiler_typechecking_infer_infer__nested_lambda_arg_node_ids_cached_1
+fn main() {
+let f = fn (int x) => fn (int y) use (x) => x + y; let g = f(1); let _ = g(2);
+}
+== compiler_typechecking_infer_infer__ord_bound_lt_uses_lt_superclass_dict_slot_1
+fn less<T: Ord>(T a, T b) -> bool { return a < b; }
+fn main() { let x = less(1, 2); }
+
+== compiler_typechecking_infer_infer__prelude_into_method_call_with_expected_type_discharges_1
+class Celsius { pub c: int }
+class Fahrenheit { pub f: int }
+impl Into<Fahrenheit> for Celsius {
+    fn into(Celsius x) -> Fahrenheit { return new Fahrenheit(x.c); }
+}
+fn main() {
+    let c = new Celsius(0);
+    let y: Fahrenheit = c.into();
+}
+== compiler_typechecking_infer_infer__prelude_into_return_pins_expected_target_1
+class Celsius { pub c: int }
+class Fahrenheit { pub f: int }
+class Kelvin { pub k: int }
+impl Into<Fahrenheit> for Celsius {
+    fn into(Celsius x) -> Fahrenheit { return new Fahrenheit(x.c); }
+}
+impl Into<Kelvin> for Celsius {
+    fn into(Celsius x) -> Kelvin { return new Kelvin(x.c); }
+}
+fn to_f(Celsius c) -> Fahrenheit {
+    return c.into();
+}
+fn main() {
+    let f = to_f(new Celsius(0));
+}
+== compiler_typechecking_infer_infer__range_generic_ord_bound_constructs_range_t_1
+fn span<T: Ord>(T a, T b) -> Range<T> {
+    return a..b;
+}
+fn main() {
+    let r = span(0, 5);
+}
+== compiler_typechecking_infer_infer__select_overload_exact_fixed_beats_rest_1
+fn f(int x) -> int { return x; }
+fn f(int x, int y, int... xs) -> int { return x; }
+== compiler_typechecking_infer_infer__test_case_accepts_assert_in_result_mode_1
+test("ok") {
+    if !(true) { raise "assertion failed"; }
+}
+== compiler_typechecking_infer_infer__test_case_registers_multiple_names_in_source_order_1
+test("first") { if !(true) { raise "assertion failed"; } }
+test("second") { if !(1 == 1) { raise "assertion failed"; } }
+== compiler_typechecking_infer_infer__typeclass_impl_default_method_omission_registers_default_fqn_1
+            trait Tiny<T> {
+                fn zero() -> int { return 0; }
+            }
+            impl Tiny for int {
+            }
+== compiler_typechecking_infer_infer__typeclass_param_bounds_become_superclasses_1
+            trait Equal<T> { fn eq_val(T a, T b) -> bool; }
+            trait Ordered<T: Equal> { fn lt_val(T a, T b) -> bool; }
+== compiler_typechecking_pretty__display_sum_with_record_payloads_1
+enum E { Unit, Rec { x: int, y: string } }
+== compiler_typechecking_purity__a_parenthesized_field_callee_is_no_method_call_1
+class Both {
+    pub f: fn(int) -> int,
+}
+impl Both {
+    pub fn f(int x) -> int { return x + 100; }
+}
+fn via_method(Both b) -> int { return b.f(1); }
+fn via_field(Both b) -> int { return (b.f)(1); }
+fn main() { return; }
+== compiler_typechecking_purity__bare_unit_case_pattern_is_not_a_binder_1
+static let Red: int = 0;
+static let N: int = 0;
+enum Color {
+    Red,
+    Green,
+}
+fn case_arm(Color c) -> int {
+    return match c {
+        Red => Red,
+        default => 1,
+    };
+}
+fn none_arm(Option<int> o) -> int {
+    return match o {
+        None => N,
+        Some(v) => v,
+    };
+}
+fn binding_arm(int x) -> int {
+    return match x {
+        N => N + 1,
+    };
+}
+fn main() { return; }
+== compiler_typechecking_purity__construct_shaped_calls_carry_their_effects_1
+static let CALLS: int = 0;
+enum Shape {
+    Dot,
+    Circle(int),
+}
+class Counter {
+    pub n: int,
+    static count: int = 0,
+}
+impl Counter {
+    pub static fn quiet(int n) -> int { return n + 1; }
+    pub static fn loud(int n) -> int {
+        CALLS++;
+        return n;
+    }
+}
+trait Make<T> {
+    static fn make(int n) -> T {}
+}
+impl Make for Shape {
+    pub static fn make(int n) -> Shape {
+        CALLS++;
+        return Shape::Circle(n);
+    }
+}
+fn variant(int n) -> Shape { return Shape::Circle(n); }
+fn unit_variant() -> Shape { return Shape::Dot; }
+fn some(int n) -> Option<int> { return Option::Some(n); }
+fn inherent(int n) -> int { return Counter::quiet(n); }
+fn inherent_loud(int n) -> int { return Counter::loud(n); }
+fn built(int n) -> Shape { return Shape::make(n); }
+fn made<T: Make>(int n) -> T { return T::make(n); }
+fn reads() -> int { return Counter::count; }
+fn main() { return; }
+== compiler_typechecking_purity__field_writer_is_length_stable_but_impure_1
+class Tally {
+    pub hits: int,
+}
+fn absorb(Tally t, int x) -> int {
+    t.hits = t.hits + 1;
+    return x;
+}
+fn poke(Vec<int> v) -> int {
+    v[0] = 1;
+    return 0;
+}
+fn main() { return; }
+== compiler_typechecking_purity__float_helper_is_pure_clock_helper_is_not_1
+use clock::{mono_nanos};
+fn wave(float x) -> float { return x * x - 1.0; }
+fn tick() -> int { return mono_nanos(); }
+fn main() { return; }
+== compiler_typechecking_purity__index_store_marks_function_impure_1
+fn bump(Vec<int> a, int n) -> int {
+    a[0] = n;
+    if n <= 1 { return a[0]; }
+    return bump(a, n - 1) + bump(a, n - 2);
+}
+fn main() { return; }
+== compiler_typechecking_purity__loop_helper_without_effects_is_pure_1
+fn absorb(int x) -> int {
+    let t = 0;
+    let k = 0;
+    while k < x {
+        t = t + 1;
+        k = k + 1;
+    }
+    return t;
+}
+fn main() { return; }
+== compiler_typechecking_purity__push_or_unknown_method_is_not_length_stable_1
+fn grow(Vec<int> v) -> int {
+    v.push(1);
+    return 0;
+}
+fn via(Vec<int> v) -> int {
+    return grow(v);
+}
+fn size(Vec<int> v) -> int {
+    return v.len();
+}
+fn main() { return; }
+== compiler_typechecking_purity__resizing_finalizer_falls_back_to_pure_1
+class Log {
+    pub xs: Vec<int>,
+}
+class Tally {
+    pub hits: int,
+}
+impl Log {
+    fn drop() {
+        self.xs.push(1);
+    }
+}
+fn absorb(Tally t, int x) -> int {
+    t.hits = t.hits + 1;
+    return x;
+}
+fn main() { return; }
+== compiler_typechecking_purity__same_named_methods_union_their_effects_1
+class A {
+    pub xs: Vec<int>,
+}
+class B {
+    pub n: int,
+}
+impl A {
+    fn step() -> int {
+        self.xs.push(1);
+        return 0;
+    }
+}
+impl B {
+    fn step() -> int {
+        return self.n;
+    }
+}
+fn main() { return; }
+== compiler_typechecking_purity__startup_const_reads_are_pure_1
+fn two() -> int { return 2; }
+const K: int = two();
+fn konst(int x) -> int { return x * K; }
+fn main() { return; }
+== compiler_typechecking_purity__user_operators_and_iterators_are_not_pure_1
+class Money {
+    pub cents: int,
+}
+impl Lt for Money {
+    pub fn lt(Money a, Money b) -> bool { return a.cents < b.cents; }
+}
+impl Neg for Money {
+    pub fn neg(Money a) -> Money { return new Money(0 - a.cents); }
+}
+impl Add for Money {
+    pub fn add(Money a, Money b) -> Money { return new Money(a.cents + b.cents); }
+}
+class Count {
+    pub cur: int,
+}
+impl Iterator for Count {
+    type Item = int;
+    fn next(Count c) -> Option<int> { return Option::None; }
+}
+fn less(Money a, Money b) -> bool { return a < b; }
+fn less_of<T: Lt>(T a, T b) -> bool { return a < b; }
+fn flipped(Money a) -> int { let b = -a; return b.cents; }
+fn summed(Money a, Money b) -> int { let c = a; c += b; return c.cents; }
+fn drain(Count c) -> int { let s = 0; for x in c { s = s + x; } return s; }
+fn via(Money a, Money b) -> bool { return less(a, b); }
+fn ints(int a, int b) -> bool { return a < b && -a != b; }
+fn strs(string a, string b) -> bool { return a + b == b; }
+fn opts(Option<int> a, (int, float) t) -> bool { return a == Option::None && t == (1, 2.0); }
+fn each(Vec<int> xs) -> int { let s = 0; for x in xs { s += x; } for i in 0..3 { s += i; } return s; }
+fn main() { return; }
+== compiler_typechecking_purity__vec_push_helper_is_not_pure_1
+fn grow(Vec<int> a, int x) {
+    a.push(x);
+}
+fn main() { return; }
+== compiler_typechecking_purity__writes_that_a_caller_could_see_stay_impure_1
+fn rec(Vec<int> xs, int n) -> int { if n <= 1 { return n; } xs[0] = n; return rec(xs, n - 1) + rec(xs, n - 2); }
+== compiler_typechecking_purity__writes_that_a_caller_could_see_stay_impure_2
+fn rec(int n) -> int { if n <= 1 { return n; } let a = [0]; let b = a; b[0] = n; return rec(n - 1) + rec(n - 2); }
+== compiler_typechecking_purity__writes_that_a_caller_could_see_stay_impure_3
+fn rec(int n) -> int { if n <= 1 { return n; } let a = [0]; let b = [a]; a[0] = n; return rec(n - 1) + rec(n - 2) + b[0][0]; }
+== compiler_typechecking_purity__writes_that_a_caller_could_see_stay_impure_4
+fn rec(Vec<int> xs, int n) -> int { if n <= 1 { return n; } let a = [xs]; a[0][0] = n; return rec(xs, n - 1) + rec(xs, n - 2); }
+== compiler_typechecking_purity__writes_that_a_caller_could_see_stay_impure_5
+fn rec(Vec<int> a, int n) -> int { if n <= 1 { return n; } if n > 5 { let a = [0]; a[0] = 1; } a[0] = n; return rec(a, n - 1) + rec(a, n - 2); }
+== compiler_typechecking_purity__writes_to_a_private_local_are_pure_1
+fn rec(int n) -> int {
+    if n <= 1 { return n; }
+    let a = [0, 0];
+    a[0] = rec(n - 1);
+    a[1] = rec(n - 2);
+    return a[0] + a[1];
+}
+fn main() { return; }
+== compiler_typechecking_resolve__resolve_interns_two_fns_with_distinct_ids_1
+fn foo() {}
+fn bar() {}
+== parser_comments__docs_and_strings_are_not_comments_2
+fn main() {
+let s = "a\"//b"; // real
+}
+== parser_comments__line_and_block_comments_1
+fn main() {
+let a = 1; // one
+/* two */ let b = /* three */ 2;
+}
+== parser_fmt__notes_lead_their_item_1
+fn f() {} fn g() {}
+== parser_fmt__notes_lead_their_item_2
+fn f() {}
+
+// from m!
+fn g() {}
+== parser_tests__case_is_not_a_keyword_and_can_name_a_user_function_1
+fn case(int x) -> int { return x; } fn main() { let y = case(1); }
+== parser_tests__enum_repr_and_derive_attrs_stack_1
+#[repr(int)] #[derive(Show, Eq, Ord, Hash)] enum Status { Ok = 200, NotFound = 404 }
+== parser_tests__enum_string_and_bool_repr_parse_1
+#[repr(string)] enum Mode { Fast = "fast", Slow = "slow" }
+== parser_tests__enum_string_and_bool_repr_parse_2
+#[repr(bool)] enum Switch { Off = false, On = true }
+== parser_tests__enum_with_record_variant_parses_1
+enum Shape { Circle { x: int, y: int } }
+== parser_tests__gen_stays_an_ordinary_name_1
+fn gen() -> int { return 1; }
+== parser_tests__gen_stays_an_ordinary_name_2
+fn main() { let gen = 1; let n = gen + 1; }
+== parser_tests__import_is_not_a_keyword_and_can_name_a_user_function_1
+fn import(int x) -> int { return x; } fn main() { let y = import(1); }
+== parser_tests__parameter_docs_attach_to_arguments_1
+fn sum(
+/// Values to add.
+int... xs,
+) -> int { return 0; }
+== parser_tests__parse_extern_fn_is_an_exported_function_1
+#[cold] extern fn tick(float dt) -> int { return 1; }
+== parser_tests__parse_if_else_chain_deep_1
+fn main() { if 1 > 0 { return 1; } else if 1 < 0 { return 2; } else if 1 == 0 { return 3; } else { return 4; } }
+== parser_tests__parse_if_else_if_single_else_1
+fn main() { if 1 > 0 { return 1; } else if 1 < 0 { return 2; } else { return 3; } }
+== parser_tests__parse_if_with_else_single_branch_1
+fn main() { if 1 > 0 { return 1; } else { return 0; } }
+== parser_tests__parse_let_binding_yield_round_trips_1
+gen fn f() { let x = yield 1; }
+== parser_tests__parse_readonly_class_declaration_2
+class Point { x: int, }
+== parser_tests__parse_readonly_class_declaration_3
+readonly class Point { x: int, }
+== parser_tests__parse_yield_statement_1
+gen fn coro() { yield 42; }
+== parser_tests__qualified_construct_parses_to_construct_1
+fn main() {
+let x = Option::Some(42);
+}
+== parser_tests__rest_param_parses_in_arg_list_1
+fn sum(int... xs) -> int { return 0; }
+== parser_tests__statement_match_ends_at_closing_brace_1
+fn f(int d) {
+    match d {
+        default => {},
+    }
+    -d;
+    (d);
+}
+== parser_tests__trailing_match_in_arm_body_is_the_value_1
+fn f(int d) -> int {
+    return match d {
+        default => {
+            let x = 1;
+            match x {
+                default => 2,
+            }
+        },
+    };
+}
+== parser_tests_classes__parse_impl_methods_without_commas_1
+class Point { x: int, y: int, }
+impl Point {
+    fn sum() -> int { return self.x + self.y; }
+    fn set_x(int n) { self.x = n; }
+}
+fn main() { let p = new Point(1, 2); }
+== parser_tests_contracts__classes_take_invariants_2
+class P {
+    x: int,
+}
+== parser_tests_contracts__contract_words_stay_identifiers_1
+fn requires(int ensures) -> int {
+    let result = ensures;
+    return result;
+}
+== parser_tests_contracts__format_puts_each_contract_on_its_own_line_1
+fn isqrt(int n) -> int requires n >= 0 ensures result * result <= n, "too big" { return 0; }
+== parser_tests_contracts__format_puts_each_contract_on_its_own_line_2
+fn isqrt(int n) -> int
+    requires n >= 0
+    ensures result * result <= n, "too big"
+{
+    return 0;
+}
+== parser_tests_contracts__requires_and_ensures_parse_in_order_1
+fn isqrt(int n) -> int
+    requires n >= 0
+    ensures result * result <= n, "too big"
+    ensures (result + 1) * (result + 1) > n
+{
+    return 0;
+}
+== parser_tests_diagnostics__typed_fn_param_still_parses_1
+fn fib(int n) { return n; }
+== parser_tests_diagnostics__unique_record_fields_still_parse_1
+fn main() { let x = { foo: 1, bar: 2 }; }
+== parser_tests_diagnostics__unique_record_fields_still_parse_2
+enum E { Foo { x: int, y: int } } fn main() { E::Foo { x: 1, y: 2 }; }
+== parser_tests_diagnostics__unique_record_fields_still_parse_3
+enum P { P { x: int, y: int } } fn f(P p) -> int { return match p { P::P { x, y } => x, }; }
+== parser_tests_diagnostics__unique_record_fields_still_parse_4
+fn main() { let { x: a, y: b } = { x: 1, y: 2 }; }
+== parser_tests_effects__format_round_trips_declarations_1
+pure fn add(int a, int b) -> int {
+    return a + b;
+}
+
+fn load(string p) -> int uses {read, write} {
+    return 1;
+}
+
+trait Shape {
+    pure fn area() -> int {}
+    fn draw() uses {write} {}
+}
+== parser_tests_effects__pure_and_uses_parse_1
+pure fn f() -> int { return 1; }
+== parser_tests_effects__pure_and_uses_parse_2
+fn f() uses {read, write} { }
+== parser_tests_effects__pure_and_uses_parse_3
+fn f() uses {} { }
+== parser_tests_effects__pure_and_uses_parse_5
+fn f<T: Num>(T x) -> T uses {mutate} { return x; }
+== parser_tests_effects__pure_and_uses_stay_identifiers_1
+fn pure() -> int { return 1; }
+== parser_tests_effects__pure_and_uses_stay_identifiers_2
+fn uses(int pure) -> int {
+    let uses = pure;
+    return uses;
+}
+== parser_tests_fn_types__arrow_spelling_still_parses_in_parameters_1
+fn apply(int -> int f, (int -> int) -> int g) -> int { return f(1); }
+== parser_tests_fn_types__both_spellings_are_one_node_1
+fn apply(int -> int f, fn(int x) -> int g) -> int { return f(1); }
+== parser_tests_fn_types__fn_type_parses_in_every_type_position_2
+fn apply(fn(int) -> int f, int v) -> int { return f(v); }
+== parser_tests_fn_types__fn_type_parses_in_every_type_position_3
+fn apply((fn(int x) -> int) f, int v) -> int { return f(v); }
+== parser_tests_fn_types__fn_type_parses_in_every_type_position_4
+fn mk() -> fn(int x) -> int { return fn (int y) => y; }
+== parser_tests_fn_types__fn_type_parses_in_every_type_position_5
+class Holder { op: fn(int) -> int, }
+== parser_tests_fn_types__fn_type_parses_in_every_type_position_6
+fn main() { let g: fn(int) -> int = fn (int x) => x; }
+== parser_tests_fn_types__fn_type_parses_in_every_type_position_7
+fn main() { let fs: Vec<fn(int) -> int> = []; }
+== parser_tests_fn_types__fn_types_display_with_their_parameter_list_1
+fn f(fn() -> int a, fn(int, string) -> int b, fn(int x) -> int c) -> int { return 0; }
+== parser_tests_fn_types__fn_types_format_round_trip_1
+type F = fn(int, string) -> int;
+
+fn apply(fn(int x) -> int f, (int -> int) -> int g) -> int {
+    return f(1);
+}
+== parser_tests_fn_types__nested_fn_type_parameters_parse_1
+fn twice(fn(fn(int) -> int g, int v) -> int run) -> int { return 0; }
+== parser_tests_fn_types__nullary_fn_type_parses_in_every_type_position_2
+fn mk() -> fn() -> int { return fn () => 1; }
+== parser_tests_fn_types__nullary_fn_type_parses_in_every_type_position_3
+class Lazy { make: fn() -> int, }
+== parser_tests_fn_types__nullary_fn_type_parses_in_every_type_position_4
+fn main() { let g: fn() -> int = fn () => 2; }
+== parser_tests_fn_types__nullary_fn_type_parses_in_every_type_position_5
+fn main() { let fs: Vec<fn() -> int> = []; }
+== parser_tests_fn_types__nullary_fn_types_format_round_trip_1
+type T = fn() -> int;
+
+fn at(fn() -> int f, fn(fn() -> int g) -> int run) -> fn() -> int {
+    return f;
+}
+== parser_tests_generics__assoc_type_decl_and_projection_round_trip_1
+trait Collect<C> { type Elem; fn head(C xs) -> Elem; }
+== parser_tests_generics__binary_hkt_kind_annotation_is_right_associative_1
+trait Bifunctor<F: * -> * -> *> { fn tag<A, B>(F<A, B> xs) -> int; }
+== parser_tests_generics__class_derive_attr_parses_traits_1
+#[derive(Show, Eq)] class Cell { value: int }
+== parser_tests_generics__class_with_bounded_type_params_parses_1
+class Pair<A, B: Ord> { first: A, second: B, }
+== parser_tests_generics__class_with_single_type_param_parses_1
+class Box<T> { value: T, }
+== parser_tests_generics__constructor_kind_annotation_parses_1
+trait Container<F: * -> *> { fn first<A>(F<A> xs) -> A; }
+== parser_tests_generics__enum_derive_attr_display_round_trips_1
+#[derive(Show, Eq)] enum Point { Origin }
+== parser_tests_generics__enum_derive_attr_display_round_trips_2
+#[derive(Show, Eq)]
+enum Point { Origin }
+== parser_tests_generics__enum_derive_attr_parses_traits_1
+#[derive(Show, Eq)] enum Point { Origin, Point { x: int, y: int } }
+== parser_tests_generics__enum_without_attrs_has_empty_list_1
+enum Point { Origin }
+== parser_tests_generics__parse_explicit_one_tuple_requires_trailing_comma_1
+fn main() { let x = (1,); }
+== parser_tests_generics__parse_parenthesized_expr_is_not_one_tuple_1
+fn main() { let x = (1); }
+== parser_tests_generics__unwrap_expr_1
+gen fn coro() { yield -1; }
+== parser_tests_lambdas__lambda_block_body_allows_let_and_return_statements_1
+fn main() {
+    let f = fn (int x) { let y = x + 1; return y; };
+}
+== parser_tests_lambdas__lambda_block_body_parses_without_use_1
+fn main() {
+    let f = fn (int x) { return x + 1; };
+}
+== parser_tests_macros__derive_stays_an_identifier_1
+fn derive(int x) -> int { return x; }
+fn main() { derive(1); }
+== parser_tests_macros__quote_call_stays_a_call_1
+fn quote(string s) -> string { return s; }
+fn g() -> string { return quote("a"); }
+== parser_tests_nesting__many_lambdas_and_arms_side_by_side_are_no_nesting_1
+fn main() {
+let f = fn (int x) => x;
+}

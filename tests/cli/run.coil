@@ -1,0 +1,286 @@
+// Programs that `coil` runs at once, and those it compiles first.
+use cli::bench::{Folder, Ran, finished, with_library};
+use io::fs::{exists, metadata};
+use tests::assert;
+use text::{Joined, Searchable};
+
+static let PANICS: string = "fn inner(int x) -> int {
+    if x > 2 {
+        panic(\"boom: x too large\");
+    }
+    return x;
+}
+
+fn outer(int x) -> int {
+    return inner(x + 1) * 2;
+}
+
+fn main() {
+    let v: Vec<int> = [1, 2, 3];
+    let i = outer(v[2]);
+}
+";
+
+/// What `args` say in `f`, with every frame of a panic.
+fn traced(Folder f, Vec<string> args) -> Ran {
+    let c = f.coil(args);
+    c.env("COIL_BACKTRACE", "1");
+    return finished(c);
+}
+
+fn size(Folder f, string file) -> int {
+    return match metadata(f.at(file)) {
+        Result::Ok(m) => m.size,
+        Result::Err(_) => 0,
+    };
+}
+
+test("a file is run and nothing is written beside it") {
+    let f = Folder::new("run");
+    f.holds("main.coil", "use io::sync::println;\nfn main() { let _ = println(\"ran\"); }\n");
+    f.holds("out.ccoil", "mine");
+    let r = f.ran(["--root", with_library(["x"])[2], "main.coil"]);
+    assert!(r.code == 0 && r.out == "ran\n", r.told());
+    assert!(f.text("out.ccoil") == Option::Some("mine"));
+}
+
+test("compile writes out.ccoil, which run takes") {
+    let f = Folder::new("run");
+    f.holds("main.coil", "use io::sync::println;\nfn main() { let _ = println(\"ran\"); }\n");
+    let made = f.ran(with_library(["compile", "main.coil"]));
+    assert!(made.is_fine(), made.told());
+    let r = f.ran(["run", "out.ccoil"]);
+    assert!(r.code == 0 && r.out == "ran\n", r.told());
+}
+
+test("a program with a mistake is not run and leaves nothing") {
+    let f = Folder::new("run");
+    f.holds("main.coil", "fn main() { return undeclared; }\n");
+    assert!(!f.ran(["main.coil"]).is_fine());
+    assert!(!f.ran(["compile", "main.coil"]).is_fine());
+    assert!(!exists(f.at("out.ccoil")).unwrap_or(true));
+}
+
+test("a file without main runs nothing") {
+    let f = Folder::new("run");
+    let shout = "use io::sync::println;\nfn shout() { let _ = println(\"ran without main\"); }\n";
+    f.holds("plain.coil", shout);
+    f.holds("with_static.coil", shout + "static let k: int = 4;\n");
+    f.holds(
+        "macros.coil",
+        "use macro::{Code, Expr};\nmacro twice(Expr e) -> Code { return quote expr { ${e} * 2 }; }\n",
+    );
+    for file in ["plain.coil", "with_static.coil", "macros.coil"] {
+        let r = f.ran(with_library(["run", file]));
+        assert!(r.code == 0 && r.out == "", r.told());
+    }
+}
+
+test("the program sees what stands after two dashes, and its own name") {
+    let f = Folder::new("run");
+    f.holds(
+        "args.coil",
+        "use env::args;
+use io::stdout;
+use io::sync::write_all;
+use string::to_bytes;
+fn main() {
+    for a in args()? {
+        let _ = write_all(stdout(), to_bytes(\"[\" + a + \"]\"));
+    }
+}
+",
+    );
+    let library = with_library(["x"])[2];
+    let r = f.ran(["--root", library, "args.coil", "--", "a", "b c", "--root", "-V"]);
+    assert!(r.out == "[args.coil][a][b c][--root][-V]", r.told());
+    assert!(f.ran(["--root", library, "args.coil"]).out == "[args.coil]");
+    assert!(f.ran(with_library(["compile", "args.coil", "-o", "args.ccoil"])).is_fine());
+    let kept = f.ran(["run", "args.ccoil", "--", "x", "-y"]);
+    assert!(kept.out == "[args.ccoil][x][-y]", kept.told());
+}
+
+test("a panic says where it was, as much as the level of the names allows") {
+    let f = Folder::new("run");
+    f.holds("panic.coil", PANICS);
+    let full = "panic: boom: x too large at panic.coil:3:8
+  in inner at panic.coil:3:8
+  in outer at panic.coil:9:11
+  in main at panic.coil:14:12";
+    let bare = "panic: boom: x too large\n  in <unknown>";
+    for level in ["-g2", "-g1", "-g0"] {
+        let want = if level == "-g0" {
+            bare
+        } else {
+            full
+        };
+        let r = traced(f, ["-O0", level, "panic.coil"]);
+        assert!(r.code == 1 && r.err.starts_with(want), r.told());
+        for opt in ["-O0", "-O2"] {
+            let file = "at" + opt + level + ".ccoil";
+            let made = f.ran(["compile", opt, level, "panic.coil", "-o", file]);
+            assert!(made.is_fine(), made.told());
+            let kept = traced(f, ["run", file]);
+            assert!(kept.code == 1, kept.told());
+            if opt == "-O0" {
+                assert!(kept.err.starts_with(want), kept.told());
+            } else {
+                // Some calls are gone.
+                assert!(kept.err.contains(" at ") == (level != "-g0"), kept.told());
+                assert!(kept.err.contains("in inner at") == (level != "-g0"), kept.told());
+            }
+        }
+    }
+    assert!(size(f, "at-O2-g0.ccoil") < size(f, "at-O2-g1.ccoil"));
+}
+
+test("leaving out the names is level 0, and one of the two") {
+    let f = Folder::new("run");
+    f.holds("panic.coil", PANICS);
+    assert!(!traced(f, ["--strip-debug", "panic.coil"]).err.contains(" at "));
+    assert!(!f.ran(["compile", "--strip-debug", "-g2", "panic.coil"]).err.contains("panic:"));
+    assert!(!f.ran(["compile", "--strip-debug", "-g2", "panic.coil"]).is_fine());
+}
+
+test("a constant is computed without the names too") {
+    let f = Folder::new("run");
+    f.holds(
+        "main.coil",
+        "fn squares(int n) -> Vec<int> {
+    let out: Vec<int> = Vec::new();
+    for i in 0..n {
+        out.push(i * i);
+    }
+    return out;
+}
+const SQUARES = readonly squares(5);
+fn main() {
+    if SQUARES[4] != 16 {
+        panic(\"wrong\");
+    }
+}
+",
+    );
+    for level in ["0", "1", "2"] {
+        let r = f.ran(["-g", level, "main.coil"]);
+        assert!(r.is_fine(), r.told());
+    }
+}
+
+test("a number too large ends the program, though nothing reads it") {
+    let f = Folder::new("run");
+    f.holds(
+        "main.coil",
+        "class Point { pub x: int, pub y: int, }
+impl Point {
+    pub fn sum() -> int { return self.x + self.y; }
+}
+fn main() {
+    let p = new Point(1, 2);
+    let b = 9223372036854775806;
+    b = b + p.sum();
+}
+",
+    );
+    for opt in ["-O0", "-O2"] {
+        let r = f.ran([opt, "main.coil"]);
+        assert!(r.code == 1 && r.err.contains("integer overflow"), r.told());
+        assert!(r.err.contains("main.coil:8:"), r.told());
+    }
+}
+
+test("a number too large ends the program before the next call") {
+    let f = Folder::new("run");
+    f.holds(
+        "main.coil",
+        "use io::sync::println;
+class Point { pub x: int, pub y: int, }
+impl Point {
+    pub fn sum() -> int { return self.x + self.y; }
+}
+fn noisy(int a) -> int {
+    let _ = println(\"noisy ran\");
+    return a + 1;
+}
+fn main() {
+    let p = new Point(1, 2);
+    let acc = 9223372036854775806;
+    acc = acc + p.sum() + noisy(1);
+    if acc == 0 {
+        let _ = println(\"zero\");
+    }
+}
+",
+    );
+    for opt in ["-O0", "-O2"] {
+        let r = f.ran(with_library(["run", opt, "main.coil"]));
+        assert!(r.code == 1 && r.out == "" && r.err.contains("integer overflow"), r.told());
+    }
+}
+
+test("the invariant of a class is checked after new in another module") {
+    let f = Folder::new("run");
+    f.holds(
+        "span.coil",
+        "readonly class Span
+    invariant self.len >= 0, \"negative length\"
+{
+    start: int,
+    len: int,
+}
+impl Span {
+    pub fn len() -> int { return self.len; }
+}
+",
+    );
+    f.holds(
+        "main.coil",
+        "use span::Span;
+use io::sync::println;
+fn main() {
+    let ok = new Span(3, 4);
+    let _ = println(ok.len().show());
+    let bad = new Span(3, -1);
+    let _ = println(bad.len().show());
+}
+",
+    );
+    for more in ["-O0", "-O2", "--contracts=requires"] {
+        let r = f.ran(with_library(["run", "--root", ".", more, "main.coil"]));
+        let want = "contract violated: invariant self.len >= 0 (\"negative length\") in new Span";
+        assert!(r.code == 1 && r.out == "4\n" && r.err.contains(want), r.told());
+    }
+    let off = f.ran(with_library(["run", "--root", ".", "--contracts=off", "main.coil"]));
+    assert!(off.code == 0 && off.out == "4\n-1\n", off.told());
+}
+
+test("COIL_HASH_SEED makes every hash the same in each run") {
+    let f = Folder::new("run");
+    f.holds(
+        "main.coil",
+        "use io::sync::println;
+use prelude::hash::combine;
+#[derive(Hash, Eq)]
+class P { pub x: int, pub y: int, }
+fn main() {
+    let o: Option<int> = Some(9);
+    let _ = println((combine(3, 4) == (3, 4).hash()).show());
+    let _ = println((combine(3, 4) == new P(3, 4).hash()).show());
+    let _ = println((combine(1, 9) == o.hash()).show());
+    let _ = println(combine(3, 4).show() + \" \" + \"a string longer than sixteen bytes\".hash().show());
+}
+",
+    );
+    let said: Vec<string> = [];
+    for seed in ["0x123456789ABCDEF0", "0x123456789ABCDEF0", "7"] {
+        for opt in ["-O0", "-O2"] {
+            let c = f.coil(with_library(["run", opt, "main.coil"]));
+            c.env("COIL_HASH_SEED", seed);
+            let r = finished(c);
+            assert!(r.code == 0 && r.out.starts_with("true\ntrue\ntrue\n"), r.told());
+            said.push(r.out);
+        }
+    }
+    assert!(said[0] == said[1] && said[1] == said[2] && said[2] == said[3]);
+    assert!(said[4] == said[5] && said[4] != said[0]);
+}

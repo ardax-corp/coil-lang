@@ -1,0 +1,58 @@
+// @run []
+// @ends [0, "", ""]
+class Row {
+    pub cells: Vec<int>,
+}
+
+class Grid {
+    pub rows: Vec<Row>,
+}
+
+enum Sign {
+    Neg,
+    Pos,
+}
+
+fn sign(int x) -> Sign {
+    if x < 0 {
+        return Sign::Neg;
+    }
+    return Sign::Pos;
+}
+
+fn grid(int n) -> Grid {
+    let g = new Grid(Vec::new());
+    let i = 0;
+    while i < n {
+        let xs: Vec<int> = Vec::new();
+        let j = 0;
+        while j < n {
+            xs.push(i + j);
+            j = j + 1;
+        }
+        g.rows.push(new Row(xs));
+        i = i + 1;
+    }
+    return g;
+}
+
+fn fix(Grid g) -> Grid {
+    if g.rows.len() > 1000 {
+        g.rows[0].cells[0] = 0;
+    }
+    return g;
+}
+
+fn main() {
+    let g = grid(10);
+    let t = 0;
+    let k = 0;
+    while k < 200 {
+        let h = fix(g);
+        t = t + h.rows[k % 10].cells[k % 10];
+        k = k + 1;
+    }
+    if g.rows[1].cells[1] != 2 || t != 1800 {
+        panic "wrong value";
+    }
+}

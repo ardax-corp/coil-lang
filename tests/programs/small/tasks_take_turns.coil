@@ -1,0 +1,41 @@
+// @output 42 1 2 3 4 5\n
+use io::sync::print;
+use string::format;
+use task::{scope, Scope, TaskError};
+
+shared class Log {
+    pub items: Vec<int>,
+}
+
+fn ok_or(Result<int, TaskError> r, int fallback) -> int {
+    return match r {
+        Result::Ok(v) => v,
+        Result::Err(_) => fallback,
+    };
+}
+
+fn main() {
+    let log = new Log(Vec::new());
+    let r = scope(fn (Scope s) use (log) {
+        let a = s.spawn(fn () use (log) {
+            log.items.push(1);
+            task::yield_now();
+            log.items.push(3);
+            task::sleep(20);
+            log.items.push(5);
+            20
+        });
+        let b = s.spawn(fn () use (log) {
+            log.items.push(2);
+            task::yield_now();
+            log.items.push(4);
+            22
+        });
+        ok_or(a.join(), -100) + ok_or(b.join(), -100)
+    });
+    let _ = print(format("%i", ok_or(r, -1)));
+    for x in log.items {
+        let _ = print(format(" %i", x));
+    }
+    let _ = print("\n");
+}

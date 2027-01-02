@@ -1,0 +1,37 @@
+// @output 1599997\n18000090400002\n
+use io::{stdout, write};
+use string::to_bytes;
+
+fn weight(int i) -> int {
+    return i % 7;
+}
+
+fn with_byte(byte flag, int n) -> int {
+    let total = 0;
+    let i = 0;
+    while i < n {
+        total = total + weight(i);
+        if flag == flag {
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+fn checked(int n, int k) -> int {
+    let total = 0;
+    let i = 0;
+    while i < n
+        invariant k > 0
+    {
+        total = total + weight(i) * k;
+        i = i + 2;
+    }
+    return total * 10000000 + i;
+}
+
+fn main() {
+    let _ = write(stdout(), to_bytes(with_byte(3 as byte, 400000).show() + "\n"));
+    let _ = write(stdout(), to_bytes(checked(400001, 3).show() + "\n"));
+}

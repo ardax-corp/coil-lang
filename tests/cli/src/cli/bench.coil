@@ -1,0 +1,179 @@
+//! What the tests in `tests/cli` start `coil` with: a program that is run to its end, and a
+//! folder for the files of one case.
+//!
+//! `COIL` names the `coil` to test, and `COIL_STDLIB` the `src` of coil-stdlib, for programs
+//! that use it (`with_library`). The tests need `--allow-exec --allow-read --allow-write
+//! --allow-env`, and `--root tests/cli/src`.
+//!
+//! ```
+//! test("the exit code is that of the program") {
+//!     let f = Folder::new("exit");
+//!     f.holds("main.coil", "use env::exit;\nfn main() { exit(7); }\n");
+//!     let r = f.ran(["run", "--allow-exit", "main.coil"]);
+//!     assert!(r.code == 7, r.told());
+//! }
+//! ```
+use env::{cwd, var};
+use io::IoError;
+use io::close;
+use io::file::read_text;
+use io::file::write_text;
+use io::fs::create_dir;
+use io::fs::create_dir_all;
+use io::fs::realpath;
+use io::fs::remove_dir_all;
+use io::sync::write_all;
+use process::{Command, Stdio};
+use string::to_bytes;
+use text::{Joined, Searchable};
+
+/// How a program ended, and what it wrote.
+readonly class Ran {
+    /// Its exit code; `128 + signal` where a signal ended it.
+    pub code: int,
+    pub out: string,
+    pub err: string,
+}
+
+impl Ran {
+    /// All of it, as the message of an assertion.
+    pub fn told() -> string {
+        return "exit code " + self.code.show() + "\n--- output\n" + self.out + "\n--- errors\n" +
+               self.err;
+    }
+
+    /// Whether it ended well.
+    pub fn is_fine() -> bool {
+        return self.code == 0;
+    }
+}
+
+/// The `coil` to test, as a path that holds in any folder.
+fn coil() -> string {
+    let named = match var("COIL") {
+        Result::Ok(x) => x,
+        Result::Err(_) => panic "set COIL to the coil to test",
+    };
+    return match realpath(named) {
+        Result::Ok(x) => x,
+        Result::Err(_) => panic "COIL is " + named + ", and there is no such file",
+    };
+}
+
+/// `args` for a program that uses coil-stdlib: its root stands behind the subcommand.
+fn with_library(Vec<string> args) -> Vec<string> {
+    let root = match var("COIL_STDLIB") {
+        Result::Ok(x) => x,
+        Result::Err(_) => panic "set COIL_STDLIB to the folder `src` of coil-stdlib",
+    };
+    let out: Vec<string> = [args[0], "--root", root];
+    for i in 1..args.len() {
+        out.push(args[i]);
+    }
+    return out;
+}
+
+/// Runs `c` to its end. It has no input unless it was given one, and ends with this
+/// program, as when a case takes too long.
+fn finished(Command c) -> Ran {
+    c.stop_with_parent(true);
+    return match c.output() {
+        Result::Ok(o) => new Ran(o.status, o.stdout, o.stderr),
+        Result::Err(e) => panic "the program does not start: " + e.show(),
+    };
+}
+
+/// Runs `c` to its end with `input` to read.
+fn finished_with(Command c, string input) -> Ran {
+    c.stop_with_parent(true);
+    c.stdin(Stdio::Pipe);
+    c.stdout(Stdio::Pipe);
+    c.stderr(Stdio::Pipe);
+    let child = match c.spawn() {
+        Result::Ok(x) => x,
+        Result::Err(e) => panic "the program does not start: " + e.show(),
+    };
+    if let Option::Some(to) = child.stdin() {
+        // One that ends before it has read all of it closes its end.
+        let _ = write_all(to, to_bytes(input));
+        let _ = close(to);
+    }
+    return match child.output() {
+        Result::Ok(o) => new Ran(o.status, o.stdout, o.stderr),
+        Result::Err(e) => panic "no output of the program: " + e.show(),
+    };
+}
+
+/// Runs `coil` with `args` in the folder that the tests run in.
+fn ran(Vec<string> args) -> Ran {
+    let c = Command::new(coil());
+    c.args(args);
+    return finished(c);
+}
+
+/// A new folder below the system's for temporary files. It goes with the value.
+shared class Folder {
+    pub path: string,
+}
+
+impl Folder {
+    pub static fn new(string name) -> Folder {
+        let below = var("TMPDIR").ok() ?? var("TEMP").ok() ?? "/tmp";
+        for n in 0..100000 {
+            let path = below.replace_all("\\", "/") + "/coil-cli-" + name + "-" + n.show();
+            match create_dir(path) {
+                Result::Ok(_) => {
+                    return new Folder(path);
+                },
+                Result::Err(IoError::AlreadyExists) => {},
+                Result::Err(e) => panic "no folder " + path + ": " + e.show(),
+            }
+        }
+        panic "no name is left for a folder in " + below;
+    }
+
+    /// The path of `file` in it.
+    pub fn at(string file) -> string {
+        return self.path + "/" + file;
+    }
+
+    /// Writes `file` with `text`, and returns its path. `file` may be in folders that are
+    /// not there yet.
+    pub fn holds(string file, string text) -> string {
+        let path = self.at(file);
+        let parts = path.split("/");
+        let _ = parts.pop();
+        let made = create_dir_all(parts.join("/")).is_ok() && write_text(path, text).is_ok();
+        if !made {
+            panic "cannot write " + path;
+        }
+        return path;
+    }
+
+    /// The text of `file`, or none when it is not there.
+    pub fn text(string file) -> Option<string> {
+        return read_text(self.at(file)).ok();
+    }
+
+    /// `coil` with `args`, to be run here. Give it an environment, then `finished`.
+    pub fn coil(Vec<string> args) -> Command {
+        return self.starts(coil(), args);
+    }
+
+    /// Any other program, as one that `coil package` made.
+    pub fn starts(string program, Vec<string> args) -> Command {
+        let c = Command::new(program);
+        c.args(args);
+        c.cwd(self.path);
+        return c;
+    }
+
+    /// Runs `coil` with `args` here.
+    pub fn ran(Vec<string> args) -> Ran {
+        return finished(self.coil(args));
+    }
+
+    fn drop() {
+        let _ = remove_dir_all(self.path);
+    }
+}

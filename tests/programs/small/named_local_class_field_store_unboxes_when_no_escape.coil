@@ -1,0 +1,15 @@
+// @output 21
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+class Point {
+    pub x: int,
+    pub y: int,
+}
+
+fn main() {
+    let p = new Point(5, 6);
+    p.x = 10;
+    p.y = p.x + 1;
+    write(stdout(), to_bytes(format("%i", p.x + p.y)));
+}

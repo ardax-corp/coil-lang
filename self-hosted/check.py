@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Run the tests with the compiler that `bootstrap.py` made: nothing of the Rust compiler.
 
-    self-hosted/check.py                 # the packages' own tests, then the corpus
-    self-hosted/check.py packages        # or one of the two
+    self-hosted/check.py                 # the packages' own tests, the corpus and the command line
+    self-hosted/check.py packages        # or one of them
     self-hosted/check.py corpus tests/strings
     self-hosted/check.py corpus --wasm   # the corpus as modules of WebAssembly, in Node
+    self-hosted/check.py cli             # the tests that start `coil`
 
-The corpus is `tests`. What fails there must be in `known_failures.txt`, and
+The corpus is `tests` but for `tests/cli`. What fails there must be in `known_failures.txt`, and
 what is listed there must fail: a line goes when its file passes. As WebAssembly
 what `known_failures_wasm.txt` lists must fail too.
 """
@@ -51,6 +52,16 @@ def packages(coil, roots):
             failed.append(part)
             print(done.stdout[-8000:])
     return failed
+
+
+def cli(coil, stdlib, paths):
+    """Whether the tests pass that start `coil` as someone in a shell does."""
+    run = subprocess.run([coil, "test", "--allow-exec", "--allow-read", "--allow-write", "--allow-env", "--allow-net",
+                          "--root", "tests/cli/src", "--root", stdlib / "src",
+                          # Tests that read JSON use `native::json`.
+                          "--root", HERE / "native/src", "--root", HERE / "syntax/src", *paths],
+                         cwd=REPO, env={**os.environ, "COIL": str(coil), "COIL_STDLIB": str(stdlib / "src")})
+    return run.returncode == 0
 
 
 def corpus(coil, stdlib, paths, wasm):
@@ -124,8 +135,8 @@ def hosts(coil, stdlib):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("what", nargs="?", choices=("packages", "corpus"))
-    ap.add_argument("paths", nargs="*", help="files or folders of the corpus")
+    ap.add_argument("what", nargs="?", choices=("packages", "corpus", "cli"))
+    ap.add_argument("paths", nargs="*", help="files or folders of the corpus or of `tests/cli`")
     ap.add_argument("--coil", type=Path, default=REPO / "target/self-hosted" / ("coil.exe" if os.name == "nt" else "coil"))
     ap.add_argument("--armature", type=Path, metavar="DIR", help="a checkout of Armature")
     ap.add_argument("--stdlib", type=Path, metavar="DIR", help="a checkout of coil-stdlib")
@@ -140,12 +151,16 @@ def main():
     stdlib = (args.stdlib or checkout("coil-stdlib", STDLIB)).resolve()
     roots = [x for root in [*(HERE / p / "src" for p in PARTS), armature / "src", stdlib / "src"] for x in ("--root", root)]
     right = True
-    if args.what != "corpus":
+    if args.what in (None, "packages"):
         right = not packages(coil, roots)
-    if args.what != "packages":
-        right = corpus(coil, stdlib, args.paths or ["tests"], args.wasm) and right
+    if args.what in (None, "corpus"):
+        every = sorted(f.relative_to(REPO).as_posix() for f in (REPO / "tests").iterdir()
+                       if f.name != "cli" and any(f.rglob("*.coil")))
+        right = corpus(coil, stdlib, args.paths or every, args.wasm) and right
         if args.wasm and not args.paths:
             right = hosts(coil, stdlib) and right
+    if args.what in (None, "cli"):
+        right = cli(coil, stdlib, args.paths or sorted(f.relative_to(REPO).as_posix() for f in (REPO / "tests/cli").glob("*.coil"))) and right
     sys.exit(not right)
 
 

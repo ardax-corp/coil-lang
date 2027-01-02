@@ -1,0 +1,25 @@
+// @run []
+// @ends [0, "2.0 3.5 hello archive\n", ""]
+use io::sync::println;
+use string::format;
+
+extern struct Point {
+    x: float,
+    y: float,
+};
+
+extern fn scale(int x, float f) -> float {
+    return (x as float) * f;
+}
+
+extern fn sum(Point p) -> float {
+    return p.x + p.y;
+}
+
+extern fn greet(string name) -> string {
+    return "hello " + name;
+}
+
+fn main() {
+    let _ = println(format("%f %f %s", scale(4, 0.5), sum({ x: 1.0, y: 2.5 }), greet("archive")));
+}

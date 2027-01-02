@@ -1087,9 +1087,6 @@ the default linker; a `--link-arg` naming `-fuse-ld` picks it instead. On Linux 
 about 40 KB smaller. On windows-gnu it is what drops unreached code at all: GNU ld's PE
 script keeps every `.pdata` entry, each names a function, so `--gc-sections` keeps every
 function. MSYS2 has lld as `mingw-w64-ucrt-x86_64-lld`.
-`.github/workflows/native-platforms.yml` runs every way a program starts on macOS and
-Windows, for a pull request into a feature branch that changes more than `self-hosted/`,
-documentation or the corpus.
 
 ## Compiling in parallel
 

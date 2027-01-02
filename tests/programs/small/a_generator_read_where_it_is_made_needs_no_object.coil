@@ -1,0 +1,33 @@
+// @output 90\n
+use io::sync::println;
+
+gen fn upto(int n) {
+    let i = 0;
+    while i < n {
+        yield i;
+        i = i + 1;
+    }
+}
+
+fn looped(int n) -> int {
+    let sum = 0;
+    for x in upto(n) {
+        sum = sum + x;
+    }
+    return sum;
+}
+
+fn by_hand(int n) -> int {
+    let h = upto(n);
+    let sum = 0;
+    let i = 0;
+    while i < n {
+        sum = sum + (resume h).expect_yield();
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() {
+    let _ = println((looped(10) + by_hand(10)).show());
+}

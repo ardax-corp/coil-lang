@@ -1,0 +1,33 @@
+// @output 1\n
+use gc::collect;
+use io::sync::println;
+use string::format;
+
+static let drops: int = 0;
+
+class Handle {
+    pub fd: int,
+}
+
+static let kept: Option<Handle> = Option::None;
+
+impl Handle {
+    fn drop() {
+        drops = drops + 1;
+        kept = Option::Some(self);
+    }
+}
+
+#[inline(never)]
+fn explicit() {
+    let h = new Handle(7);
+    h.drop();
+}
+
+fn main() {
+    explicit();
+    collect();
+    kept = Option::None;
+    collect();
+    let _ = println(format("%i", drops));
+}

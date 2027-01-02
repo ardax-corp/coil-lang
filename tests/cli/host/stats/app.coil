@@ -1,0 +1,10 @@
+class Node {
+    pub next: Option<Node>,
+}
+
+extern fn ring() -> Node {
+    let a = new Node(None);
+    let b = new Node(Some(a));
+    a.next = Some(b);
+    return a;
+}

@@ -1,0 +1,172 @@
+// Dependency packages and the prefixes of their modules (`--package`, `--dep`): a project
+// imports a package under a prefix, a library imports the same one without, and both see one
+// module with one set of types.
+use cli::bench::{Folder, Ran, with_library};
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+/// A project in `app`, the package `shapes`, which has a type, and `geo`, which uses `shapes`
+/// and the standard library without prefixes.
+fn project() -> Folder {
+    let f = Folder::new("packages");
+    f.holds(
+        "shapes/shapes.coil",
+        "class Point {\n    pub x: int,\n    pub y: int,\n}\n\nfn sum(Point p) -> int {\n    return p.x + p.y;\n}\n",
+    );
+    f.holds(
+        "geo/geo.coil",
+        "use shapes::{Point};\nuse io::sync;\n\nfn corner() -> Point {\n    let _ = io::sync::println(\"geo: corner\");\n    return new shapes::Point(3, 4);\n}\n",
+    );
+    // What a macro gives names modules as `geo` sees them.
+    f.holds(
+        "geo/greet.coil",
+        "use macro::{Code, Expr};\n\nmacro shout(Expr e) -> Code {\n    return quote expr {\n        io::sync::println(${e})\n    };\n}\n\nmacro total(Expr p) -> Code {\n    return quote expr {\n        sh::shapes::sum(${p})\n    };\n}\n",
+    );
+    // The project has a module `io` too.
+    f.holds(
+        "app/io/local.coil",
+        "fn seven() -> int {\n    return 7;\n}\n\nfn name() -> string {\n    return \"seven\";\n}\n",
+    );
+    return f;
+}
+
+/// Runs `main` in `f` with `more`, where the packages `stdlib`, `shapes` and `geo` are known.
+fn run(Folder f, string main, Vec<string> more) -> Ran {
+    f.holds("app/main.coil", main);
+    let stdlib = with_library([""])[2];
+    let args = [
+        "run",
+        "--root",
+        "app",
+        "--package",
+        "stdlib=" + stdlib,
+        "--package",
+        "shapes=shapes",
+        "--package",
+        "geo=geo",
+    ];
+    let all: Vec<string> = [];
+    for a in args {
+        all.push(a);
+    }
+    for a in more {
+        all.push(a);
+    }
+    all.push("app/main.coil");
+    return f.ran(all);
+}
+
+test("imports with a prefix and without name one module") {
+    let r = run(
+        project(),
+        "use stdlib::io::sync::{println};\nuse string::{format};\nuse pkg::shapes::{Point, sum};\nuse geo::{corner};\nuse io::local::{seven};\n\nfn main() {\n    let p: Point = corner();\n    let q: pkg::shapes::Point = corner();\n    let _ = println(format(\"sum %i, own %i\", sum(p), seven()));\n    let _ = stdlib::io::sync::println(format(\"%i\", pkg::shapes::sum(q)));\n}\n",
+        ["--dep", "stdlib:stdlib", "--dep", "shapes:pkg", "--dep", "geo"],
+    );
+    assert!(r.code == 0 && r.out == "geo: corner\ngeo: corner\nsum 7, own 7\n7\n", r.told());
+}
+
+test("a package with a prefix is not there without it") {
+    let r = run(
+        project(),
+        "use io::sync::{println};\n\nfn main() {\n    let _ = println(\"x\");\n}\n",
+        ["--dep", "stdlib:stdlib", "--dep", "shapes", "--dep", "geo"],
+    );
+    assert!(!r.is_fine() && r.err.contains("under the prefix `stdlib`"), r.told());
+    assert!(r.err.contains("use stdlib::io::sync::println"), r.told());
+}
+
+test("a package that the project does not name is not its") {
+    let r = run(
+        project(),
+        "use stdlib::io::sync::{println};\nuse shapes::{Point};\n\nfn main() {\n    let _ = println(\"x\");\n}\n",
+        ["--dep", "stdlib:stdlib", "--dep", "geo"],
+    );
+    assert!(!r.is_fine() && r.err.contains("not a dependency of this project"), r.told());
+}
+
+test("two packages without prefixes and with one name of a module") {
+    let f = project();
+    f.holds("other/shapes.coil", "fn sum() -> int {\n    return 0;\n}\n");
+    let r = run(
+        f,
+        "use stdlib::io::sync::{println};\nuse shapes::{sum};\n\nfn main() {\n    let _ = println(\"x\");\n}\n",
+        ["--package", "other=other", "--dep", "stdlib:stdlib", "--dep", "shapes", "--dep", "other"],
+    );
+    assert!(!r.is_fine() && r.err.contains("more than one package"), r.told());
+}
+
+test("what a macro gives is seen as its package sees it") {
+    // `geo` has `shapes` as `sh`, the project as `pkg`.
+    let r = run(
+        project(),
+        "use stdlib::io::sync::{println};\nuse string::{format};\nuse greet::{shout, total};\nuse io::local;\nuse pkg::shapes::{Point};\n\nfn main() {\n    let _ = shout!(io::local::name());\n    let _ = println(format(\"%i\", total!(new pkg::shapes::Point(3, 4))));\n}\n",
+        ["--dep", "stdlib:stdlib", "--dep", "geo", "--dep", "shapes:pkg", "--dep", "geo/shapes:sh"],
+    );
+    assert!(r.code == 0 && r.out == "seven\n7\n", r.told());
+}
+
+test("a package without a prefix answers to its name") {
+    let f = project();
+    f.holds(
+        "greet/hello.coil",
+        "class Name {\n    pub text: string,\n}\n\nfn hi(Name n) -> string {\n    return n.text;\n}\n",
+    );
+    f.holds(
+        "lib/lib.coil",
+        "use greet::hello::{Name};\n\nfn name() -> Name {\n    return new Name(\"ann\");\n}\n",
+    );
+    let r = run(
+        f,
+        "use stdlib::io::sync::{println};\nuse greet::hello;\nuse hello::{hi};\nuse lib::{name};\n\nfn main() {\n    let n: greet::hello::Name = name();\n    let _ = println(greet::hello::hi(n));\n    let _ = println(hello::hi(n));\n    let _ = println(hi(n));\n}\n",
+        [
+            "--package",
+            "greet=greet",
+            "--package",
+            "lib=lib",
+            "--dep",
+            "stdlib:stdlib",
+            "--dep",
+            "lib",
+            "--dep",
+            "greet",
+        ],
+    );
+    assert!(r.code == 0 && r.out == "ann\nann\nann\n", r.told());
+    // Under a prefix the project uses that.
+    let other = run(
+        f,
+        "use stdlib::io::sync::{println};\nuse greet::hello::{hi};\nuse lib::{name};\n\nfn main() {\n    let _ = println(hi(name()));\n}\n",
+        [
+            "--package",
+            "greet=greet",
+            "--package",
+            "lib=lib",
+            "--dep",
+            "stdlib:stdlib",
+            "--dep",
+            "lib",
+            "--dep",
+            "greet:g",
+        ],
+    );
+    assert!(!other.is_fine() && other.err.contains("use g::hello::hi"), other.told());
+}
+
+/// A function that loses a write, which is a warning.
+fn lossy(string name, string prefix) -> string {
+    return "fn " + name + "(" + prefix +
+           "shapes::Point p) -> int {\n    let q = p;\n    q.x = 9;\n    return p.x;\n}\n";
+}
+
+test("the warnings of a package are not denied") {
+    let f = project();
+    f.holds("shapes/lossy.coil", lossy("lose", ""));
+    let main = "use pkg::shapes;\nuse pkg::lossy::{lose};\n\nfn main() {\n    let p = new pkg::shapes::Point(1, 2);\n    let _ = lose(p) + p.x;\n}\n";
+    let r = run(f, main, ["--dep", "stdlib:stdlib", "--dep", "shapes:pkg", "--deny-warnings"]);
+    assert!(r.is_fine() && r.err.contains("E0141"), r.told());
+    let own = main.replace_all("use pkg::lossy::{lose};\n", "") + lossy("lose", "pkg::");
+    let denied = run(f, own, ["--dep", "stdlib:stdlib", "--dep", "shapes:pkg", "--deny-warnings"]);
+    assert!(!denied.is_fine() && denied.err.contains("E0141"), denied.told());
+    let fine = run(f, own, ["--dep", "stdlib:stdlib", "--dep", "shapes:pkg"]);
+    assert!(fine.is_fine(), fine.told());
+}

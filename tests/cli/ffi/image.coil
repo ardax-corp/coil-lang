@@ -1,0 +1,81 @@
+// library calls of tests/cli/ffi/image.c
+// prints 39828\n432128.0\n9 5 6\n36836\n87075.0\n304\n-20\n
+use io::sync::println;
+use string::format;
+
+extern struct Pair {
+    x: int,
+    y: int,
+};
+
+extern struct Vec3 {
+    a: float,
+    b: float,
+    c: float,
+};
+
+extern struct Big {
+    a: int,
+    b: int,
+    c: int,
+};
+
+extern struct Named {
+    name: string,
+    n: int,
+};
+
+extern "calls" {
+    fn pair_late(int a1, int a2, int a3, int a4, int a5, int a6, int a7, Pair p, int z) -> int;
+    fn vec_late(
+        float d1,
+        float d2,
+        float d3,
+        float d4,
+        float d5,
+        float d6,
+        float d7,
+        Vec3 v,
+        float w,
+    ) -> float;
+    fn big_late(int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8, Pair p) -> Big;
+    fn i32_late(
+        int32 a1,
+        int32 a2,
+        int32 a3,
+        int32 a4,
+        int32 a5,
+        int32 a6,
+        int32 a7,
+        int32 a8,
+        int32 a9,
+        int8 a10,
+        int32 a11,
+    ) -> int;
+    fn va_all(int a, int b, int c, int d, int e, ...) -> float;
+    fn named_len(Named s) -> int;
+    fn va_sum(int n, ...) -> int;
+}
+
+fn main() {
+    let _ = println(format("%i", pair_late(1, 2, 3, 4, 5, 6, 7, { x: 8, y: 9 }, 3)));
+    let _ = println(
+        format("%f", vec_late(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, { a: 1.0, b: 2.0, c: 3.0 }, 4.0)),
+    );
+    let b = big_late(1, 2, 3, 4, 5, 6, 7, 8, { x: 5, y: 6 });
+    let _ = println(format("%i %i %i", b.a, b.b, b.c));
+    let _ = println(format("%i", i32_late(1, 2, 3, 4, 5, 6, 7, 8, -2, -3, 4)));
+    let _ = println(
+        format("%f", va_all(1, 2, 3, 4, 5, 6, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 7, 8)),
+    );
+    let _ = println(format("%i", named_len({ name: "abc", n: 4 })));
+    let _ = println(
+        format(
+            "%i",
+            va_sum(
+                40, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+            ),
+        ),
+    );
+}

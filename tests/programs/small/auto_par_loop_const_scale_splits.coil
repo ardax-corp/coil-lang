@@ -1,0 +1,16 @@
+// @output 985050
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn sq(int i) -> int {
+    return i * i;
+}
+
+fn main() {
+    let scale = 3;
+    let acc = 0;
+    for x in 0..100 {
+        acc = acc + scale * sq(x);
+    }
+    write(stdout(), to_bytes(format("%i", acc)));
+}

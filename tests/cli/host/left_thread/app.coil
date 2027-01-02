@@ -1,0 +1,15 @@
+use thread::spawn;
+use io::{stdout, write};
+use string::to_bytes;
+
+fn say() -> int {
+    let _ = write(stdout(), to_bytes("left ran\n"));
+    return 0;
+}
+
+extern fn leave() -> int {
+    return match spawn(say) {
+        Result::Ok(_) => 1,
+        Result::Err(_) => 0,
+    };
+}

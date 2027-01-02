@@ -1,0 +1,48 @@
+// The helper that the other tests of the command line are written with.
+use cli::bench::{Folder, finished, finished_with, ran, with_library};
+use io::fs::exists;
+use tests::assert;
+use text::Searchable;
+
+test("the exit code, the output and the errors of a program") {
+    let f = Folder::new("bench");
+    f.holds(
+        "main.coil",
+        "use env::exit;\nuse io::stderr;\nuse io::sync::println;\nuse io::sync::write_all;\nuse string::to_bytes;\nfn main() {\n    let _ = println(\"said\");\n    let _ = write_all(stderr(), to_bytes(\"told\"));\n    exit(7);\n}\n",
+    );
+    let r = f.ran(with_library(["run", "--allow-exit", "main.coil"]));
+    assert!(r.code == 7, r.told());
+    assert!(r.out == "said\n", r.told());
+    assert!(r.err == "told", r.told());
+    assert!(!r.is_fine());
+}
+
+test("a program reads what it is given, and its environment") {
+    let f = Folder::new("bench");
+    f.holds(
+        "main.coil",
+        "use env::var;\nuse io::stdin;\nuse io::sync::println;\nuse io::sync::read_to_end;\nuse string::from_bytes;\nfn main() {\n    let text = from_bytes(read_to_end(stdin()).unwrap_or(Vec::new())).unwrap_or(\"?\");\n    let _ = println(text + var(\"CLI_BENCH\").ok().unwrap_or(\"none\"));\n}\n",
+    );
+    let c = f.coil(with_library(["run", "--allow-env", "main.coil"]));
+    c.env("CLI_BENCH", "set");
+    let r = finished_with(c, "given ");
+    assert!(r.out == "given set\n", r.told());
+}
+
+test("a folder has a name of its own and goes with its value") {
+    let path = "";
+    {
+        let a = Folder::new("bench");
+        let b = Folder::new("bench");
+        assert!(a.path != b.path);
+        let _ = a.holds("in/there.txt", "x");
+        assert!(a.text("in/there.txt") == Option::Some("x"));
+        assert!(a.text("gone.txt") == Option::None);
+        path = a.path;
+    }
+    assert!(!exists(path).unwrap_or(true));
+}
+
+test("coil runs where the tests do") {
+    assert!(ran(["--version"]).out.starts_with("coil "));
+}

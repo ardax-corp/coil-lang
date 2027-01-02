@@ -1,0 +1,26 @@
+// @output 2 0
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+#[inline(never)]
+fn get(Vec<int> v, int i) -> int {
+    if i < 0 || i >= v.len() {
+        return -1;
+    }
+    return v[i];
+}
+
+#[inline(never)]
+fn outside(int i, int n) -> bool {
+    return i < 0 || i >= n;
+}
+
+fn main() {
+    let v: Vec<int> = Vec::from([1, 2, 3]);
+    let o = if outside(2, 5) {
+        1
+    } else {
+        0
+    };
+    write(stdout(), to_bytes(format("%i %i", get(v, 1), o)));
+}

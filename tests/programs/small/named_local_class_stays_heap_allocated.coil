@@ -1,0 +1,17 @@
+// @output 5
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+class Point {
+    pub x: int,
+    pub y: int,
+}
+
+fn take(Vec<Point> ps) -> int {
+    return ps[0].x;
+}
+
+fn main() {
+    let p = new Point(5, 6);
+    write(stdout(), to_bytes(format("%i", take([p]))));
+}

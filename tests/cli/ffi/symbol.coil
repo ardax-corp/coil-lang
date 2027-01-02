@@ -1,0 +1,16 @@
+// library sum of examples/sum.c
+// prints nothing
+extern "sum" {
+    fn sum_array(Vec<int> xs, int n) -> int;
+    #[symbol("sum_array")]
+    fn sum_prefix(Vec<int> xs, int n) -> int;
+    #[symbol("sum")]
+    fn add(int a, int b) -> int;
+}
+
+fn main() {
+    let xs = [1, 2, 3, 4, 5];
+    if sum_array(xs, 5) != 15 || sum_prefix(xs, 2) != 3 || add(40, 2) != 42 {
+        panic "#[symbol] did not bind the C function";
+    }
+}

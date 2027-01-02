@@ -1,0 +1,25 @@
+// @output 58
+use io::{stdout, write};
+use string::{format, to_bytes};
+use gc::collect;
+
+class B {
+    pub v: int,
+}
+
+fn fib(int n) -> int {
+    if n < 2 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn holds(int n) -> int {
+    let b = new B(n);
+    collect();
+    return b.v;
+}
+
+fn main() {
+    write(stdout(), to_bytes(format("%i", fib(10) + holds(3))));
+}

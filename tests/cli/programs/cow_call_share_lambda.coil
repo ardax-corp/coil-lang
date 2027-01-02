@@ -1,0 +1,22 @@
+// @run []
+// @ends [0, "", ""]
+fn grow(Vec<int> vs, Vec<int> -> Vec<int> f) -> Vec<int> {
+    let i = 0;
+    while i < 2000 {
+        vs = f(vs);
+        i = i + 1;
+    }
+    return vs;
+}
+
+fn push_one(Vec<int> v) -> Vec<int> {
+    v.push(1);
+    return v;
+}
+
+fn main() {
+    let vs = grow(Vec::new(), push_one);
+    if vs.len() != 2000 {
+        panic "wrong length";
+    }
+}

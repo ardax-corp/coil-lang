@@ -1,0 +1,45 @@
+// @output open\nclosed\nclosed\nclosed\n
+use io::sync::println;
+use io::close;
+use io::read;
+use io::stdin;
+use io::stdout;
+use io::write;
+use io::IoError;
+use io::Stream;
+use string::to_bytes;
+use thread::{join, spawn};
+
+static let SHUT: Stream = stdout();
+
+fn kind<T>(Result<T, IoError> r) -> string {
+    return match r {
+        Result::Ok(_) => "open",
+        Result::Err(IoError::AlreadyClosed) => "closed",
+        Result::Err(_) => "other",
+    };
+}
+
+fn job() -> string {
+    return kind(write(SHUT, to_bytes("")));
+}
+
+fn in_job() -> string {
+    return match spawn(job) {
+        Result::Ok(t) => match join(t) {
+            Result::Ok(s) => s,
+            Result::Err(_) => "join failed",
+        },
+        Result::Err(_) => "spawn failed",
+    };
+}
+
+fn main() {
+    let _ = println(in_job());
+    let _ = close(SHUT);
+    let _ = println(job());
+    let _ = println(in_job());
+    let from = stdin();
+    let _ = close(from);
+    let _ = println(kind(read(from, to_bytes("1234"))));
+}

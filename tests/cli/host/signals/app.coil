@@ -1,0 +1,27 @@
+use signal::{Signal, Action, SignalError};
+use io::sync::println;
+use clock::sleep_ms;
+
+fn code(Result<signal::Handler, SignalError> r) -> int {
+    return match r {
+        Result::Ok(_) => 0,
+        Result::Err(SignalError::InUse) => 3,
+        Result::Err(_) => 1,
+    };
+}
+
+extern fn arm_usr1() -> int {
+    return code(signal::on(Signal::User1, fn (Signal s) => Action::Exit(7)));
+}
+
+extern fn arm_usr2() -> int {
+    return code(signal::on(Signal::User2, fn (Signal s) => Action::Exit(9)));
+}
+
+extern fn wait_stop() -> int {
+    defer {
+        let _ = println("defer");
+    }
+    sleep_ms(30000);
+    return 1;
+}

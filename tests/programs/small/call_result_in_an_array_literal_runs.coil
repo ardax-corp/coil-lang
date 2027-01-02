@@ -1,0 +1,16 @@
+// @output 5
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn leaf(int n) -> int {
+    return n + 1;
+}
+
+fn wrap(int n) -> Vec<int> {
+    return [leaf(n), n];
+}
+
+fn main() {
+    let xs = wrap(2);
+    write(stdout(), to_bytes(format("%i", xs[0] + xs[1])));
+}

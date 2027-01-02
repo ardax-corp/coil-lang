@@ -1,0 +1,16 @@
+// @output 42
+use thread::{join, spawn};
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+static let BASE: Vec<int> = [40, 1];
+
+fn add1(int n) -> int {
+    return n + BASE[1];
+}
+
+fn main() {
+    let t = spawn(add1, 41)?;
+    let v = join(t)?;
+    write(stdout(), to_bytes(format("%i", v)));
+}

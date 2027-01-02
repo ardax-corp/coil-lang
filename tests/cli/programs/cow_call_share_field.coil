@@ -1,0 +1,22 @@
+// @run []
+// @ends [0, "", ""]
+fn add(Vec<int> vs) -> Vec<int> {
+    vs.push(1);
+    return vs;
+}
+
+class Bag {
+    pub items: Vec<int>,
+}
+
+fn main() {
+    let b = new Bag(Vec::new());
+    let i = 0;
+    while i < 2000 {
+        b.items = add(b.items);
+        i = i + 1;
+    }
+    if b.items.len() != 2000 {
+        panic "wrong length";
+    }
+}

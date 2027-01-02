@@ -1,0 +1,16 @@
+use thread::{join, spawn};
+
+fn work() -> int {
+    return 21;
+}
+
+extern fn twice() -> int {
+    let r = match spawn(work) {
+        Ok(t) => match join(t) {
+            Ok(v) => v * 2,
+            Err(_) => -1,
+        },
+        Err(_) => -2,
+    };
+    return r;
+}

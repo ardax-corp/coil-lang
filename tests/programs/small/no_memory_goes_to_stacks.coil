@@ -1,0 +1,6 @@
+// @output hi\n
+use io::sync::print;
+
+fn main() {
+    let _ = print("hi\n");
+}
