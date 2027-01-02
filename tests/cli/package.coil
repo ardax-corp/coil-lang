@@ -259,7 +259,14 @@ test("a C library that is in the program") {
     f.holds("main.coil", ADDS);
     must(finished(f.starts(cc(), ["-c", "sum.c", "-o", "sum.o"])));
     must(finished(f.starts("ar", ["rcs", "libsum.a", "sum.o"])));
-    let trust: Vec<string> = ["--allow-dload", "sum", "--dload-trusted", "sum", "--link-static", "sum=libsum.a"];
+    let trust: Vec<string> = [
+        "--allow-dload",
+        "sum",
+        "--dload-trusted",
+        "sum",
+        "--link-static",
+        "sum=libsum.a",
+    ];
     must(packaged(f, "app", trust));
     let r = app(f, "app", []);
     assert!(r.out == "5000000002\n", r.told());
