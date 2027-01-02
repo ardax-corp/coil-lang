@@ -1,0 +1,64 @@
+// A name of an object that a call only reads, next to writes through other names.
+use tests::assert;
+
+class Child {
+    pub value: int,
+}
+
+class Row {
+    pub first: Child,
+    pub second: Child,
+    pub last: Child,
+}
+
+#[inline(never)]
+fn read(Row r) -> int {
+    return r.first.value * 100 + r.second.value * 10 + r.last.value;
+}
+
+#[inline(never)]
+fn visit(Child a, Child b) -> int {
+    return read(new Row(a, b, a));
+}
+
+#[inline(never)]
+fn between(Child a, Child b) -> int {
+    let r = new Row(a, b, a);
+    a.value += 1;
+    let before = read(r);
+    r.second.value = 7;
+    return before * 1000 + read(r) * 10 + b.value + a.value;
+}
+
+#[inline(never)]
+fn set(Child a, int to) -> int {
+    a.value = to;
+    return to;
+}
+
+#[inline(never)]
+fn read_after_set(Child a) -> int {
+    let old = a;
+    let _ = set(a, 9);
+    return old.value * 10 + a.value;
+}
+
+test("names that only reach a reader") {
+    let a = new Child(3);
+    let b = new Child(5);
+    let sum = 0;
+    for _ in 0..3 {
+        sum += visit(a, b);
+    }
+    assert!(sum == 3 * 353);
+    assert!(a.value == 3 && b.value == 5);
+}
+
+test("a write between the name and the reader") {
+    let a = new Child(3);
+    let b = new Child(5);
+    assert!(between(a, b) == 353000 + 3730 + 5 + 4);
+    assert!(a.value == 4 && b.value == 5);
+    assert!(read_after_set(a) == 49);
+    assert!(a.value == 9);
+}
