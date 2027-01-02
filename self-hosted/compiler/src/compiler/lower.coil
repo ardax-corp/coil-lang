@@ -62,9 +62,9 @@ use compiler::check::INIT;
 use compiler::writes::by_value;
 use text::Searchable;
 use compiler::writes::fields_to;
+use compiler::writes::given_again;
 use compiler::writes::has;
 use compiler::writes::is_same_way;
-use compiler::writes::is_spread;
 use compiler::writes::is_within;
 use compiler::writes::root;
 use compiler::writes::writes_to;
@@ -161,6 +161,12 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
     for p in 0..body.params {
         l.opened(p);
     }
+    if l.again.len() > 0 {
+        l.yes = l.ssa.emit(Ty::Bool, Op::Const { value: Const::Bool(true) });
+        for p in l.again {
+            l.ssa.write(theirs(p), l.yes);
+        }
+    }
     if repeats(body, own) {
         l.top = l.ssa.block();
         l.ssa.jump(l.top);
@@ -226,6 +232,13 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
 
 fn started(Body body, int own, Tables known, int file) -> Lower {
     let lent = lending(body, known.effects);
+    let again: Vec<int> = [];
+    let (assigned, other) = given_again(body);
+    for x in assigned {
+        if own < known.effects.len() && has(known.effects[own].writes, x.local) {
+            again.push(x.local);
+        }
+    }
     return new Lower(
         body,
         own,
@@ -255,6 +268,9 @@ fn started(Body body, int own, Tables known, int file) -> Lower {
         HashMap::new(),
         false,
         Vec::new(),
+        again,
+        other,
+        -1,
     );
 }
 
@@ -632,6 +648,12 @@ fn slot(int l, int k) -> int {
     return l + k * 65536;
 }
 
+/// Where it is kept whether parameter `l` still has the object of the caller: behind all
+/// locals and what loops count with.
+fn theirs(int l) -> int {
+    return 65535 - l;
+}
+
 /// What an expression leaves.
 enum Val {
     /// Nothing runs after it.
@@ -786,6 +808,13 @@ class Lower {
     pub stays: bool,
     /// The arguments of the next call that are pinned, and whether they were before.
     pub pinned: Vec<(int, int)>,
+    /// The parameters it writes to for its caller that are also assigned as a whole:
+    /// `theirs` of each tells whether it still has the object of the caller.
+    pub again: Vec<int>,
+    /// The nodes that name an assigned parameter where it does not.
+    pub other: HashMap<int, bool>,
+    /// The `true` that each `theirs` begins with.
+    pub yes: int,
 }
 
 /// An object of a trait for one call, and the value in it, which the call may write to.
@@ -859,6 +888,7 @@ impl Lower {
         for k in 0..n {
             self.ssa.kept.remove(slot(l, k));
         }
+        self.ssa.kept.remove(theirs(l));
     }
 
     /// `defer`: from here on a panic runs the body too. Its homes have what it needs
@@ -881,6 +911,15 @@ impl Lower {
                     self.homes.insert(at, home);
                     self.ssa.kept.insert(at, home);
                     self.ssa.write(at, words[k]);
+                }
+                if among(l, self.again) {
+                    let home = match self.homes.get(theirs(l)) {
+                        Option::Some(h) => h,
+                        Option::None => self.home(Ty::Bool),
+                    };
+                    self.homes.insert(theirs(l), home);
+                    self.ssa.kept.insert(theirs(l), home);
+                    self.ssa.write(theirs(l), self.ssa.read(theirs(l), Ty::Bool));
                 }
             }
             self.waits(w, true);
@@ -956,6 +995,7 @@ impl Lower {
             }
             k += 1;
         }
+        self.ssa.kept.remove(theirs(l));
     }
 
     /// The function goes no further here, or never leaves the loop it is in: what the
@@ -1008,6 +1048,9 @@ impl Lower {
             HashMap::new(),
             false,
             Vec::new(),
+            self.again,
+            self.other,
+            -1,
         );
         own.ssa.func.homes = self.ssa.func.homes;
         own.ssa.func.ret = Option::Some(Ty::I64);
@@ -1103,6 +1146,9 @@ impl Lower {
             for v in self.from_homes(l) {
                 self.ssa.write(slot(l, k), v);
                 k += 1;
+            }
+            if let Option::Some(home) = self.homes.get(theirs(l)) {
+                self.ssa.write(theirs(l), self.ssa.emit(Ty::Bool, Op::HomeLoad { home: home }));
             }
         }
         if self.value(w.body, false) != Val::Never {
@@ -1654,9 +1700,11 @@ impl Lower {
             ),
             Kind::Bool(v) => Val::Word(self.ssa.emit(Ty::Bool, Op::Const { value: Const::Bool(v) })),
             Kind::Unit => Val::Unit,
-            Kind::Local(l) => if self.in_place(l) && !returned {
+            Kind::Local(l) => if self.in_place(l) && !returned && !self.other.contains(at) {
                 // The function goes on to write to the parameter's object.
-                Val::Word(self.copy(self.ssa.read(l, Ty::HeapRef), node.ty))
+                let v = self.ssa.read(l, Ty::HeapRef);
+                self.mixed(node.ty, v, v);
+                Val::Word(self.copy(v, node.ty))
             } else {
                 self.local(l)
             },
@@ -1869,6 +1917,27 @@ impl Lower {
 
     // ---------------------------------------------------------------- objects
 
+    /// The object `v` of parameter `l`, which may have another than the caller's by now,
+    /// to be written to: that one as it is, any other with no other owner.
+    fn either(int l, int v, Type ty) -> int {
+        let first = self.ssa.read(theirs(l), Ty::Bool);
+        if first == self.yes {
+            return v;
+        }
+        let other = self.ssa.block();
+        let done = self.ssa.block();
+        self.ssa.branch(first, done, other);
+        self.ssa.seal(other);
+        self.switch(other);
+        self.ssa.write(l, self.copy(v, ty));
+        self.ssa.jump(done);
+        self.ssa.seal(done);
+        self.switch(done);
+        let out = self.ssa.read(l, Ty::HeapRef);
+        self.mixed(ty, out, out);
+        return out;
+    }
+
     /// Whether `l` is a parameter the function writes to for its caller.
     fn in_place(int l) -> bool {
         return l < self.body.params && has(self.known.effects[self.own].writes, l);
@@ -2055,12 +2124,14 @@ impl Lower {
                 let v = self.ssa.read(l, Ty::HeapRef);
                 let ty = self.body.locals[l].ty;
                 self.mixed(ty, v, v);
-                if !self.in_place(l) &&
-                   !self.lent.contains(at) &&
-                   !self.sole.contains(l) &&
-                   !is_lent(self.body, l) {
-                    v = self.copy(v, ty);
-                    self.ssa.write(l, v);
+                let own = !self.in_place(l) || self.other.contains(at);
+                if !self.lent.contains(at) && !self.sole.contains(l) && !is_lent(self.body, l) {
+                    if own {
+                        v = self.copy(v, ty);
+                        self.ssa.write(l, v);
+                    } else if among(l, self.again) {
+                        v = self.either(l, v, ty);
+                    }
                 }
                 v
             },
@@ -2889,6 +2960,10 @@ impl Lower {
         };
         self.rebound(l);
         self.ssa.write(l, new_);
+        if among(l, self.again) {
+            let no = self.ssa.emit(Ty::Bool, Op::Const { value: Const::Bool(false) });
+            self.ssa.write(theirs(l), no);
+        }
         return Val::Word(
             match gives {
                 Gives::Old => old,
@@ -4058,8 +4133,7 @@ impl Lower {
     ) -> Option<(Vec<int>, bool, Vec<int>)> {
         let words: Vec<int> = [];
         // The arguments the call writes to are made ready last: another one
-        // may change them. An item of `f(...t)` is the object that the tuple has, whoever
-        // else names it, as in the Rust compiler.
+        // may change them.
         let late: Vec<(int, int, int)> = [];
         let paths: Vec<Vec<int>> = [];
         // And before those the ones that show what the others write.
@@ -4099,7 +4173,7 @@ impl Lower {
                 match given {
                     Val::Word(v) => words
                         .push(
-                            if has(effect.writes, i) && !is_spread(self.body, a) {
+                            if has(effect.writes, i) {
                                 self.copy(v, self.body.exprs[a].ty)
                             } else {
                                 v
