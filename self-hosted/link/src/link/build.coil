@@ -2,6 +2,7 @@
 // runtime's, and makes it faster where that is asked for.
 use compiler::compile::compile_for;
 use compiler::load::is_builtin;
+use compiler::outside::slashed;
 use compiler::program::Program;
 use compiler::target::machine_of;
 use compiler::target::target_of;
@@ -75,10 +76,10 @@ impl Builder {
         let memory = "";
         for i in 0..argv.len() - 1 {
             if argv[i] == "--root" {
-                roots.push(argv[i + 1]);
+                roots.push(slashed(argv[i + 1]));
             }
             if argv[i] == "--prelude" {
-                prelude = argv[i + 1];
+                prelude = slashed(argv[i + 1]);
             }
             if argv[i] == "--memory" {
                 memory = argv[i + 1];

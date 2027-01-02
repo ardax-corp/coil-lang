@@ -3,7 +3,7 @@ use native::code::Code;
 use native::tables::done;
 use native::jit::loaded;
 use native::jit::open_libraries;
-use native::jit::page_size;
+use native::system::page_size;
 use native::machine::Machine;
 use native::out::Module;
 use tests::assert;

@@ -232,18 +232,7 @@ fn effect_mistakes(
     }
     let changing: Vec<bool> = [];
     let named: HashMap<string, bool> = HashMap::new();
-    for c in checked.constants {
-        if c.made_by < 0 && c.decl.kind == BindingKind::StaticLet {
-            named.insert(short(c.name), true);
-        }
-        changing
-            .push(
-                match c.decl.kind {
-                    BindingKind::StaticLet => true,
-                    default => false,
-                },
-            );
-    }
+    statics_of(checked, changing, named);
     if one.len() > 0 {
         let f = new Finder(
             made.bodies,
@@ -290,6 +279,63 @@ fn effect_mistakes(
         }
     }
     return out;
+}
+
+/// Those of the functions `of` that do nothing but give a result.
+fn pure_among(
+    Checked checked,
+    Instances made,
+    Vec<string> natives,
+    Vec<int> of,
+) -> HashMap<int, bool> {
+    let changing: Vec<bool> = [];
+    let named: HashMap<string, bool> = HashMap::new();
+    statics_of(checked, changing, named);
+    let asked: Vec<int> = [];
+    for i in of {
+        if i < made.bodies.len() && made.bodies[i].is_some() {
+            asked.push(i);
+        }
+    }
+    let f = new Finder(
+        made.bodies,
+        natives,
+        changing,
+        named,
+        checked.functions,
+        made,
+        [],
+        [],
+        [],
+        [],
+        false,
+        nothing(),
+    );
+    f.solve(asked);
+    let out: HashMap<int, bool> = HashMap::new();
+    for i in asked {
+        if f.seen(i) == 0 && f.sums[i].latent == 0 {
+            out.insert(i, true);
+        }
+    }
+    return out;
+}
+
+/// Adds to `changing` whether each constant is a static that changes, and to `named` the
+/// names of those that nothing changes.
+fn statics_of(Checked checked, Vec<bool> changing, HashMap<string, bool> named) {
+    for c in checked.constants {
+        if c.made_by < 0 && c.decl.kind == BindingKind::StaticLet {
+            named.insert(short(c.name), true);
+        }
+        changing
+            .push(
+                match c.decl.kind {
+                    BindingKind::StaticLet => true,
+                    default => false,
+                },
+            );
+    }
 }
 
 /// The invariants of the classes that `body` makes objects of, which it checks: those of

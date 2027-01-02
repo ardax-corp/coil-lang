@@ -307,7 +307,7 @@ fn steady_mixed(Graph g, Machine target) -> Result<Graph, Error> {
         };
         rows.push(
             placed_by(
-                scalar_plan(target, floats, f, widths, given, roots(target, b, true))?,
+                scalar_plan(target, floats, f, widths, given, roots(target, b, true), true)?,
                 widths,
             ),
         );

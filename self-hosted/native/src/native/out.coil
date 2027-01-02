@@ -73,13 +73,7 @@ impl Module {
 
     /// An image for the memory of a process.
     pub static fn image(Machine machine) -> Result<Module, string> {
-        let cpu = match machine.spec.linux_abi() {
-            Option::Some(cpu) => cpu,
-            Option::None => {
-                raise "no JIT for " + machine.facts.os;
-            },
-        };
-        let s = new Session(Image::new(cpu));
+        let s = new Session(Image::for_target(machine.spec, false)?);
         return Result::Ok(
             new Module(
                 machine,
@@ -89,6 +83,11 @@ impl Module {
                 Option::None,
             ),
         );
+    }
+
+    /// Whether it is an image for memory.
+    pub fn is_image() -> bool {
+        return self.image.is_some();
     }
 
     /// What the object calls `symbol`. The code is made with the numbers of functions.

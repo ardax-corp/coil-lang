@@ -1,0 +1,50 @@
+# The compiler that clean builds of `self-hosted/` begin with: the tag
+# `bootstrap-vN` on a commit of `feature/self-hosted` makes it there, runs all
+# its tests, and releases it under that tag with a statement of where it was
+# made (`gh attestation verify`).
+name: Self-hosted seed
+
+on:
+  push:
+    tags: ['bootstrap-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    name: self-hosted seed
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The commit is one of the branch
+        run: git merge-base --is-ancestor HEAD origin/feature/self-hosted || git merge-base --is-ancestor HEAD origin/main
+      - run: self-hosted/bootstrap.py --fresh --check
+      - run: self-hosted/check.py
+      - run: self-hosted/pack_seed.py seed | tee seed.txt
+      - name: It makes the same compiler
+        run: |
+          mkdir try && tar -C try -xJf seed/*.tar.xz
+          self-hosted/bootstrap.py --seed try/*/coil --out target/from-seed
+          cmp target/from-seed/coil target/self-hosted/coil
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: seed/*.tar.xz
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "The compiler written in Coil, made by itself, for clean builds of \`self-hosted/\` without a Rust compiler. It is not a release of Coil."
+            echo; echo '```'; tail -1 seed.txt; echo '```'
+            echo; echo '```json'; cat try/*/seed.json; echo '```'
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" seed/*.tar.xz --verify-tag --prerelease --latest=false \
+            --title "Self-hosted seed ${GITHUB_REF_NAME#bootstrap-}" --notes-file notes.md
