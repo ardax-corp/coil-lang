@@ -187,7 +187,7 @@ fn spread(Graph g, Vec<Vec<Note>> notes) -> Vec<Vec<Note>> {
     }
     let froms: Vec<Vec<(int, Edge)>> = [];
     for _ in 0..n {
-        froms.push([]);
+        froms.push(Vec::new());
     }
     for i in 0..n {
         for e in edges(g.blocks[i].exit) {
@@ -204,6 +204,11 @@ fn spread(Graph g, Vec<Vec<Note>> notes) -> Vec<Vec<Note>> {
         }
         finish(starts, ends, notes[i], i * words, words);
     }
+    // The blocks that one before them has news for.
+    let waits: Vec<bool> = Vec::with_capacity(n);
+    for _ in 0..n {
+        waits.push(true);
+    }
     let again = true;
     let round = 0;
     while again {
@@ -213,6 +218,10 @@ fn spread(Graph g, Vec<Vec<Note>> notes) -> Vec<Vec<Note>> {
         }
         again = false;
         for i in 1..n {
+            if !waits[i] {
+                continue;
+            }
+            waits[i] = false;
             let changed = false;
             for w in 0..words {
                 let now = met(g, froms[i], ends, words, w);
@@ -223,6 +232,9 @@ fn spread(Graph g, Vec<Vec<Note>> notes) -> Vec<Vec<Note>> {
             }
             if changed {
                 finish(starts, ends, notes[i], i * words, words);
+                for e in edges(g.blocks[i].exit) {
+                    waits[e.target] = true;
+                }
                 again = true;
             }
         }

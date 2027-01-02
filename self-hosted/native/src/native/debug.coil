@@ -345,6 +345,9 @@ impl Debug {
         let shown: Vec<Shown> = [];
         let run = 0;
         let next = 0;
+        // The locals that the code of run `seen` has.
+        let seen = -1;
+        let there: Vec<int> = [];
         for k in 0..cuts.len() {
             let at = cuts[k];
             if k + 1 == cuts.len() || cuts[k + 1] == at {
@@ -360,15 +363,24 @@ impl Debug {
             if run == runs.len() || runs[run][0] > at {
                 continue;
             }
-            let loc = runs[run][2];
-            while loc.scope > 0 && loc.scope <= self.inlined.len() {
-                loc = self.inlined[loc.scope - 1].call;
+            if run != seen {
+                seen = run;
+                let loc = runs[run][2];
+                while loc.scope > 0 && loc.scope <= self.inlined.len() {
+                    loc = self.inlined[loc.scope - 1].call;
+                }
+                there = visible(names, loc.start);
             }
-            for n in visible(names, loc.start) {
+            for n in there {
                 for (name, kind, word) in parts[n] {
                     if let Option::Some(h) = now[word] {
                         if h.to > at && self.takes(kind, h.place) {
-                            show(shown, name, kind, new LocationRange(at, cuts[k + 1], h.place));
+                            put_shown(
+                                shown,
+                                name,
+                                kind,
+                                new LocationRange(at, cuts[k + 1], h.place),
+                            );
                         }
                     }
                 }
@@ -429,7 +441,7 @@ shared class Shown {
 
 /// Local `name` is where `range` says. Another one of its name has the same entry in `all`
 /// if its type is the same, and else another name.
-fn show(Vec<Shown> all, string name, Scalar kind, LocationRange range) {
+fn put_shown(Vec<Shown> all, string name, Scalar kind, LocationRange range) {
     if let Scalar::Type(_) = kind {
         if let Location::Constant(_) = range.location {
             // Only a number can be one.

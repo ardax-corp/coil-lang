@@ -231,7 +231,7 @@ fn marked(TargetSpec spec, Isolated input, Along along) -> Result<Marked, Error>
     if notes.len() != low.blocks.len() {
         notes = [];
         for _ in low.blocks {
-            notes.push([]);
+            notes.push(Vec::new());
         }
     }
     let blocks: Vec<Option<Markers>> = Vec::with_capacity(low.blocks.len());

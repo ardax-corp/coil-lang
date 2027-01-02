@@ -202,11 +202,15 @@ fn read_back(Graph g, Graph made, Noted noted) -> Along {
         let right = i < made.blocks.len() &&
                     made.blocks[i].nodes.len() == row.len() &&
                     made.blocks[i].params.len() == b.params.len();
-        out.notes.push(if right {
-            notes
-        } else {
-            []
-        });
+        out
+            .notes
+            .push(
+                if right {
+                    notes
+                } else {
+                    Vec::new()
+                },
+            );
         row.push(end);
         out.rows.push(row);
     }
@@ -257,7 +261,7 @@ fn matched(Graph g, Graph made, Along along, bool anywhere) -> Along {
     let ids: Vec<Vec<int>> = [];
     for i in 0..made.blocks.len() {
         if i >= g.blocks.len() {
-            rows.push([]);
+            rows.push(Vec::new());
             continue;
         }
         let old = g.blocks[i];

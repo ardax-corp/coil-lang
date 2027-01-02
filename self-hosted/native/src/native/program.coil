@@ -437,7 +437,7 @@ fn put_told(
                 raise f.name + ": " + why;
             },
         };
-        let along = Along::rows([]);
+        let along = Along::rows(Vec::new());
         if let Option::Some(d) = debug {
             if let Option::Some(t) = trail {
                 d.expect(symbol, t);

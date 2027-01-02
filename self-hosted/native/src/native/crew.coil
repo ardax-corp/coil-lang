@@ -303,7 +303,10 @@ fn body_made(
     let b = b?;
     let codes: Vec<(string, Marked)> = [];
     for (symbol, g) in b.graphs(before?)? {
-        codes.push((symbol, one_made(how, store, isolate(g), Along::rows([])).map_err(said)?));
+        codes
+            .push(
+                (symbol, one_made(how, store, isolate(g), Along::rows(Vec::new())).map_err(said)?),
+            );
     }
     return Result::Ok(new Ready(codes, Option::Some((index, b.needs))));
 }
@@ -380,7 +383,7 @@ impl Crew {
 
     /// Makes the code of `g` some time before `finish` is done.
     pub fn add(string symbol, string name, Graph g) -> Result<unit, string> {
-        return self.add_marked(symbol, name, g, Along::rows([]));
+        return self.add_marked(symbol, name, g, Along::rows(Vec::new()));
     }
 
     /// The same for a function with something that goes along.

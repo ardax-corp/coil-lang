@@ -246,7 +246,13 @@ impl Module {
     ) -> Result<Vec<byte>, string> {
         if let Option::Some(t) = self.told {
             if lines.len() > 0 {
-                let info = DebugInfo::with_parameters(lines, Option::None, [], scopes, sites);
+                let info = DebugInfo::with_parameters(
+                    lines,
+                    Option::None,
+                    Vec::new(),
+                    scopes,
+                    sites,
+                );
                 info.types = types;
                 return (t.finish)(info);
             }

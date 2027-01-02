@@ -78,11 +78,11 @@ impl Described {
     }
 
     fn add_parts(Vec<(string, Scalar, int)> out, string name, Scalar kind, int words, int at) {
-        if words == 1 {
-            out.push((name, kind, at));
-            return;
-        }
         if let Scalar::Type(i) = kind {
+            if let Type::Union(_, _, _) = self.types[i] {
+                // A register cannot have one.
+                return;
+            }
             if let Type::Record(_, size, fields) = self.types[i] {
                 for k in 0..fields.len() {
                     let f = fields[k];
@@ -99,7 +99,11 @@ impl Described {
                         at + f.offset / 8,
                     );
                 }
+                return;
             }
+        }
+        if words == 1 {
+            out.push((name, kind, at));
         }
     }
 
@@ -252,7 +256,7 @@ impl Described {
             Ty::Tuple(items) => items,
             default => [],
         };
-        return self.inside(ty_text(t), self.parts(items, [], INSIDE), items.len());
+        return self.inside(ty_text(t), self.parts(items, Vec::new(), INSIDE), items.len());
     }
 
     /// The cases of `t` by name.
