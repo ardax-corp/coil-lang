@@ -5,13 +5,15 @@
 // the next one. The mark stays, so every later write asks anew whether there is
 // another owner. A name that only reads its object, or makes one of its parts
 // its own, needs neither the mark nor the count while who else owns the object
-// keeps it.
+// keeps it. Nor does one that a call gets which only reads it.
 use collections::map::HashMap;
 use mir::func::Func;
 use mir::inst::CastKind;
 use mir::inst::Const;
 use mir::inst::Inst;
 use mir::inst::Op;
+use mir::inst::Ty;
+use mir::inst::defines;
 use mir::inst::reads;
 use mir::rename::renamed;
 use opt::effects::Danger;
@@ -21,7 +23,7 @@ use opt::settle::themselves;
 use opt::shape::filled;
 
 /// The most instructions between a name and its end.
-const FAR: int = 64;
+const FAR: int = 128;
 
 /// Leaves out the marks and counts of names that pass. Whether there were any.
 fn passing(Func f, World world) -> bool {
@@ -244,6 +246,29 @@ impl Names {
                     parts.insert(i.dest, true);
                 },
                 Op::ArrayLen { array: _ } => {},
+                // What it gives is not the object.
+                Op::Call {
+                    hi: _,
+                    more: _,
+                    target: _,
+                    args: _,
+                } => {
+                    for d in defines(i) {
+                        let t = f.ty(d);
+                        if t != Ty::I64 && t != Ty::F64 && t != Ty::Bool {
+                            return none;
+                        }
+                    }
+                    if world.changed_by(i.op) & ~SHARES != 0 {
+                        return none;
+                    }
+                    match world.danger(f, i, fresh) {
+                        Danger::None => {},
+                        default => {
+                            return none;
+                        },
+                    }
+                },
                 Op::Index { array: _, index: _, unchecked: _ } => {
                     parts.insert(i.dest, true);
                 },
