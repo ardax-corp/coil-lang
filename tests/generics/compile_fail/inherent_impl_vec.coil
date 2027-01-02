@@ -1,0 +1,13 @@
+// @expected E0119
+// The methods of a built-in type are the compiler's; a program adds to them through a
+// trait (#3876).
+impl Vec<T> {
+    pub fn twice() -> int {
+        return self.len() * 2;
+    }
+}
+
+fn main() {
+    let w: Vec<int> = [1, 2];
+    let _ = w.twice();
+}

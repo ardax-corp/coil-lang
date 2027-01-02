@@ -1,0 +1,9 @@
+// @expected E0110
+// Methods for a type that there is not (#3876).
+impl Nowhere {
+    pub fn twice() -> int {
+        return 2;
+    }
+}
+
+fn main() {}

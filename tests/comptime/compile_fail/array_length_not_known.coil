@@ -1,0 +1,14 @@
+// @expected E0119
+// A length has to be a number that code can compute while compiling (#3905).
+fn k(int n) -> int {
+    if n == 0 {
+        panic "none";
+    }
+    return n;
+}
+
+const N = k(0);
+
+fn main() {
+    let a: [int; N] = [1, 2];
+}

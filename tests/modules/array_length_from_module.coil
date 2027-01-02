@@ -1,0 +1,17 @@
+// The length of an array that a constant of another module gives: its names are those
+// of that module (#3905).
+use array_length_provider::{AREA, GROWN};
+use tests::assert;
+
+const SIDE: int = 10;
+
+test("a length made with an operator") {
+    let a: [int; AREA] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    assert!(a.len() == 9);
+    assert!(SIDE == 10);
+}
+
+test("a length made by a call") {
+    let a: [int; GROWN] = [1, 2, 3, 4];
+    assert!(a.len() == 4);
+}

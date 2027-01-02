@@ -1,0 +1,79 @@
+// A function with `... xs` may be called with what is of the caller's type parameters:
+// it is then made for the types that those stand for (#3875).
+use tests::assert;
+
+fn count(int base, ... xs) -> int {
+    return base + xs.len();
+}
+
+fn joined(... xs) -> string {
+    return xs[0].show() + "," + xs[1].show();
+}
+
+fn passed(... xs) -> string {
+    return joined(...xs);
+}
+
+fn first<T>(T x, ... more) -> T {
+    return if more.len() > 1 {
+        panic "one more"
+    } else {
+        x
+    };
+}
+
+fn of_one<T>(T x) -> int {
+    return count(1, x, 1);
+}
+
+fn with_bound<T: Show>(T x, Vec<T> v) -> string {
+    return joined(x, v[0]) + ";" + joined(v[1], 2);
+}
+
+fn both<A: Show, B: Show>(B b, A a) -> string {
+    return passed(a, b) + ";" + passed(b, a) + ";" + passed(b, b);
+}
+
+fn again<T>(T a, T b, int n) -> T {
+    return if n == 0 {
+        first(a, b)
+    } else {
+        again(b, a, n - 1)
+    };
+}
+
+class Cell<T> {
+    pub v: T,
+}
+
+impl Cell<T: Show> {
+    pub fn shown() -> string {
+        return joined(self.v, [self.v].len());
+    }
+}
+
+test("a rest parameter takes a value of a type parameter") {
+    assert!(of_one("a") == 3);
+    assert!(of_one(1.5) == 3);
+    assert!(of_one([1, 2]) == 3);
+}
+
+test("the bounds of the caller hold in the function") {
+    assert!(with_bound("q", ["y", "z"]) == "q,y;z,2");
+    assert!(with_bound(3, [4, 5]) == "3,4;5,2");
+}
+
+test("two type parameters in each order, handed on") {
+    assert!(both(1, "x") == "x,1;1,x;1,1");
+    assert!(both(true, 2.5) == "2.5,true;true,2.5;true,true");
+}
+
+test("a function with a type parameter of its own") {
+    assert!(again(1, 2, 0) == 1);
+    assert!(again("a", "b", 1) == "b");
+}
+
+test("a method of a generic class") {
+    assert!(new Cell(7).shown() == "7,1");
+    assert!(new Cell("s").shown() == "s,1");
+}

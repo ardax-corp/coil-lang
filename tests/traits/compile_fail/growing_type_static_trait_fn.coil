@@ -1,0 +1,39 @@
+// @expected E0804
+// Nothing says which `mk` it is when the type is known only at run time (#3905).
+use io::sync::print;
+
+trait M<T> {
+    static fn mk() -> T {}
+    fn go(T x) -> int {}
+}
+
+impl M for int {
+    static fn mk() -> int {
+        return 4;
+    }
+    fn go(int x) -> int {
+        return x;
+    }
+}
+
+impl M for Vec<T: M> {
+    static fn mk() -> Vec<T> {
+        return [T::mk()];
+    }
+    fn go(Vec<T> x) -> int {
+        return x.len();
+    }
+}
+
+fn f<T: M>(T x, int n) -> int {
+    if n == 0 {
+        let y = T::mk();
+        return y.go();
+    }
+    let v: Vec<T> = [x];
+    return f(v, n - 1);
+}
+
+fn main() {
+    let _ = print(f(1, 3).show());
+}

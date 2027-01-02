@@ -1,0 +1,9 @@
+// @expected E0119
+// As of `Vec`, also where nothing calls the method (#3876).
+impl int {
+    pub fn twice() -> int {
+        return self * 2;
+    }
+}
+
+fn main() {}

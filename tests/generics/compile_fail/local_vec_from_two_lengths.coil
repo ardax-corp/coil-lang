@@ -1,0 +1,10 @@
+// @expected E0102
+// The length of an array is part of the type of the function in `f` (#3905).
+use io::sync::print;
+
+fn main() {
+    let f = Vec::from;
+    let a = f([1, 2]);
+    let b = f([1, 2, 3]);
+    let _ = print((a.len() + b.len()).show());
+}
