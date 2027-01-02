@@ -76,8 +76,8 @@ jobs:
       - if: contains(matrix.what, '--wasm')
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends clang lld wasi-libc libclang-rt-18-dev-wasm32
-          CC=clang-18 scripts/wasm/system_kit.sh "$RUNNER_TEMP/kits"
+          sudo apt-get install -qy --no-install-recommends clang lld wasi-libc libclang-rt-dev-wasm32
+          scripts/wasm/system_kit.sh "$RUNNER_TEMP/kits"
           echo "COIL_TARGETS_DIR=$RUNNER_TEMP/kits" >> "$GITHUB_ENV"
       # What a program for a web page is linked with. LLVM's linker is the system's.
       - if: matrix.what == 'pages'
