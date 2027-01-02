@@ -605,7 +605,7 @@ fn extern_call<T: Caller>(
                 -1
             },
             c_result(sig, how.ret)?,
-        );
+        )?;
         if moves.plain {
             r = c_node(x, outside, Node::Call(to, plain_values(given), width_of(how.ret)));
         } else {

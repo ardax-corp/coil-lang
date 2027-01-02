@@ -1,6 +1,6 @@
 // Copies of this process that do one thing each and end. What a copy does to its memory, or
 // a crash, stays in it.
-use mem::raw::{load32, store32, store64};
+use mem::raw::{load32, load64, store32, store64};
 use native::jit::text_for_c;
 
 extern "c" {
@@ -12,6 +12,7 @@ extern "c" {
     fn dup2(int32 file, int32 to) -> int32;
     fn close(int32 file) -> int32;
     fn malloc(int n) -> int;
+    fn execvp(int name, int line) -> int32;
 }
 
 /// `O_WRONLY | O_CREAT | O_TRUNC`, the same on Linux for every processor.
@@ -74,6 +75,17 @@ fn started(string out, string err, int millis, () -> int body) -> Result<int, st
         exit(body());
     }
     return Result::Ok(id);
+}
+
+/// Has this process run the program `line[0]` with the arguments after it. Comes back only
+/// when that cannot be.
+fn become(Vec<string> line) {
+    let words = malloc(8 * line.len() + 8);
+    for i in 0..line.len() {
+        store64(words + 8 * i, text_for_c(line[i]));
+    }
+    store64(words + 8 * line.len(), 0);
+    let _ = execvp(load64(words), words);
 }
 
 /// Waits for the copy `id`, or for any with -1.
