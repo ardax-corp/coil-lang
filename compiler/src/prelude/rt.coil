@@ -7405,6 +7405,14 @@ fn limit_real(int ctx) -> int {
     return load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT));
 }
 
+// The thread of context `c` stops at its next call, or at the head of a loop,
+// which may look only for a collection that is due.
+#[no_alloc]
+fn limit_stop(int c) {
+    store64(wrapping_add(c, LAYOUT_CTX_STACK_LIMIT), -1);
+    store64(wrapping_add(c, LAYOUT_CTX_GC_DUE), 1);
+}
+
 // This thread goes on with a stack of limit `limit` (`real` with nothing
 // stopped), left while `RT_STOPPED` was `was`: a stop since then is to
 // unwind it too.
@@ -7415,7 +7423,7 @@ fn limit_set(int ctx, int limit, int real, int was) -> int {
     store64(wrapping_add(rt, RT_REAL), real);
     store64(at, limit);
     if fetch_add64(wrapping_add(rt, RT_STOPPED), 0) != was {
-        store64(at, -1);
+        limit_stop(ctx);
     }
     return 0;
 }
@@ -17563,7 +17571,7 @@ fn fiber_run(int ctx, int o, int f, int first) -> int {
     let job = load64(wrapping_add(rt, RT_JOB));
     if job != 0 && fetch_add64(wrapping_add(job, J_CANCEL), 0) != 0 {
         // The job was stopped meanwhile (`job_cancel`).
-        store64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT), -1);
+        limit_stop(ctx);
     }
     store64(wrapping_add(rt, RT_GEN), load64(wrapping_add(f, FIBER_PREV)));
     let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
@@ -21190,7 +21198,7 @@ fn job_cancel(int j) -> int {
     let _ = fetch_add64(wrapping_add(j, J_CANCEL), 1);
     let c = load64(wrapping_add(j, J_CTX));
     if c != 0 {
-        store64(wrapping_add(c, LAYOUT_CTX_STACK_LIMIT), -1);
+        limit_stop(c);
     }
     let _ = pthread_mutex_unlock(j);
     return 0;
@@ -21380,7 +21388,7 @@ fn job_run(int ctx, int j) -> int {
     if stop_asked() && load64(wrapping_add(j, J_LATE)) == 0 {
         // The stop came before this call.
         store64(wrapping_add(rt, RT_STOPPED), 1);
-        store64(limit, -1);
+        limit_stop(ctx);
     }
     store64(wrapping_add(j, J_CTX), ctx);
     let _ = pthread_mutex_unlock(j);
@@ -27915,7 +27923,7 @@ fn stop_thread(int c) -> int {
         return 0;
     }
     let _ = cas64(wrapping_add(rt, RT_STOPPED), 0, 1);
-    store64(wrapping_add(c, LAYOUT_CTX_STACK_LIMIT), -1);
+    limit_stop(c);
     return 0;
 }
 
@@ -31401,7 +31409,7 @@ fn em_call(int ctx, int op) -> int {
     if stop_asked() && op != EO_END {
         // A handler stopped the program before this call.
         store64(wrapping_add(rt, RT_STOPPED), 1);
-        store64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT), -1);
+        limit_stop(ctx);
     }
     let p = load64(wrapping_add(rt, RT_POOL));
     if p != 0 {

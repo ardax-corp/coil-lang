@@ -81,6 +81,9 @@ class Target {
     pub prelude: string,
     /// Whether calls with known arguments are computed (`compiler::fold`).
     pub folds: bool,
+    /// Whether loops and calls are shared with other threads where that is worth it
+    /// (`opt::forks`).
+    pub forks: bool,
 }
 
 /// No clause is checked.
@@ -118,6 +121,7 @@ fn this_target() -> Target {
         no_packages(),
         false,
         "",
+        false,
         false,
     );
 }
@@ -263,6 +267,7 @@ impl Target {
             self.facts = self.facts || w == "--effects";
             self.folds = self.folds || w == "--opt";
             self.marks = self.marks || w == "--cow-report";
+            self.forks = self.forks || w == "--opt";
         }
         for i in 0..words.len() - 1 {
             if words[i] == "--define" {
@@ -275,6 +280,8 @@ impl Target {
                 self.contracts = level_of(words[i + 1]).unwrap_or(self.contracts);
             } else if words[i] == "--fold-calls" {
                 self.folds = self.folds && words[i + 1] != "off";
+            } else if words[i] == "--auto-par" {
+                self.forks = self.forks && words[i + 1] != "off";
             } else if words[i] == "--comptime-steps" {
                 self.steps = parse_int(words[i + 1]).unwrap_or(STEPS);
             } else if words[i] == "--comptime-mem" {
@@ -285,6 +292,12 @@ impl Target {
                 self.grants.push(g);
             }
         }
+        for w in words {
+            // That report counts on one thread.
+            self.forks = self.forks && w != "--cow-report";
+        }
+        // A module of WebAssembly has one thread.
+        self.forks = self.forks && self.arch != "wasm32";
     }
 }
 

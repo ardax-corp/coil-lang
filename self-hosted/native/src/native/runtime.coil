@@ -111,7 +111,7 @@ fn runtime_section(string source, Target machine, Vec<string> more) -> Result<Se
             }
         }
     }
-    optimize_program(l.section, l.roots());
+    optimize_program(l.section, l.roots(), false);
     let k = 0;
     while k < l.section.bodies.len() {
         let name = RUNTIME_PATH + l.section.bodies[k].name;

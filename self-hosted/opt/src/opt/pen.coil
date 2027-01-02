@@ -1,0 +1,215 @@
+// Writes blocks of a function by hand.
+use mir::func::Block;
+use mir::func::Func;
+use mir::host::host_id;
+use mir::inst::AllocKind;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use opt::homes::also;
+use opt::shape::holds;
+
+/// How a `Result` comes back: as one word, whose lowest bit says that it is an `Err`, or as
+/// its value and its case.
+const ONE_WORD: int = 2;
+
+const TWO_WORDS: int = 3;
+
+/// An array of numbers, and one of objects.
+const OF_NUMBERS: int = 1;
+
+const OF_OBJECTS: int = 2;
+
+class Pen {
+    pub f: Func,
+    /// The block it writes, and what is in that so far.
+    at: int,
+    insts: Vec<Inst>,
+}
+
+impl Pen {
+    pub static fn on(Func f) -> Pen {
+        return new Pen(f, -1, Vec::new());
+    }
+
+    /// A new block, for later.
+    pub fn block() -> int {
+        let b = self.f.blocks.len();
+        self.f.blocks.push(new Block(b, Vec::new(), Option::None));
+        return b;
+    }
+
+    /// Goes on at the end of block `b`.
+    pub fn to(int b) {
+        self.at = b;
+        self.insts = self.f.blocks[b].insts;
+    }
+
+    pub fn end(Term t) {
+        self.f.blocks[self.at].insts = self.insts;
+        self.f.blocks[self.at].term = Option::Some(t);
+        self.insts = [];
+        self.at = -1;
+    }
+
+    pub fn jump(int b) {
+        self.end(Term::Jump(b));
+    }
+
+    pub fn branch(int cond, int yes, int no) {
+        self.end(Term::Br { cond: cond, taken: yes, not_taken: no });
+    }
+
+    pub fn put(Inst i) {
+        self.insts.push(i);
+    }
+
+    pub fn add(Ty ty, Op op) -> int {
+        let v = self.f.value(ty);
+        self.insts.push(new Inst(v, op));
+        return v;
+    }
+
+    pub fn number(int k) -> int {
+        return self.add(Ty::I64, Op::Const { value: Const::I64(k) });
+    }
+
+    pub fn op(BinOp op, int a, int b) -> int {
+        return self.add(Ty::I64, Op::Bin { op: op, ty: Ty::I64, lhs: a, rhs: b });
+    }
+
+    pub fn test(CmpOp op, int a, int b) -> int {
+        return self.add(Ty::Bool, Op::Cmp { op: op, ty: Ty::I64, lhs: a, rhs: b });
+    }
+
+    /// Whether `v` compares so with a number.
+    pub fn is(CmpOp op, int v, int k) -> int {
+        return self.test(op, v, self.number(k));
+    }
+
+    pub fn both(int a, int b) -> int {
+        return self.add(Ty::Bool, Op::Bin { op: BinOp::BitAnd, ty: Ty::Bool, lhs: a, rhs: b });
+    }
+
+    pub fn pick(int cond, int yes, int no) -> int {
+        return self.add(Ty::I64, Op::Select { ty: Ty::I64, cond: cond, yes: yes, no: no });
+    }
+
+    /// `v` with the same bits as a `ty`.
+    pub fn word(int v, Ty ty) -> int {
+        if self.f.ty(v) == ty {
+            return v;
+        }
+        return self.add(ty, Op::Cast { kind: CastKind::Word, to: ty, src: v });
+    }
+
+    pub fn host(Ty ty, string name, int layout, Vec<int> args) -> int {
+        return self.add(
+            ty,
+            Op::HostInvoke { hi: Option::None, id: host_id(name), layout: layout, args: args },
+        );
+    }
+
+    /// One more owner of `v`.
+    pub fn keep(int v) {
+        let _ = self.add(Ty::Bool, Op::RcInc { src: v, guard: Option::None });
+    }
+
+    pub fn let_go(int v) {
+        let _ = self.add(Ty::Bool, Op::RcDec { src: v, guard: Option::None });
+    }
+
+    /// The frame word `home` holds `v`, which a panic then lets go of.
+    pub fn hold(int home, int v) {
+        let w = self.word(v, Ty::I64);
+        let _ = self.add(Ty::Bool, Op::HomeStore { home: home, value: w });
+    }
+
+    /// It holds nothing any more.
+    pub fn empty(int home) {
+        let none = self.number(0);
+        let _ = self.add(Ty::Bool, Op::HomeStore { home: home, value: none });
+    }
+
+    /// Element `i` of an array that has it.
+    pub fn element(Ty ty, int array, int i) -> int {
+        return self.add(ty, Op::Index { array: array, index: i, unchecked: true });
+    }
+
+    pub fn array(int of, Vec<int> elems) -> int {
+        return self.add(Ty::HeapRef, Op::Alloc { kind: AllocKind::Array, elems: elems, kinds: of });
+    }
+
+    /// Starts a job that calls the function `label`, with these arguments, ahead of time.
+    /// What tells of it: a `Result` in one word.
+    pub fn job(int label, Vec<int> args) -> int {
+        let f = self.add(
+            Ty::HeapRef,
+            Op::Alloc {
+                kind: AllocKind::Fn(label, args.len() << 16, 0),
+                elems: Vec::new(),
+                kinds: 0,
+            },
+        );
+        self.keep(f);
+        let given: Vec<int> = [f];
+        for a in args {
+            given.push(a);
+        }
+        let r = self.host(Ty::NicheRes, "thread_spawn_shared", ONE_WORD, given);
+        self.keep(r);
+        self.let_go(f);
+        return r;
+    }
+
+    /// Whether such a word is an `Ok`.
+    pub fn is_ok(int r) -> int {
+        let w = self.word(r, Ty::I64);
+        return self.is(CmpOp::Eq, self.op(BinOp::BitAnd, w, self.number(1)), 0);
+    }
+
+    /// A phi of values with the blocks they come from.
+    pub fn phi(Ty ty, Vec<(int, int)> from) -> int {
+        let args: Vec<PhiArg> = [];
+        for (b, v) in from {
+            args.push(new PhiArg(b, v));
+        }
+        return self.add(ty, Op::Phi { ty: ty, args: args });
+    }
+}
+
+/// `n` more frame words for `f`, whose objects a panic lets go of. The first of them.
+fn more_homes(Func f, int n) -> int {
+    let first = f.homes.len();
+    for _ in 0..n {
+        f.homes.push(Ty::I64);
+    }
+    let pad = match f.cleanup {
+        Option::Some(pad) => pad,
+        Option::None => {
+            let p = Pen::on(Func::named(f.name + "$pad"));
+            p.f.ret = Option::Some(Ty::I64);
+            p.to(p.block());
+            let _ = p.host(Ty::I64, "unwind_resume", 0, Vec::new());
+            let zero = p.number(0);
+            p.end(Term::Return { lo: Option::Some(zero), hi: Option::None, more: Vec::new() });
+            p.f
+        },
+    };
+    pad.homes = f.homes;
+    let insts: Vec<Inst> = [];
+    for k in first..first + n {
+        let v = pad.value(Ty::I64);
+        insts.push(new Inst(v, Op::HomeLoad { home: k }));
+        insts.push(new Inst(pad.value(Ty::Bool), Op::RcDec { src: v, guard: Option::None }));
+    }
+    also(pad, insts);
+    f.cleanup = Option::Some(pad);
+    return first;
+}

@@ -1,0 +1,326 @@
+// How much a call with known arguments does: it is run on what is known, where each call
+// with arguments it had before costs nothing more to find out.
+use collections::map::HashMap;
+use mir::func::Body;
+use mir::func::Func;
+use mir::func::Section;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::Ty;
+use opt::inline::cost_of;
+use string::format;
+
+/// How many instructions of a call are run. One that has more to do counts as endless.
+const MOST_STEPS: int = 300000;
+
+/// And of all calls together.
+const ALL_STEPS: int = 6000000;
+
+const ENDLESS: int = 1 << 50;
+
+/// How deep calls nest before this gives up.
+const DEEPEST: int = 300;
+
+/// Numbers up to this can be added and multiplied with a small one.
+const NEAR: int = 1 << 30;
+
+/// What is known of a word.
+enum Known {
+    Nothing,
+    Is(int),
+}
+
+/// What a call came to.
+class Outcome {
+    pub result: Known,
+    pub cost: int,
+}
+
+class Meter {
+    at: HashMap<int, int>,
+    bodies: Vec<Body>,
+    costs: HashMap<int, Vec<int>>,
+    seen: HashMap<string, Outcome>,
+    steps: int,
+    left: int,
+    over: bool,
+}
+
+impl Meter {
+    pub static fn of(Section s) -> Meter {
+        let at: HashMap<int, int> = HashMap::new();
+        for k in 0..s.bodies.len() {
+            if let Option::Some(label) = s.bodies[k].entry {
+                at.insert(label, k);
+            }
+        }
+        return new Meter(at, s.bodies, HashMap::new(), HashMap::new(), 0, ALL_STEPS, false);
+    }
+
+    /// About how many instructions the function `label` runs for these arguments, if that
+    /// can be known.
+    pub fn cost(int label, Vec<Known> args) -> Option<int> {
+        if self.left <= 0 {
+            return Option::None;
+        }
+        self.steps = 0;
+        self.over = false;
+        let r = self.call(label, args, 0);
+        self.left -= self.steps;
+        if self.over {
+            return Option::Some(ENDLESS);
+        }
+        return r.map(fn (Outcome o) => o.cost);
+    }
+
+    fn call(int label, Vec<Known> args, int deep) -> Option<Outcome> {
+        let key = format("%i", label);
+        for a in args {
+            key += match a {
+                Known::Is(k) => format(",%i", k),
+                Known::Nothing => ",?",
+            };
+        }
+        if let Option::Some(o) = self.seen.get(key) {
+            return Option::Some(o);
+        }
+        let k = self.at.get(label)?;
+        let f = self.bodies[k].func;
+        if deep > DEEPEST || f.refusal.is_some() || f.blocks.len() == 0 {
+            return Option::None;
+        }
+        let o = self.run(label, f, args, deep)?;
+        self.seen.insert(key, o);
+        return Option::Some(o);
+    }
+
+    fn block_costs(int label, Func f) -> Vec<int> {
+        if let Option::Some(c) = self.costs.get(label) {
+            return c;
+        }
+        let out: Vec<int> = [];
+        for b in f.blocks {
+            out.push(cost_of(b));
+        }
+        self.costs.insert(label, out);
+        return out;
+    }
+
+    fn run(int label, Func f, Vec<Known> args, int deep) -> Option<Outcome> {
+        let values: Vec<Known> = [];
+        for _ in f.types {
+            values.push(Known::Nothing);
+        }
+        for k in 0..f.params.len() {
+            values[f.params[k]] = args[k];
+        }
+        let costs = self.block_costs(label, f);
+        let cost = 0;
+        let from = -1;
+        let b = f.entry;
+        while true {
+            self.steps += costs[b] + 1;
+            cost += costs[b] + 1;
+            if self.steps > MOST_STEPS {
+                self.over = true;
+                return Option::None;
+            }
+            let phis: Vec<(int, Known)> = [];
+            for i in f.blocks[b].insts {
+                if let Op::Phi { ty: _, args: ways } = i.op {
+                    for a in ways {
+                        if a.block == from {
+                            phis.push((i.dest, values[a.value]));
+                        }
+                    }
+                    continue;
+                }
+                for (v, x) in phis {
+                    values[v] = x;
+                }
+                phis = [];
+                if let Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: given,
+                } = i.op {
+                    let now: Vec<Known> = [];
+                    for v in given {
+                        now.push(values[v]);
+                    }
+                    let o = self.call(target, now, deep + 1)?;
+                    values[i.dest] = o.result;
+                    cost += o.cost;
+                    if cost > ENDLESS {
+                        cost = ENDLESS;
+                    }
+                    continue;
+                }
+                values[i.dest] = result_of(i.op, values);
+            }
+            for (v, x) in phis {
+                values[v] = x;
+            }
+            from = b;
+            match f.blocks[b].end() {
+                Term::Jump(to) => {
+                    b = to;
+                },
+                Term::Br { cond, taken, not_taken } => match values[cond] {
+                    Known::Is(k) => {
+                        b = if k != 0 {
+                            taken
+                        } else {
+                            not_taken
+                        };
+                    },
+                    Known::Nothing => {
+                        return Option::None;
+                    },
+                },
+                Term::Return { lo, hi: _, more: _ } => {
+                    return Option::Some(
+                        new Outcome(
+                            match lo {
+                                Option::Some(v) => values[v],
+                                Option::None => Known::Nothing,
+                            },
+                            cost,
+                        ),
+                    );
+                },
+                default => {
+                    return Option::None;
+                },
+            }
+        }
+        return Option::None;
+    }
+}
+
+fn result_of(Op op, Vec<Known> values) -> Known {
+    return match op {
+        Op::Const { value } => match value {
+            Const::I64(k) => Known::Is(k),
+            Const::Bool(x) => Known::Is(x as int),
+            default => Known::Nothing,
+        },
+        Op::Bin {
+            op: o,
+            ty,
+            lhs,
+            rhs,
+        } => {
+            let (a, b, both) = numbers(values[lhs], values[rhs]);
+            if both && (ty == Ty::I64 || ty == Ty::Bool) {
+                computed(o, a, b)
+            } else {
+                Known::Nothing
+            }
+        },
+        Op::Cmp {
+            op: o,
+            ty,
+            lhs,
+            rhs,
+        } => {
+            let (a, b, both) = numbers(values[lhs], values[rhs]);
+            if both && (ty == Ty::I64 || ty == Ty::Bool) {
+                compared(o, a, b)
+            } else {
+                Known::Nothing
+            }
+        },
+        Op::Select {
+            ty: _,
+            cond,
+            yes,
+            no,
+        } => match values[cond] {
+            Known::Is(c) => if c != 0 {
+                values[yes]
+            } else {
+                values[no]
+            },
+            Known::Nothing => Known::Nothing,
+        },
+        Op::Cast { kind, to: _, src } => if kind == CastKind::Word {
+            values[src]
+        } else {
+            Known::Nothing
+        },
+        default => Known::Nothing,
+    };
+}
+
+/// Two words, and whether both are known.
+fn numbers(Known a, Known b) -> (int, int, bool) {
+    if let Known::Is(x) = a {
+        if let Known::Is(y) = b {
+            return (x, y, true);
+        }
+    }
+    return (0, 0, false);
+}
+
+fn is_near(int a) -> bool {
+    return a > 0 - NEAR && a < NEAR;
+}
+
+fn computed(BinOp o, int a, int b) -> Known {
+    if o == BinOp::BitAnd {
+        return Known::Is(a & b);
+    }
+    if o == BinOp::BitOr {
+        return Known::Is(a | b);
+    }
+    if o == BinOp::Xor {
+        return Known::Is(a ^ b);
+    }
+    if !is_near(a) || !is_near(b) {
+        return Known::Nothing;
+    }
+    return match o {
+        BinOp::Add => Known::Is(a + b),
+        BinOp::Sub => Known::Is(a - b),
+        BinOp::Mul => Known::Is(a * b),
+        BinOp::Div => if b != 0 {
+            Known::Is(a / b)
+        } else {
+            Known::Nothing
+        },
+        BinOp::Rem => if b != 0 {
+            Known::Is(a % b)
+        } else {
+            Known::Nothing
+        },
+        BinOp::Shl => if b >= 0 && b < 32 {
+            Known::Is(a << b)
+        } else {
+            Known::Nothing
+        },
+        BinOp::Shr => if b >= 0 && b < 64 {
+            Known::Is(a >> b)
+        } else {
+            Known::Nothing
+        },
+        default => Known::Nothing,
+    };
+}
+
+fn compared(CmpOp o, int a, int b) -> Known {
+    return match o {
+        CmpOp::Lt => Known::Is((a < b) as int),
+        CmpOp::Le => Known::Is((a <= b) as int),
+        CmpOp::Gt => Known::Is((a > b) as int),
+        CmpOp::Ge => Known::Is((a >= b) as int),
+        CmpOp::Eq => Known::Is((a == b) as int),
+        CmpOp::Ne => Known::Is((a != b) as int),
+        default => Known::Nothing,
+    };
+}

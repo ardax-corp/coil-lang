@@ -284,6 +284,13 @@ fn making() -> Vec<Flag> {
             "values:on,off",
             "Compute calls whose arguments are known while compiling (default: on)",
         ),
+        valued(
+            "auto-par",
+            "",
+            "WHEN",
+            "values:on,off",
+            "Share loops and calls that only compute with other threads (default: on)",
+        ),
         valued("jobs", "j", "N", "", "Make code on N threads (default: one for each CPU)"),
         valued("cache", "", "DIR", "dir", "Keep the code of functions in DIR for the next time"),
         switch(

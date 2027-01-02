@@ -894,7 +894,7 @@ impl Maker {
         self.site = -1;
         self.collects = !self.pad && self.w.makes[self.index];
         if self.collects {
-            self.poll();
+            self.poll(false);
         }
         c.jump(m.labels[f.entry], Vec::new());
         if let Option::Some(t) = c.trail {
@@ -996,13 +996,23 @@ impl Maker {
         let c = self.m.c;
         self.at = Option::None;
         self.site = -1;
-        if self.collects && owes || self.w.around.shares {
-            self.poll();
+        if self.w.around.shares {
+            // Who stops this thread says that a collection is due too (`limit_stop`).
+            self.poll(self.w.stops);
+            return;
+        }
+        if self.collects && owes {
+            self.poll(false);
         }
         if self.w.stops {
-            let here = c.push(Node::StackSlot(8));
-            self.stop_if(c.op(Binary::LtU, here, c.load(0, CTX_STACK_LIMIT)), TRAP_STACK);
+            self.stop_if(self.is_low(), TRAP_STACK);
         }
+    }
+
+    /// Whether the stack is at its limit, which whoever stops the thread puts above it.
+    fn is_low() -> int {
+        let c = self.m.c;
+        return c.op(Binary::LtU, c.push(Node::StackSlot(8)), c.load(0, CTX_STACK_LIMIT));
     }
 
     /// Whether something in the loop with head `b` may leave a collection due. The blocks of
@@ -1181,7 +1191,7 @@ impl Maker {
             self.place(self.loc_of(x.dest));
             if owed && !waits_with_release(x.op) {
                 owed = false;
-                self.poll();
+                self.poll(false);
             }
             if let Op::Phi { ty: _, args: _ } = x.op {} else {
                 self.ask(b, many - 1);
@@ -1214,7 +1224,7 @@ impl Maker {
         }
         self.place(find(f.term_locs, b));
         if owed {
-            self.poll();
+            self.poll(false);
         }
         self.ask(b, many);
         self.end(b, f.blocks[b].end());
@@ -1264,7 +1274,7 @@ impl Maker {
                 if self.polls {
                     self.at = Option::None;
                     self.site = -1;
-                    self.poll();
+                    self.poll(false);
                 }
                 let k = 0;
                 for v in more {
@@ -1443,8 +1453,9 @@ impl Maker {
         self.stop_if(c.with(Binary::Ne, c.load(0, CTX_BAIL), 0), TRAP_HELPER);
     }
 
-    /// Runs the `drop`s that are due.
-    fn poll() {
+    /// Runs the `drop`s that are due. With `stops`, looks then whether the thread has to
+    /// stop.
+    fn poll(bool stops) {
         let m = self.m;
         let c = m.c;
         let due = c.label();
@@ -1463,6 +1474,9 @@ impl Maker {
             self.unsay(before);
         }
         self.leave();
+        if stops {
+            self.stop_if(self.is_low(), TRAP_STACK);
+        }
         c.jump(next, Vec::new());
         m.at(next);
     }

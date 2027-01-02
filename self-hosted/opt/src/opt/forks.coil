@@ -1,0 +1,1083 @@
+// Loops whose turns add up to numbers, on several threads.
+//
+// The range is cut into parts. The loop itself runs the first one, and each other part is a
+// job that starts from nothing and gives what it adds up to. The loop then goes on with the
+// result of the next job in place of its part, or with the part where there is none: the
+// job found no thread, it panicked, or a number on the way would have been out of range. So
+// the function does what it did, a panic at its place too.
+//
+// A job that adds or multiplies also gives the least and the greatest number it came by,
+// from which who takes the result knows whether all of them fit on top of what it has.
+use string::format;
+use mir::func::Block;
+use mir::func::Body;
+use mir::func::Func;
+use mir::func::Section;
+use mir::host::host_id;
+use mir::inst::BinOp;
+use mir::inst::CmpOp;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::defines;
+use mir::inst::reads;
+use mir::rename::renamed;
+use mir::rename::renamed_term;
+use opt::effects::only_releases;
+use opt::jobs::Jobs;
+use opt::jobs::MADE;
+use opt::pen::OF_NUMBERS;
+use opt::pen::OF_OBJECTS;
+use opt::pen::ONE_WORD;
+use opt::pen::Pen;
+use opt::pen::more_homes;
+use opt::settle::is_phi;
+use opt::settle::other_pred;
+use opt::settle::settle;
+use opt::settle::themselves;
+use opt::shape::Shape;
+use opt::shape::filled;
+use opt::shape::holds;
+use opt::shape::preds_of;
+use opt::turns::Origins;
+use opt::turns::Turns;
+use opt::turns::Writer;
+use text::Searchable;
+
+/// What a loop has to cost, in instructions, to be cut, and the least a part does then.
+const LOOP: int = 60000;
+
+const PART: int = 8000;
+
+/// A loop whose turn costs less stays as it is: it may run in lanes.
+const TURN: int = 16;
+
+/// The most parts of a loop.
+const PARTS: int = 8;
+
+/// The most values from outside that a loop reads.
+const GIVEN: int = 12;
+
+/// Bounds within this distance of 0 can be counted with.
+const FAR: int = 1 << 58;
+
+const LEAST: int = 1 << 63;
+
+const MOST: int = 0x7fffffffffffffff;
+
+static let WRAPPING_ADD: int = host_id("num_wrapping_add");
+
+static let WRAPPING_MUL: int = host_id("num_wrapping_mul");
+
+/// How the turns of a loop change a number, each by what it finds without looking at it.
+enum Way {
+    Sum,
+    Product,
+    Xor,
+    And,
+    Or,
+    /// Without a panic where it is out of range.
+    WrappingSum,
+    WrappingProduct,
+}
+
+/// Whether the numbers on the way have to be in range.
+fn is_checked(Way w) -> bool {
+    return w == Way::Sum || w == Way::Product;
+}
+
+/// What changes nothing.
+fn nothing(Way w) -> int {
+    return match w {
+        Way::Product => 1,
+        Way::WrappingProduct => 1,
+        Way::And => -1,
+        default => 0,
+    };
+}
+
+/// A number that the turns of a loop add up to.
+class Total {
+    /// The phi in the loop's head.
+    pub phi: int,
+    pub way: Way,
+    /// The values it has on the way.
+    pub web: Vec<int>,
+}
+
+/// A loop that can be cut.
+class Plan {
+    pub t: Turns,
+    pub exit: int,
+    /// Blocks it may end in, each with a panic.
+    pub ends: Vec<int>,
+    pub totals: Vec<Total>,
+    /// What it reads from outside.
+    pub given: Vec<int>,
+    /// About what a turn costs.
+    pub turn: int,
+}
+
+/// Cuts the loops of the functions of `s` that are worth it. The new functions have
+/// labels from `free` on. Whether there was one.
+fn loops_cut(Section s, Jobs jobs, int free) -> bool {
+    let made: Vec<Body> = [];
+    for k in 0..s.bodies.len() {
+        let b = s.bodies[k];
+        if b.entry.is_none() || b.name.starts_with(MADE) || !may_fork(b.func) {
+            continue;
+        }
+        let plans = Finder::of(b.func, jobs).plans();
+        if plans.len() == 0 {
+            continue;
+        }
+        let f = b.func;
+        for p in plans {
+            let label = free + made.len();
+            let g = job_of(f, p, MADE + format("loop_%i", made.len()));
+            made.push(new Body(g.name, Option::Some(label), Option::Some(label), g));
+            f = cut(f, p, label);
+        }
+        settle(f, themselves(f));
+        s.bodies[k].func = f;
+    }
+    for b in made {
+        s.bodies.push(b);
+    }
+    return made.len() > 0;
+}
+
+/// Whether jobs may start in `f`.
+fn may_fork(Func f) -> bool {
+    if f.refusal.is_some() || f.home_base.is_some() || f.homes.len() > 56 {
+        return false;
+    }
+    if f.flags.debug_keep || f.flags.keep_lines {
+        return false;
+    }
+    for b in f.blocks {
+        for i in b.insts {
+            let stops = match i.op {
+                Op::Yield {
+                    value: _,
+                    from: _,
+                    receive: _,
+                    missing: _,
+                } => true,
+                Op::ResumeWord { index: _ } => true,
+                Op::Probe { id: _ } => true,
+                default => false,
+            };
+            if stops {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+class Finder {
+    f: Func,
+    jobs: Jobs,
+    shape: Shape,
+    from: Origins,
+}
+
+impl Finder {
+    pub static fn of(Func f, Jobs jobs) -> Finder {
+        return new Finder(f, jobs, Shape::of(f), Origins::of(f));
+    }
+
+    /// The outermost loops that can be cut.
+    pub fn plans() -> Vec<Plan> {
+        let out: Vec<Plan> = [];
+        if !self.shape.regular {
+            return out;
+        }
+        let past = 0;
+        for h in 1..self.f.blocks.len() {
+            if self.shape.head[h] != h || h < past && self.in_one(out, h) {
+                continue;
+            }
+            if let Option::Some(p) = self.plan(h) {
+                past = p.t.blocks[p.t.blocks.len() - 1] + 1;
+                out.push(p);
+            }
+        }
+        return out;
+    }
+
+    fn in_one(Vec<Plan> plans, int h) -> bool {
+        for p in plans {
+            if p.t.inside(h) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn plan(int h) -> Option<Plan> {
+        let t = Turns::of(self.f, self.shape, self.from, h)?;
+        if t.down || self.limit_of(t).is_none() {
+            return Option::None;
+        }
+        let exit = -1;
+        let ends: Vec<int> = [];
+        for b in t.blocks {
+            if let Term::JumpIfMatch {
+                scrutinee: _,
+                tag: _,
+                payloads,
+                taken: _,
+                not_taken: _,
+            } = self.f.blocks[b].end() {
+                if payloads.len() > 0 {
+                    return Option::None;
+                }
+            }
+            for x in self.f.blocks[b].targets() {
+                if t.inside(x) || holds(ends, x) {
+                    continue;
+                }
+                if b == h {
+                    exit = x;
+                } else if self.is_end(x) {
+                    ends.push(x);
+                } else {
+                    return Option::None;
+                }
+            }
+        }
+        if exit < 0 || holds(ends, exit) {
+            return Option::None;
+        }
+        let turn = self.jobs.sum(self.f, self.shape, t.blocks, self.shape.depth[h]);
+        if turn < TURN {
+            return Option::None;
+        }
+        let all = t.blocks;
+        for b in ends {
+            all.push(b);
+        }
+        if !self.jobs.only_computes(self.f, all, false) || !self.homes_fine(all) {
+            return Option::None;
+        }
+        let totals = self.totals(t)?;
+        let given = self.given(t, all, totals)?;
+        return Option::Some(new Plan(t, exit, ends, totals, given, turn));
+    }
+
+    /// The array whose length the loop `t` goes to, or -1 where it goes to a number from
+    /// outside.
+    fn limit_of(Turns t) -> Option<int> {
+        return limit_of(self.from, t);
+    }
+
+    /// Whether `b` only panics.
+    fn is_end(int b) -> bool {
+        return match self.f.blocks[b].end() {
+            Term::Unreachable => true,
+            default => false,
+        };
+    }
+
+    /// Whether the clean-up of the function does for a job with these blocks too.
+    fn homes_fine(Vec<int> blocks) -> bool {
+        let stores = false;
+        for b in blocks {
+            for i in self.f.blocks[b].insts {
+                if let Op::HomeStore { home: _, value: _ } = i.op {
+                    stores = true;
+                }
+            }
+        }
+        return !stores || self.f.cleanup.map(fn (Func pad) => only_releases(pad)).unwrap_or(false);
+    }
+
+    /// What the phis in the head of the loop `t` other than its index are, if each is a
+    /// total and nothing else is known outside.
+    fn totals(Turns t) -> Option<Vec<Total>> {
+        let out: Vec<Total> = [];
+        for i in self.f.blocks[t.head].insts {
+            if !is_phi(i) {
+                break;
+            }
+            if i.dest != t.index {
+                out.push(self.total(t, i)?);
+            }
+        }
+        if out.len() == 0 {
+            return Option::None;
+        }
+        // Who reads each of them, in the loop, is in its web, and of what the loop
+        // makes only the phis of its head are read outside.
+        let webs = filled(self.f.types.len(), -1);
+        for k in 0..out.len() {
+            for v in out[k].web {
+                webs[v] = k;
+            }
+        }
+        for b in self.f.blocks {
+            let inside = t.inside(b.id);
+            for i in b.insts {
+                let mine = webs[i.dest];
+                for v in reads(i.op) {
+                    if inside && webs[v] >= 0 && webs[v] != mine {
+                        return Option::None;
+                    }
+                    if !inside && self.leaks(t, v) {
+                        return Option::None;
+                    }
+                }
+            }
+            for v in b.end().uses() {
+                if inside && webs[v] >= 0 || !inside && self.leaks(t, v) {
+                    return Option::None;
+                }
+            }
+        }
+        return Option::Some(out);
+    }
+
+    /// Whether `v` is of the loop and no phi of its head.
+    fn leaks(Turns t, int v) -> bool {
+        if !t.inside(self.from.place[v]) || self.is_given(v) {
+            return false;
+        }
+        if self.from.place[v] != t.head {
+            return true;
+        }
+        return match self.from.made[v] {
+            Op::Phi { ty: _, args: _ } => false,
+            default => true,
+        };
+    }
+
+    /// Whether `v` is a parameter.
+    fn is_given(int v) -> bool {
+        return holds(self.f.params, v);
+    }
+
+    /// The total with the phi `i` in the head of `t`.
+    fn total(Turns t, Inst i) -> Option<Total> {
+        if self.f.ty(i.dest) != Ty::I64 {
+            return Option::None;
+        }
+        let way: Option<Way> = Option::None;
+        let web: Vec<int> = [i.dest];
+        let work: Vec<int> = [t.after(i)];
+        while work.len() > 0 {
+            let v = work[work.len() - 1];
+            work.pop();
+            if holds(web, v) {
+                continue;
+            }
+            if !t.inside(self.from.place[v]) || self.is_given(v) {
+                return Option::None;
+            }
+            web.push(v);
+            match self.from.made[v] {
+                Op::Phi { ty: _, args } => {
+                    for a in args {
+                        work.push(a.value);
+                    }
+                },
+                Op::Select {
+                    ty: _,
+                    cond: _,
+                    yes,
+                    no,
+                } => {
+                    work.push(yes);
+                    work.push(no);
+                },
+                default => {
+                    // The side that leads back to the phi, by way of what is known to.
+                    let (w, a, b) = way_of(self.from.made[v])?;
+                    if way.is_some() && way.unwrap_or(w) != w {
+                        return Option::None;
+                    }
+                    way = Option::Some(w);
+                    let left = self.leads(t, a, i.dest);
+                    let right = self.leads(t, b, i.dest);
+                    if left == right || right && is_minus(self.from.made[v]) {
+                        return Option::None;
+                    }
+                    work.push(
+                        if left {
+                            a
+                        } else {
+                            b
+                        },
+                    );
+                },
+            }
+        }
+        // The phi has to be what each turn starts from.
+        return Option::Some(new Total(i.dest, way?, web));
+    }
+
+    /// Whether `v` is made from `phi`, in the same turn of `t`.
+    fn leads(Turns t, int v, int phi) -> bool {
+        let seen: Vec<int> = [];
+        let work: Vec<int> = [v];
+        while work.len() > 0 {
+            let x = work[work.len() - 1];
+            work.pop();
+            if x == phi {
+                return true;
+            }
+            if holds(seen, x) || !t.inside(self.from.place[x]) || self.is_given(x) {
+                continue;
+            }
+            seen.push(x);
+            if self.from.place[x] == t.head {
+                if let Op::Phi { ty: _, args: _ } = self.from.made[x] {
+                    continue;
+                }
+            }
+            for y in reads(self.from.made[x]) {
+                work.push(y);
+            }
+        }
+        return false;
+    }
+
+    /// What these blocks of the loop `t` read from outside, without where its phis start.
+    fn given(Turns t, Vec<int> blocks, Vec<Total> totals) -> Option<Vec<int>> {
+        let out: Vec<int> = [];
+        let mine = filled(self.f.types.len(), 0);
+        for b in blocks {
+            for i in self.f.blocks[b].insts {
+                for d in defines(i) {
+                    mine[d] = 1;
+                }
+            }
+        }
+        for b in blocks {
+            let read: Vec<int> = [];
+            for i in self.f.blocks[b].insts {
+                if b == t.head && is_phi(i) {
+                    continue;
+                }
+                for v in reads(i.op) {
+                    read.push(v);
+                }
+            }
+            for v in self.f.blocks[b].end().uses() {
+                read.push(v);
+            }
+            for v in read {
+                if mine[v] == 0 {
+                    mine[v] = 1;
+                    out.push(v);
+                }
+            }
+        }
+        let n = 0;
+        for v in out {
+            if self.from.constant(v).is_none() {
+                n += 1;
+            }
+        }
+        if n > GIVEN {
+            return Option::None;
+        }
+        return Option::Some(out);
+    }
+}
+
+fn limit_of(Origins from, Turns t) -> Option<int> {
+    if t.before(from, t.limit) {
+        return Option::Some(-1);
+    }
+    if let Op::ArrayLen { array } = from.made[t.limit] {
+        if t.before(from, array) {
+            return Option::Some(array);
+        }
+    }
+    return Option::None;
+}
+
+/// How `op` changes a number, and what the two it puts together are.
+fn way_of(Op op) -> Option<(Way, int, int)> {
+    return match op {
+        Op::Bin {
+            op: o,
+            ty,
+            lhs,
+            rhs,
+        } => if ty != Ty::I64 {
+            Option::None
+        } else {
+            match o {
+                BinOp::Add => Option::Some((Way::Sum, lhs, rhs)),
+                BinOp::Sub => Option::Some((Way::Sum, lhs, rhs)),
+                BinOp::Mul => Option::Some((Way::Product, lhs, rhs)),
+                BinOp::Xor => Option::Some((Way::Xor, lhs, rhs)),
+                BinOp::BitAnd => Option::Some((Way::And, lhs, rhs)),
+                BinOp::BitOr => Option::Some((Way::Or, lhs, rhs)),
+                default => Option::None,
+            }
+        },
+        Op::HostInvoke {
+            hi: _,
+            id,
+            layout: _,
+            args,
+        } => if id == WRAPPING_ADD {
+            Option::Some((Way::WrappingSum, args[0], args[1]))
+        } else if id == WRAPPING_MUL {
+            Option::Some((Way::WrappingProduct, args[0], args[1]))
+        } else {
+            Option::None
+        },
+        default => Option::None,
+    };
+}
+
+fn is_minus(Op op) -> bool {
+    if let Op::Bin {
+        op: o,
+        ty: _,
+        lhs: _,
+        rhs: _,
+    } = op {
+        return o == BinOp::Sub;
+    }
+    return false;
+}
+
+/// The function that runs a part of the loop `p` of `f`: it gets where the part starts and
+/// its limit, and what it reads from outside. It gives the totals, and then the
+/// least and the greatest number on the way of each that has to be in range.
+fn job_of(Func f, Plan p, string name) -> Func {
+    let t = p.t;
+    let from = Origins::of(f);
+    let o = Pen::on(Func::named(name));
+    o.f.ret = Option::Some(Ty::HeapRef);
+    o.f.flags = f.flags;
+    o.f.homes = f.homes;
+    if f.homes.len() > 0 {
+        o.f.cleanup = f
+            .cleanup
+            .and_then(
+                fn (Func pad) => if only_releases(pad) {
+                    Option::Some(pad)
+                } else {
+                    Option::None
+                },
+            );
+    }
+    let to = filled(f.types.len(), -1);
+    let start = o.f.value(Ty::I64);
+    let limit = o.f.value(Ty::I64);
+    let params: Vec<int> = [start, limit];
+    let words: Vec<(int, int)> = [];
+    for v in p.given {
+        if from.constant(v).is_none() {
+            let w = o.f.value(passed(f.ty(v)));
+            params.push(w);
+            words.push((v, w));
+        }
+    }
+    o.f.params = params;
+    let entry = o.block();
+    let places = filled(f.blocks.len(), -1);
+    let all = t.blocks;
+    for b in p.ends {
+        all.push(b);
+    }
+    for b in all {
+        places[b] = o.block();
+    }
+    let done = o.block();
+    places[p.exit] = done;
+    for b in all {
+        for i in f.blocks[b].insts {
+            for d in defines(i) {
+                to[d] = o.f.value(f.ty(d));
+            }
+        }
+    }
+    o.to(entry);
+    for (v, w) in words {
+        to[v] = o.word(w, f.ty(v));
+    }
+    for v in p.given {
+        if let Option::Some(k) = from.constant(v) {
+            to[v] = o.number(k);
+        }
+    }
+    let starts: Vec<int> = [];
+    for x in p.totals {
+        starts.push(o.number(nothing(x.way)));
+    }
+    o.jump(places[t.head]);
+    // The least and the greatest number on the way, at the start and the end of each block:
+    // of every total that has to be in range, in order, one after the other.
+    let checked: Vec<int> = [];
+    for k in 0..p.totals.len() {
+        if is_checked(p.totals[k].way) {
+            checked.push(k);
+        }
+    }
+    let ends: Vec<Vec<int>> = [];
+    let begins: Vec<Vec<int>> = [];
+    for _ in f.blocks {
+        ends.push(Vec::new());
+        begins.push(Vec::new());
+    }
+    for b in all {
+        o.to(places[b]);
+        let now: Vec<int> = [];
+        if t.inside(b) {
+            for _ in 0..2 * checked.len() {
+                now.push(o.phi(Ty::I64, Vec::new()));
+            }
+            begins[b] = now;
+        }
+        for i in f.blocks[b].insts {
+            let op = renamed_op(i.op, to, places);
+            if b == t.head {
+                if let Op::Phi { ty, args: _ } = i.op {
+                    let begin = start;
+                    for k in 0..p.totals.len() {
+                        if p.totals[k].phi == i.dest {
+                            begin = starts[k];
+                        }
+                    }
+                    op = Op::Phi {
+                        ty: ty,
+                        args: [new PhiArg(entry, begin), new PhiArg(places[t.last], to[t.after(i)])],
+                    };
+                }
+            }
+            o.put(new Inst(to[i.dest], op));
+            for k in 0..checked.len() {
+                if way_of(i.op).is_some() && holds(p.totals[checked[k]].web, i.dest) {
+                    let v = to[i.dest];
+                    now[2 * k] = o.pick(o.test(CmpOp::Lt, v, now[2 * k]), v, now[2 * k]);
+                    now[2 * k + 1] = o.pick(
+                        o.test(CmpOp::Gt, v, now[2 * k + 1]),
+                        v,
+                        now[2 * k + 1],
+                    );
+                }
+            }
+        }
+        ends[b] = now;
+        if b == t.head {
+            // Its own limit in place of the loop's.
+            let c = o.test(
+                if t.inclusive {
+                    CmpOp::Le
+                } else {
+                    CmpOp::Lt
+                },
+                to[t.index],
+                limit,
+            );
+            o.branch(c, places[t.first], done);
+        } else {
+            o.end(placed(renamed_term(f.blocks[b].end(), to), places));
+        }
+    }
+    let preds = preds_of(f.blocks);
+    for b in t.blocks {
+        for n in 0..begins[b].len() {
+            let args: Vec<PhiArg> = [];
+            if b == t.head {
+                args.push(new PhiArg(entry, starts[checked[n / 2]]));
+            }
+            let seen: Vec<int> = [];
+            for q in preds[b] {
+                if t.inside(q) && !holds(seen, q) {
+                    seen.push(q);
+                    args.push(new PhiArg(places[q], ends[q][n]));
+                }
+            }
+            o.f.blocks[places[b]].insts[n] = new Inst(
+                begins[b][n],
+                Op::Phi { ty: Ty::I64, args: args },
+            );
+        }
+    }
+    o.to(done);
+    let out: Vec<int> = [];
+    for x in p.totals {
+        out.push(to[x.phi]);
+    }
+    for v in ends[t.head] {
+        out.push(v);
+    }
+    let r = o.array(OF_NUMBERS, out);
+    o.keep(r);
+    o.end(Term::Return { lo: Option::Some(r), hi: Option::None, more: Vec::new() });
+    let g = o.f;
+    settle(g, themselves(g));
+    return g;
+}
+
+/// How a job gets a value of this type.
+fn passed(Ty ty) -> Ty {
+    return if ty == Ty::F64 || ty == Ty::Bool {
+        Ty::I64
+    } else {
+        ty
+    };
+}
+
+/// `op` with other names for the values, and for the blocks of a phi.
+fn renamed_op(Op op, Vec<int> to, Vec<int> places) -> Op {
+    if let Op::Phi { ty, args } = op {
+        let out: Vec<PhiArg> = [];
+        for a in args {
+            if places[a.block] >= 0 {
+                out.push(new PhiArg(places[a.block], to[a.value]));
+            }
+        }
+        return Op::Phi { ty: ty, args: out };
+    }
+    return renamed(op, to);
+}
+
+fn placed(Term t, Vec<int> places) -> Term {
+    return match t {
+        Term::Jump(b) => Term::Jump(places[b]),
+        Term::Br { cond, taken, not_taken } => Term::Br {
+            cond: cond,
+            taken: places[taken],
+            not_taken: places[not_taken],
+        },
+        Term::JumpIfMatch {
+            scrutinee,
+            tag,
+            payloads,
+            taken,
+            not_taken,
+        } => Term::JumpIfMatch {
+            scrutinee: scrutinee,
+            tag: tag,
+            payloads: payloads,
+            taken: places[taken],
+            not_taken: places[not_taken],
+        },
+        default => t,
+    };
+}
+
+/// `f` with jobs in front of the loop `p`, which call the function `label`, and the loop
+/// going on with what they give.
+///
+///     plan    the bounds, and whether it is worth it
+///     jobs    starts a job for each part but the first
+///     turns   what is known at the start of a part: where, the limit, the totals
+///     head    the loop itself, up to that limit
+///     after   goes on with the next part, with the rest, or leaves
+fn cut(Func f, Plan p, int label) -> Func {
+    let t = p.t;
+    let from = Origins::of(f);
+    let home = more_homes(f, 1);
+    let plan = f.blocks.len();
+    let writer = new Writer(f, Vec::new());
+    let _ = add_block(writer.f);
+    // In place of the loop: where it starts and its totals.
+    let starts = writer.enter(t.head, t.blocks, plan);
+    let o = Pen::on(writer.f);
+    let fits = o.block();
+    let worth = o.block();
+    let room = o.block();
+    let jobs = o.block();
+    let job = o.block();
+    let started = o.block();
+    let refused = o.block();
+    let turns = o.block();
+    let after = o.block();
+    let join = o.block();
+    let took = o.block();
+    let sums = o.block();
+    let alone = o.block();
+    let over = o.block();
+    let rest = o.block();
+    let leave = o.block();
+    o.to(plan);
+    for i in writer.insts {
+        o.put(i);
+    }
+    let low = -1;
+    let sofar: Vec<int> = [];
+    let phis: Vec<int> = [];
+    for i in f.blocks[t.head].insts {
+        if !is_phi(i) {
+            break;
+        }
+        let v = starts[phis.len()];
+        phis.push(i.dest);
+        if i.dest == t.index {
+            low = v;
+        } else {
+            sofar.push(v);
+        }
+    }
+    let limit = t.limit;
+    let array = limit_of(from, t).unwrap_or(-1);
+    if array >= 0 {
+        limit = o.add(Ty::I64, Op::ArrayLen { array: array });
+    }
+    let zero = o.number(0);
+    let near = o.both(o.is(CmpOp::Gt, low, 0 - FAR), o.is(CmpOp::Lt, limit, FAR));
+    o.branch(o.both(near, o.test(CmpOp::Lt, low, limit)), fits, turns);
+    o.to(fits);
+    let enough = LOOP / p.turn + 2;
+    o.branch(o.is(CmpOp::Ge, count(o, t, low, limit), enough), worth, turns);
+    o.to(worth);
+    let free = o.host(Ty::I64, "thread_par_room", 0, Vec::new());
+    o.branch(o.is(CmpOp::Ne, free, 0), room, turns);
+    o.to(room);
+    // There are two at least.
+    let least = if PART / p.turn < 1 {
+        1
+    } else {
+        PART / p.turn
+    };
+    let many = o.op(BinOp::Div, count(o, t, low, limit), o.number(least));
+    let parts = o.pick(o.is(CmpOp::Gt, many, PARTS), o.number(PARTS), many);
+    let list = o.array(OF_OBJECTS, Vec::new());
+    o.keep(list);
+    o.hold(home, list);
+    let listed = o.word(list, Ty::I64);
+    let one = o.number(1);
+    let first = upto(o, t, start_of(o, t, low, limit, parts, one));
+    o.jump(jobs);
+    o.to(jobs);
+    let q = o.f.value(Ty::I64);
+    let next = o.f.value(Ty::I64);
+    o.put(
+        new Inst(
+            q,
+            Op::Phi { ty: Ty::I64, args: [new PhiArg(room, one), new PhiArg(started, next)] },
+        ),
+    );
+    o.branch(o.test(CmpOp::Lt, q, parts), job, turns);
+    o.to(job);
+    o.put(new Inst(next, Op::Bin { op: BinOp::Add, ty: Ty::I64, lhs: q, rhs: one }));
+    let args: Vec<int> = [
+        start_of(o, t, low, limit, parts, q),
+        upto(o, t, start_of(o, t, low, limit, parts, next)),
+    ];
+    for v in p.given {
+        if from.constant(v).is_none() {
+            args.push(o.word(v, passed(f.ty(v))));
+        }
+    }
+    let r = o.job(label, args);
+    o.branch(o.is_ok(r), started, refused);
+    o.to(started);
+    let handle = o.word(r, Ty::HeapRef);
+    let _ = o.add(
+        Ty::HeapRef,
+        Op::ArrayPush { array: list, value: handle, owned: Option::Some(handle) },
+    );
+    o.jump(jobs);
+    o.to(refused);
+    o.let_go(r);
+    o.jump(turns);
+    // What each part starts with: what comes from `plan`, `fits` and `worth` runs all of
+    // it at once.
+    let at = o.f.value(Ty::I64);
+    let until = o.f.value(Ty::I64);
+    // The next part, those with a job, all of them, and the jobs.
+    let part = o.f.value(Ty::I64);
+    let have = o.f.value(Ty::I64);
+    let of = o.f.value(Ty::I64);
+    let held = o.f.value(Ty::I64);
+    let known: Vec<int> = [];
+    for _ in p.totals {
+        known.push(o.f.value(Ty::I64));
+    }
+    let ways: Vec<(int, Vec<int>)> = [];
+    for b in [plan, fits, worth] {
+        ways.push((b, with_more([low, limit, zero, zero, zero, zero], sofar)));
+    }
+    for b in [jobs, refused] {
+        ways.push((b, with_more([low, first, one, q, parts, listed], sofar)));
+    }
+    // The loop leaves for `after`, which then goes on.
+    o.f.blocks[t.head].term = Option::None;
+    o.to(t.head);
+    o.branch(
+        o.test(
+            if t.inclusive {
+                CmpOp::Le
+            } else {
+                CmpOp::Lt
+            },
+            t.index,
+            until,
+        ),
+        t.first,
+        after,
+    );
+    o.to(after);
+    o.branch(o.test(CmpOp::Lt, part, have), join, over);
+    o.to(join);
+    let later = o.op(BinOp::Add, part, o.number(1));
+    let ahead = start_of(o, t, low, limit, of, later);
+    let stop = upto(o, t, ahead);
+    let h = o.element(Ty::HeapRef, o.word(held, Ty::HeapRef), o.op(BinOp::Sub, part, o.number(1)));
+    let result = o.host(Ty::NicheRes, "thread_join", ONE_WORD, [h]);
+    o.keep(result);
+    o.branch(o.is_ok(result), took, alone);
+    o.to(took);
+    let given = o.word(result, Ty::HeapRef);
+    let partial: Vec<int> = [];
+    let now: Vec<int> = [];
+    for x in p.totals {
+        partial.push(o.element(Ty::I64, given, o.number(partial.len())));
+        now.push(x.phi);
+    }
+    let good = -1;
+    let k = partial.len();
+    for n in 0..p.totals.len() {
+        let x = p.totals[n];
+        if !is_checked(x.way) {
+            continue;
+        }
+        let lowest = o.element(Ty::I64, given, o.number(k));
+        let highest = o.element(Ty::I64, given, o.number(k + 1));
+        k += 2;
+        let c = in_range(o, x.way, x.phi, lowest, highest);
+        good = if good < 0 {
+            c
+        } else {
+            o.both(good, c)
+        };
+    }
+    if good < 0 {
+        o.jump(sums);
+    } else {
+        o.branch(good, sums, alone);
+    }
+    o.to(sums);
+    let added: Vec<int> = [];
+    for n in 0..p.totals.len() {
+        added.push(together(o, p.totals[n].way, p.totals[n].phi, partial[n]));
+    }
+    o.let_go(result);
+    o.jump(turns);
+    ways.push((sums, with_more([ahead, stop, later, have, of, held], added)));
+    // What the job was for is still to be done.
+    o.to(alone);
+    o.let_go(result);
+    o.jump(turns);
+    ways.push((alone, with_more([t.index, stop, later, have, of, held], now)));
+    o.to(over);
+    o.branch(o.test(CmpOp::Eq, until, limit), leave, rest);
+    o.to(rest);
+    o.jump(turns);
+    ways.push((rest, with_more([t.index, limit, have, have, of, held], now)));
+    o.to(leave);
+    o.empty(home);
+    o.let_go(held);
+    o.jump(p.exit);
+    o.to(turns);
+    let mine = with_more([at, until, part, have, of, held], known);
+    for n in 0..mine.len() {
+        let args: Vec<PhiArg> = [];
+        for (b, values) in ways {
+            args.push(new PhiArg(b, values[n]));
+        }
+        o.put(new Inst(mine[n], Op::Phi { ty: Ty::I64, args: args }));
+    }
+    o.jump(t.head);
+    // The loop's own phis.
+    let begin: Vec<int> = [];
+    let n = 0;
+    for v in phis {
+        if v == t.index {
+            begin.push(at);
+        } else {
+            begin.push(known[n]);
+            n += 1;
+        }
+    }
+    writer.f = o.f;
+    writer.start(t.head, t.blocks, turns, begin);
+    other_pred(writer.f, p.exit, t.head, leave);
+    return writer.f;
+}
+
+fn with_more(Vec<int> a, Vec<int> b) -> Vec<int> {
+    for v in b {
+        a.push(v);
+    }
+    return a;
+}
+
+fn add_block(Func f) -> int {
+    let b = f.blocks.len();
+    f.blocks.push(new Block(b, Vec::new(), Option::None));
+    return b;
+}
+
+/// How many turns there are from `low` to `limit`, which are near.
+fn count(Pen o, Turns t, int low, int limit) -> int {
+    let n = o.op(BinOp::Sub, limit, low);
+    return if t.inclusive {
+        o.op(BinOp::Add, n, o.number(1))
+    } else {
+        n
+    };
+}
+
+/// Where part `q` of `parts` starts.
+fn start_of(Pen o, Turns t, int low, int limit, int parts, int q) -> int {
+    let n = o.op(BinOp::Mul, count(o, t, low, limit), q);
+    return o.op(BinOp::Add, low, o.op(BinOp::Div, n, parts));
+}
+
+/// The limit of a part with the next one starting at `next`.
+fn upto(Pen o, Turns t, int next) -> int {
+    return if t.inclusive {
+        o.op(BinOp::Sub, next, o.number(1))
+    } else {
+        next
+    };
+}
+
+/// Whether what a job came by, `lowest` to `highest`, stays in range with `v` before it.
+fn in_range(Pen o, Way w, int v, int lowest, int highest) -> int {
+    let zero = o.number(0);
+    if w == Way::Sum {
+        let below = o.is(CmpOp::Lt, v, 0);
+        let up = o.op(BinOp::Sub, o.number(MOST), o.pick(below, zero, v));
+        let down = o.op(BinOp::Sub, o.number(LEAST), o.pick(below, v, zero));
+        return o.both(o.test(CmpOp::Le, highest, up), o.test(CmpOp::Ge, lowest, down));
+    }
+    let fine = o.is(CmpOp::Ne, v, LEAST);
+    let one = o.number(1);
+    let a = o.pick(fine, v, one);
+    let b = o.pick(o.is(CmpOp::Lt, a, 0), o.op(BinOp::Sub, zero, a), a);
+    let most = o.op(BinOp::Div, o.number(MOST), o.pick(o.is(CmpOp::Eq, b, 0), one, b));
+    let far = o.both(
+        o.test(CmpOp::Le, highest, most),
+        o.test(CmpOp::Ge, lowest, o.op(BinOp::Sub, zero, most)),
+    );
+    return o.both(fine, far);
+}
+
+/// The total `a` and then `b`.
+fn together(Pen o, Way w, int a, int b) -> int {
+    return match w {
+        Way::Sum => o.op(BinOp::Add, a, b),
+        Way::Product => o.op(BinOp::Mul, a, b),
+        Way::Xor => o.op(BinOp::Xor, a, b),
+        Way::And => o.op(BinOp::BitAnd, a, b),
+        Way::Or => o.op(BinOp::BitOr, a, b),
+        Way::WrappingSum => o.host(Ty::I64, "num_wrapping_add", 0, [a, b]),
+        Way::WrappingProduct => o.host(Ty::I64, "num_wrapping_mul", 0, [a, b]),
+    };
+}

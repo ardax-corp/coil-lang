@@ -395,7 +395,7 @@ impl Builder {
         };
         let l = linked?;
         if self.faster {
-            optimize_program(l.section, l.roots());
+            optimize_program(l.section, l.roots(), machine.forks);
         }
         l.settle();
         l.warnings = said;

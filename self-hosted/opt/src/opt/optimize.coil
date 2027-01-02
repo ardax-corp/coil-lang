@@ -7,6 +7,7 @@ use mir::inst::AllocKind;
 use mir::inst::Op;
 use opt::alone::alone;
 use opt::apart::apart;
+use opt::arms::calls_shared;
 use opt::bulk::in_bulk;
 use opt::counts::fewer_counts;
 use opt::cuts::cuts_in_place;
@@ -14,8 +15,10 @@ use opt::early::before_tests;
 use opt::early::by_inverses;
 use opt::effects::World;
 use opt::inline::Callees;
+use opt::forks::loops_cut;
 use opt::homes::quiet_homes;
 use opt::inline::inline;
+use opt::jobs::Jobs;
 use opt::joins::joined;
 use opt::late::made_late;
 use opt::keeps::find_keeps;
@@ -50,12 +53,32 @@ fn optimize(Section s) {
 }
 
 /// The same for a whole program, which is entered at the functions with the labels
-/// `roots`. A function whose every call was copied is gone then.
-fn optimize_program(Section s, Vec<int> roots) {
+/// `roots`. A function whose every call was copied is gone then. With `threads`, work that
+/// is worth it is shared with other threads.
+fn optimize_program(Section s, Vec<int> roots, bool threads) {
+    if threads {
+        calls_ahead(s);
+    }
     let world = alone_and_inlined(s, true);
     reached(s, roots);
+    if threads {
+        let _ = loops_cut(s, Jobs::of(s, world), Twins::of_section(s).free);
+    }
     looped(s, world);
     in_regions(s, world);
+}
+
+/// Has other threads make calls ahead of time: before a copy of such a function in itself
+/// or in who calls it hides them.
+fn calls_ahead(Section s) {
+    for k in 0..s.bodies.len() {
+        let f = s.bodies[k].func;
+        if may_change(f) {
+            settle(f, themselves(f));
+            s.bodies[k].func = f;
+        }
+    }
+    calls_shared(s, Jobs::of(s, World::of(s)), Twins::of_section(s).free);
 }
 
 /// Drops the functions that nothing names from `roots` and what the runtime calls
