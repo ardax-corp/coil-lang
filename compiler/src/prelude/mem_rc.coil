@@ -247,7 +247,6 @@ fn last(int s) {
             load64(wrapping_add(cursor, LAYOUT_BUMP_FREE)),
         );
         store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), o);
-        store8(wrapping_add(h, LAYOUT_HEAP_FREED_EARLY), 1);
         return;
     }
     if (head & LAYOUT_STRING_HEADER_MASK) == LAYOUT_ENUM_HEADER_WANT ||
@@ -315,7 +314,6 @@ fn last(int s) {
                     wrapping_add(counts, LAYOUT_COUNTS_LIVE),
                     wrapping_sub(load64(wrapping_add(counts, LAYOUT_COUNTS_LIVE)), 1),
                 );
-                store8(wrapping_add(h, LAYOUT_HEAP_FREED_EARLY), 1);
                 return;
             }
         }
@@ -487,5 +485,4 @@ fn tree(int s) {
         wrapping_add(counts, LAYOUT_COUNTS_LIVE),
         wrapping_sub(load64(wrapping_add(counts, LAYOUT_COUNTS_LIVE)), live),
     );
-    store8(wrapping_add(h, LAYOUT_HEAP_FREED_EARLY), 1);
 }

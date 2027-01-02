@@ -553,6 +553,13 @@ pub struct AotEntryPoints {
     pub stops: Option<stops::Stops>,
 }
 
+/// The alignment of the blocks the runtime writes all the time and of those
+/// every thread reads. Without it the free gate at the heap's end was on the
+/// cache line of the main thread's allocation counters, and every thread
+/// waited for that line at each release. 128: a processor fetches lines in
+/// pairs, and Apple's are that long.
+const OWN_LINE: u64 = 128;
+
 /// The heap the strategy hooks read, for the runtime written in Coil: zero
 /// but for its tables of plain and wide classes (`HEAP_CLASS_PLAIN`,
 /// `HEAP_CLASS_WIDE`), by which a release frees an instance in place. The
@@ -575,7 +582,7 @@ fn coil_heap<M: Module>(module: &mut M, classes: &[common::ClassWordKinds]) -> R
         heap.write_data_addr(wide_at as u32, gv, 4 * plain.len() as i64);
     }
     heap.define(bytes.into_boxed_slice());
-    heap.set_align(16);
+    heap.set_align(OWN_LINE);
     let id = module.declare_data("coil_rt_heap", Linkage::Local, true, false).map_err(e)?;
     module.define_data(id, &heap).map_err(e)?;
     Ok(id)
@@ -916,7 +923,7 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     let zeroed = |module: &mut M, name: &str, bytes: Vec<u8>| -> Result<cranelift_module::DataId, String> {
         let mut d = cranelift_module::DataDescription::new();
         d.define(bytes.into_boxed_slice());
-        d.set_align(16);
+        d.set_align(OWN_LINE);
         let id = module.declare_data(name, Linkage::Local, true, false).map_err(e)?;
         module.define_data(id, &d).map_err(e)?;
         Ok(id)
