@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Tests of `bootstrap.py`, `across.py` and `check.py`, with programs in place of the compiler that only
-say what it would. They take a second."""
+"""Tests of `bootstrap.py`, `across.py`, `check.py` and what `measure.py` reads, with programs in
+place of the compiler that only say what it would. They take a second."""
 
 import json
 import os
@@ -9,6 +9,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+import measure
 
 HERE = Path(__file__).resolve().parent
 
@@ -152,6 +156,51 @@ class Check(Scripts):
             self.assertNotEqual(self.check({self.GOOD: True}, end), 0, end)
         for end in ("exit 2", "exit 0", "kill -KILL $$"):
             self.assertNotEqual(self.check({self.GOOD: True, self.KNOWN: False}, end), 0, end)
+
+
+PROFILE = """events: Ir
+ob=(1) /tmp/program
+fn=(1) main
+3 10
+cfn=(2) part
+calls=2 7
+4 500
+5 2
+fn=(2)
+7 480
++1 20
+fn=(3) part'2
+7 5
+ob=(2) /lib/libc.so.6
+fn=(4) part
+0 30
+"""
+
+
+class Counts(unittest.TestCase):
+    """What `measure.py` reads in a profile and makes of it."""
+
+    def test_a_callee_counts_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "profile").write_text(PROFILE)
+            self.assertEqual(measure.counted(Path(tmp) / "profile"), {
+                ("/tmp/program", "main"): 12,
+                # The part that recursion split off is the same function.
+                ("/tmp/program", "part"): 505,
+                ("/lib/libc.so.6", "part"): 30,
+            })
+
+    def test_the_memory_of_a_command_is_its_own(self):
+        here = bytearray(200 << 20)
+        status, said, _, _, _, memory = measure.measured([sys.executable, "-c", "print('hello'); raise SystemExit(3)"])
+        self.assertEqual((status, said, len(here)), (3, b"hello\n", 200 << 20))
+        self.assertLess(memory, 100 << 10)
+
+    def test_without_what_starting_takes(self):
+        self.assertEqual(measure.ratio({"all": 300}, {"all": 250}, "all", {"all": 100}, {"all": 150}), 2)
+        # Too little is left to say anything, and a compiler that failed has no number.
+        self.assertIsNone(measure.ratio({"all": 300}, {"all": 250}, "all", {"all": 100}, {"all": 150}, 1000))
+        self.assertIsNone(measure.ratio({"failed": "no"}, {"all": 250}, "all", {}, {}))
 
 
 if __name__ == "__main__":

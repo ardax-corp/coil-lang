@@ -34,3 +34,11 @@ It finds the runtime's text and keeps the runtime's code in the folders beside i
 runs the tests of the packages and the corpus with it. `known_failures.txt` has what fails in the
 corpus, and nothing else may. `self-hosted.yml` does both for each pull request here, and keeps
 the compiler that it made with the run for a week.
+
+    self-hosted/measure.py
+
+compares the programs of `examples/perf` with those that the `edge` release makes of them, which
+has Cranelift: the instructions they run, their size, and the time and memory of the compiler. It
+says which are most behind, and in which functions. All of them take about 30 minutes on four
+cores, and some named ones a few seconds each. `--coil a=… --coil b=…` compares two builds of our
+own.
