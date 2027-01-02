@@ -16,6 +16,7 @@ use native::bodies::checked;
 use native::body::body_code;
 use native::body::entry_graph;
 use native::calls::Outside;
+use native::calls::put;
 use native::calls::put_exports;
 use native::calls::put_ffi_tables;
 use native::code::said;
@@ -55,7 +56,7 @@ use native::whole::Whole;
 use native::whole::body_name;
 use native::whole::pad_name;
 use opt::effects::World;
-use string::{format, slice_bytes};
+use string::{format, slice_bytes, to_bytes};
 use text::Searchable;
 
 /// The hooks of a memory strategy, and the constant of the runtime that turns the call of
@@ -277,7 +278,13 @@ fn put_program(
             g
         },
     )?;
-    facts.ffi = put_ffi_tables(m, l, needs.outside, Vec::new())?;
+    facts.ffi = put_ffi_tables(m, l, needs.outside)?;
+    if l.natives != "" {
+        // Nothing refers to it: who reads the executable looks for its first line.
+        let list = to_bytes(l.natives);
+        list.push(0 as byte);
+        let _ = put(m.data("coil_natives", list, 1, false))?;
+    }
     put_tables(m, l, facts)?;
     put_start(m, l, facts)?;
     let parts = new Parts(HashMap::new(), Vec::new());

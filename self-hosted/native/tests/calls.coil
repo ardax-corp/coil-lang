@@ -241,6 +241,7 @@ fn object() -> Result<Vec<byte>, string> {
         put_stubs(m)?;
     }
     let l = linked(PROGRAM)?;
+    l.libraries = ["our"];
     let o = Outside::of(l, m.machine);
     assert!(o.looks_up && !o.calls_back);
     let sized: Vec<int> = [5, 6, 7, 8, 9, 10, BOOL, 5, 10];
@@ -305,7 +306,7 @@ fn object() -> Result<Vec<byte>, string> {
     let _ = put(m.graph("t_callback", entry_graph(types, "coil_native_callback", 9, 9)?))?;
     // `fn(int) -> int`, for the one function of that kind that is a value.
     o.open = [7];
-    let tables = put_ffi_tables(m, l, o, ["libour.so"])?;
+    let tables = put_ffi_tables(m, l, o)?;
     assert!(tables.structs && tables.linked == 2 && tables.thunks == 1);
     put_exports(m, l)?;
     return m.finish();

@@ -48,7 +48,56 @@ fn grants() -> Vec<Flag> {
             "",
             "STEM",
             "",
-            "Allow `extern \"STEM\"` blocks and `dload` of STEM (repeatable)",
+            "Allow `extern \"STEM\"` blocks and `dload` of STEM (repeatable). A run also needs `--dload-pin` or `--dload-trusted`",
+        )
+            .repeated(),
+    ];
+}
+
+fn ffi_native() -> Flag {
+    return valued(
+        "ffi-native",
+        "",
+        "SPEC",
+        "",
+        "A library that comes with the program, which looks for it in its own folder and in `lib` there (repeatable): name=STEM,version=V,path=DIR[,package=P][,requires=a;b][,requires-hint=TEXT]",
+    )
+        .repeated();
+}
+
+/// Where the C libraries of a program are.
+fn libraries() -> Vec<Flag> {
+    return [
+        valued(
+            "link",
+            "",
+            "FILE",
+            "file",
+            "An object or a library with the C functions that the program calls (repeatable)",
+        )
+            .repeated(),
+        valued(
+            "ffi-search-path",
+            "",
+            "DIR",
+            "dir",
+            "A folder to look in for the library of an `extern` block, after that of the program (repeatable)",
+        )
+            .repeated(),
+        valued(
+            "dload-pin",
+            "",
+            "STEM=SHA256",
+            "",
+            "The file of the library STEM must have this SHA-256 (repeatable)",
+        )
+            .repeated(),
+        valued(
+            "dload-trusted",
+            "",
+            "STEM",
+            "",
+            "Take the library STEM without a look at its hash (repeatable)",
         )
             .repeated(),
     ];
@@ -202,14 +251,6 @@ fn making() -> Vec<Flag> {
             "",
             "Memory strategy the program is compiled for: rc (reference counts and the cycle collector, default), arena (an arena per heap; only resource objects are counted), gc (a tracing collector; only resource objects are counted) or none (nothing is counted or freed; experimental), or a registered name or qualified strategy type",
         ),
-        valued(
-            "link",
-            "",
-            "FILE",
-            "file",
-            "An object or a library with the C functions that the program calls (repeatable)",
-        )
-            .repeated(),
         valued("jobs", "j", "N", "", "Make code on N threads (default: one for each CPU)"),
         valued("cache", "", "DIR", "dir", "Keep the code of functions in DIR for the next time"),
         switch(
@@ -232,6 +273,9 @@ fn making() -> Vec<Flag> {
         out.push(f);
     }
     for f in grants() {
+        out.push(f);
+    }
+    for f in libraries() {
         out.push(f);
     }
     for f in while_compiling() {
@@ -417,6 +461,23 @@ fn package_command() -> Command {
                 "",
                 "The machine to make it for, or `host` (default). The C compiler that CC names links it, or else the usual one for that machine",
             ),
+            ffi_native(),
+            valued(
+                "link-static",
+                "",
+                "[STEM=]PATH",
+                "file",
+                "Make a static library part of the program, for the `extern` block that names STEM (repeatable). Without `STEM=` it is the name of the file (`libsum.a` is `sum`)",
+            )
+                .repeated(),
+            valued(
+                "link-arg",
+                "",
+                "ARG",
+                "",
+                "What the linker gets behind the libraries (repeatable; such as `-lm` for what a static library needs)",
+            )
+                .repeated(),
             valued(
                 "strip-symbols",
                 "",
@@ -465,6 +526,23 @@ fn dissect_command() -> Command {
         ],
     );
     return entry(c, "The `.coil` file");
+}
+
+fn natives_command() -> Command {
+    let dump = Command::new(
+        "dump",
+        "Print the library of each `--ffi-native`, or those that an executable comes with",
+    );
+    dump.flags = [
+        ffi_native(),
+        switch("tsv", "", "A line for each, for who downloads them, and not JSON"),
+    ];
+    dump.words = [
+        new Word("EXE", "file", "An executable of `coil package --ffi-native`", false, false),
+    ];
+    let c = Command::new("natives", "The C libraries that come with a program");
+    c.commands = [dump];
+    return c;
 }
 
 fn completions_command() -> Command {
@@ -523,6 +601,7 @@ fn coil() -> Command {
         package_command(),
         debug_command(),
         dissect_command(),
+        natives_command(),
         completions_command(),
         Command::new(
             "builtin-docs",

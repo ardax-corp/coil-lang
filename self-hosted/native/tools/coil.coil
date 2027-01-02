@@ -49,8 +49,10 @@ use native::driver::linker;
 use native::driver::with_folders;
 use native::jit::loaded;
 use native::jit::open_libraries;
+use native::libraries::Libraries;
 use native::jit::page_size;
 use native::machine::Machine;
+use native::natives::natives_told;
 use native::mutate::mutate;
 use native::mutate::options_of;
 use native::runtimes::Runtimes;
@@ -91,6 +93,16 @@ fn run(Vec<string> given) -> Result<unit, string> {
     }
     if parsed.path.len() > 0 && parsed.path[0] == "builtin-docs" {
         let _ = println(builtin_docs(with_folders(Vec::new(), own))?);
+        return Result::Ok(());
+    }
+    if parsed.path.len() > 1 && parsed.path[0] == "natives" {
+        let path = if parsed.words.len() > 0 {
+            parsed.words[0]
+        } else {
+            ""
+        };
+        let all = (Libraries::of(parsed.flag_words(root))?).natives;
+        let _ = print(natives_told(path, all, parsed.has("tsv"))?);
         return Result::Ok(());
     }
     let what = asked(root, parsed)?;
@@ -158,6 +170,7 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
         here,
         var("CC").unwrap_or(""),
     )?;
+    let from = Libraries::of(argv)?;
     if what.test {
         // Each file has flags of its own in its header.
         argv.push("--file-flags");
@@ -165,10 +178,10 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
         // It makes several files at a time, each in a process of its own.
         let runtimes = Runtimes::asked(argv, machine)?;
         runtimes.threads = 1;
-        let suite = Suite::of(argv, what.paths, what.linked, Builder::of(argv), runtimes)?;
+        let suite = Suite::of(argv, what.paths, from, Builder::of(argv), runtimes)?;
         if what.mutate {
             let how = options_of(argv)?;
-            let counting = Suite::of(argv, what.paths, what.linked, Builder::of(argv), runtimes)?;
+            let counting = Suite::of(argv, what.paths, from, Builder::of(argv), runtimes)?;
             counting.count_lines();
             counting.seconds = 0;
             let right = match mutate(suite, counting, how) {
@@ -195,7 +208,7 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
     let l = compiled(make, what.file)?;
     let runtimes = Runtimes::asked(argv, machine)?;
     if what.run {
-        open_libraries(what.linked)?;
+        open_libraries(from.to_open(l, what.file)?)?;
         let program = loaded(runtimes.image(l, make.faster, page_size())?)?;
         let words: Vec<string> = [what.file];
         for a in what.args {
@@ -207,6 +220,7 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
             1
         });
     }
+    let more = from.to_link(l, machine.facts.os, machine.facts.arch)?;
     let code = runtimes.object(l, make.faster)?;
     if machine.is_windows() && !what.out.ends_with(".exe") {
         what.out = what.out + ".exe";
@@ -216,7 +230,7 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
         raise "cannot write " + object;
     }
     let line: Vec<string> = ["-o", what.out, object];
-    for x in what.linked {
+    for x in more {
         line.push(x);
     }
     for x in libraries {

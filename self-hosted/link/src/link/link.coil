@@ -90,6 +90,11 @@ class Linked {
     pub warnings: string,
     /// Whether the program is to have no names, files and lines for a backtrace.
     pub bare: bool,
+    /// The names of the libraries whose functions are there, but for those of the system. Who
+    /// makes the program finds them (`native::libraries`).
+    pub libraries: Vec<string>,
+    /// What the executable says of those that come with it (`native::natives`), or "".
+    pub natives: string,
 }
 
 /// What runs before `main`: it tells the runtime of the classes, and makes the
@@ -438,6 +443,8 @@ impl Linker {
                 [],
                 "",
                 false,
+                [],
+                "",
             ),
         );
     }

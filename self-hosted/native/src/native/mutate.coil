@@ -588,7 +588,7 @@ fn tried(Suite suite, Source source, Plan plan, int seconds, string at) -> Verdi
                 return new Verdict(UNVIABLE, "");
             },
         };
-        let program = match suite.ready(l) {
+        let program = match suite.ready(l, file) {
             Result::Ok(program) => program,
             Result::Err(_) => {
                 return new Verdict(UNVIABLE, "");

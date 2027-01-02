@@ -9,6 +9,7 @@ use command::spec::read_spec;
 use command::tools::run_tool;
 use command::tools::with_tools;
 use io::file::read_text;
+use io::sync::eprintln;
 use io::sync::print;
 use io::sync::println;
 use io::sync::read_to_end;
@@ -48,6 +49,11 @@ fn answer(Command root, Parsed p, string own, string version) -> Result<Option<i
     let c = root.at(p.path).unwrap_or(root);
     if c.forwards {
         return Result::Ok(Option::Some(run_tool(c.name, p.rest, own)?));
+    }
+    if c.commands.len() > 0 && p.path.len() > 0 {
+        // It is only there for those in it.
+        let _ = eprintln(help(root, p.path).trim_end());
+        return Result::Ok(Option::Some(2));
     }
     if c.name != "completions" {
         return Result::Ok(Option::None);

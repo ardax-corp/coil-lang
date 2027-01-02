@@ -53,6 +53,7 @@ use native::order::Numbers;
 use native::order::hex;
 use native::order::number_of;
 use native::order::seed_in;
+use native::libraries::Libraries;
 use native::runtimes::Runtimes;
 use string::{format, from_bytes, slice_bytes, to_bytes};
 use syntax::report::{Form, quoted};
@@ -67,7 +68,7 @@ const FAILED: string = "\x01coil-test-err:";
 class Suite {
     pub make: Builder,
     pub runtimes: Runtimes,
-    pub libraries: Vec<string>,
+    pub libraries: Libraries,
     /// The files and folders that were named.
     pub paths: Vec<string>,
     pub jobs: int,
@@ -437,7 +438,7 @@ impl Suite {
     pub static fn of(
         Vec<string> argv,
         Vec<string> paths,
-        Vec<string> libraries,
+        Libraries libraries,
         Builder make,
         Runtimes runtimes,
     ) -> Result<Suite, string> {
@@ -681,8 +682,9 @@ impl Suite {
         return out;
     }
 
-    /// The program in memory.
-    pub fn ready(Linked l) -> Result<Loaded, string> {
+    /// The program of `file` in memory.
+    pub fn ready(Linked l, string file) -> Result<Loaded, string> {
+        open_libraries(self.libraries.to_open(l, file)?)?;
         return loaded(self.runtimes.image(l, self.make.faster, page_size())?);
     }
 
@@ -713,7 +715,7 @@ impl Suite {
         if used && l.titles.len() == 0 {
             return out;
         }
-        let program = match self.ready(l) {
+        let program = match self.ready(l, file) {
             Result::Ok(program) => program,
             Result::Err(why) => {
                 return as_a_whole(false, why, "");
@@ -850,7 +852,7 @@ impl Suite {
                 if l.main.is_none() {
                     return no("example has no `main` to run", "");
                 }
-                self.ready(l)
+                self.ready(l, file)
             },
             Result::Err(said) => {
                 return if e.mode == Mode::CompileFail {
@@ -888,7 +890,6 @@ impl Suite {
     /// Runs all and tells of each file.
     pub fn all() -> Result<Report, string> {
         let files = self.files()?;
-        open_libraries(self.libraries)?;
         self.make.prepare()?;
         let report = new Report(self, 0, 0, 0, 0, 0, [], Coverage::new(Project::here()));
         report.begin(files.len());

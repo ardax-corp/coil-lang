@@ -42,7 +42,6 @@ test("package takes a file, flags and the name of the program") {
     let p = from(["package", "--root", "src", "-A", "dir/a.coil", "--link", "b.o"])?;
     assert!(p.file == "dir/a.coil");
     assert!(p.out == "a");
-    assert!(p.linked.len() == 1);
     assert!(p.flags.join(" ") == "--root src --allow-all --link b.o --contracts requires --opt");
     let q = from(["package", "a.coil", "-o", "x"])?;
     assert!(q.out == "x");

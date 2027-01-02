@@ -1,0 +1,363 @@
+// The C libraries of a program: the files that its `extern` blocks get their functions from,
+// for one that runs from memory and for one that a linker makes.
+use compiler::grants::{is_system, stem};
+use collections::map::HashMap;
+use collections::vec::VecEq;
+use env::cwd;
+use io::file::read_bytes;
+use io::fs::is_file;
+use link::link::Linked;
+use mir::inst::Op;
+use native::natives::{Native, Natives, file_name, halves, joined, native_of, sum_of_bytes};
+use text::{Joined, Searchable, Text};
+
+fn folder_of(string path) -> string {
+    let parts = path.split("/");
+    let _ = parts.pop();
+    return if parts.len() == 0 {
+        "."
+    } else if parts.len() == 1 && parts[0] == "" {
+        "/"
+    } else {
+        parts.join("/")
+    };
+}
+
+/// The name of the library in the file `path`: `sum` for `a/libsum.a` and `b/libsum.so.2`.
+fn name_of(string path) -> string {
+    let parts = path.split("/");
+    let file = parts[parts.len() - 1];
+    for end in [".a", ".lib"] {
+        if file.ends_with(end) {
+            file = file.slice(0, file.len() - end.len()).unwrap_or(file);
+        }
+    }
+    return stem(file);
+}
+
+/// The SHA-256 of the file at `path`, or "" for one that cannot be read.
+fn sum_of(string path) -> string {
+    return match read_bytes(path) {
+        Result::Ok(bytes) => sum_of_bytes(bytes),
+        Result::Err(_) => "",
+    };
+}
+
+/// A library that a program names, but for those of the system.
+class Wanted {
+    /// How its first block names it.
+    pub library: string,
+    pub name: string,
+    /// Whether the program calls a function of it. Another one may be asked for by its name
+    /// while the program runs.
+    pub called: bool,
+}
+
+/// The libraries of the program `l`.
+fn wanted(Linked l) -> Vec<Wanted> {
+    let called: HashMap<string, bool> = HashMap::new();
+    let asks = false;
+    for b in l.section.bodies {
+        for block in b.func.blocks {
+            for x in block.insts {
+                match x.op {
+                    Op::ExternCall { sig, args: _ } => {
+                        called.insert(sig.symbol, true);
+                    },
+                    Op::Ffi { op: _, operand: _, args: _ } => {
+                        asks = true;
+                    },
+                    default => {},
+                }
+            }
+        }
+    }
+    let out: Vec<Wanted> = [];
+    for x in l.externs.all {
+        // What the program only has by a pointer is where the pointer says.
+        if x.pointer != "" || is_system(x.library) {
+            continue;
+        }
+        let is_called = called.contains(x.symbol);
+        if !is_called && !asks {
+            continue;
+        }
+        let name = stem(x.library);
+        let known = false;
+        for i in 0..out.len() {
+            if out[i].name == name {
+                known = true;
+                out[i].called = out[i].called || is_called;
+            }
+        }
+        if !known {
+            out.push(new Wanted(x.library, name, is_called));
+        }
+    }
+    return out;
+}
+
+/// From where the libraries of programs come, as the flags of a command say.
+class Libraries {
+    /// The objects and libraries that any program is linked with (`--link`).
+    files: Vec<string>,
+    /// The folders to look in (`--ffi-search-path`).
+    folders: Vec<string>,
+    /// What the file of a library has to have for a sum (`--dload-pin`), and those that need
+    /// none (`--dload-trusted`).
+    pins: Vec<(string, string)>,
+    trusted: Vec<string>,
+    pub natives: Vec<Native>,
+    /// The name and the file of those that become part of the program (`--link-static`).
+    parts: Vec<(string, string)>,
+    /// What the linker gets at the end (`--link-arg`).
+    more: Vec<string>,
+}
+
+impl Libraries {
+    pub static fn of(Vec<string> argv) -> Result<Libraries, string> {
+        let out = new Libraries([], [], [], [], [], [], []);
+        for i in 0..argv.len() - 1 {
+            let flag = argv[i];
+            let value = argv[i + 1];
+            if flag == "--link" {
+                out.files.push(value);
+            } else if flag == "--ffi-search-path" {
+                out.folders.push(value);
+            } else if flag == "--dload-trusted" {
+                out.trusted.push(value);
+            } else if flag == "--link-arg" {
+                out.more.push(value);
+            } else if flag == "--ffi-native" {
+                out.natives.push(native_of(value)?);
+            } else if flag == "--dload-pin" {
+                let (name, sum) = halves(value).unwrap_or(("", ""));
+                if name == "" || sum.len() != 64 {
+                    raise "error: invalid value '" + value + "' for '--dload-pin <STEM=SHA256>': expected STEM=SHA256 with 64 hex digits";
+                }
+                out.pins.push((name, sum.to_lower()));
+            } else if flag == "--link-static" {
+                let (name, path) = halves(value).unwrap_or(("/", ""));
+                // A folder may have a `=` in its name.
+                out
+                    .parts
+                    .push(
+                        if name.contains("/") {
+                            (name_of(value), value)
+                        } else {
+                            (name, path)
+                        },
+                    );
+            }
+        }
+        return Result::Ok(out);
+    }
+
+    /// Whether `--link` names the file of the library `name`.
+    fn is_linked(string name) -> bool {
+        for f in self.files {
+            if name_of(f) == name {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn pins_of(string name) -> Vec<string> {
+        let out: Vec<string> = [];
+        for (of, sum) in self.pins {
+            if of == name {
+                out.push(sum);
+            }
+        }
+        return out;
+    }
+
+    /// The files that `library`, as a block names it, may be in, for a program in `folder`.
+    fn places(string library, string folder) -> Vec<string> {
+        if library.starts_with("/") {
+            return [library];
+        }
+        let names: Vec<string> = [library];
+        if !library.contains("/") {
+            let plain = stem(library);
+            for n in [plain, file_name(plain, target::os()), plain + ".so"] {
+                if !names.contains(n) {
+                    names.push(n);
+                }
+            }
+        }
+        let folders: Vec<string> = [folder];
+        for f in self.folders {
+            folders.push(f);
+        }
+        folders.push(cwd().unwrap_or("."));
+        let out: Vec<string> = [];
+        for n in names {
+            for f in folders {
+                let at = joined(f, n);
+                if !out.contains(at) {
+                    out.push(at);
+                }
+            }
+        }
+        return out;
+    }
+
+    /// The file to open for `library`, with its name alone where the system looks for it.
+    fn found(string library, string folder) -> Result<string, string> {
+        let name = stem(library);
+        let who = "FFI library `" + library + "` ";
+        let pins = self.pins_of(name);
+        let trusted = self.trusted.contains(name);
+        if !trusted && pins.len() == 0 {
+            raise who + "(stem `" + name +
+                  "`) denied: stem has no `--dload-pin` and no `--dload-trusted`";
+        }
+        let other = false;
+        let places = self.places(library, folder);
+        for at in places {
+            if !is_file(at).unwrap_or(false) {
+                continue;
+            }
+            if trusted || pins.contains(sum_of(at)) {
+                // A name without a folder is one for the system to find.
+                return Result::Ok(
+                    if at.contains("/") {
+                        at
+                    } else {
+                        "./" + at
+                    },
+                );
+            }
+            other = true;
+        }
+        if other {
+            raise who + "(stem `" + name +
+                  "`) denied: shared library does not match a pinned sha256 for this stem";
+        }
+        if trusted && !library.contains("/") {
+            return Result::Ok(
+                if library.contains(".") {
+                    library
+                } else {
+                    file_name(name, target::os())
+                },
+            );
+        }
+        raise who + "not found (tried: " + places.join(", ") + ")";
+    }
+
+    /// What to open before the program `l` of the file `file` runs in this process.
+    pub fn to_open(Linked l, string file) -> Result<Vec<string>, string> {
+        let out = self.files;
+        for w in wanted(l) {
+            if !self.is_linked(w.name) {
+                match self.found(w.library, folder_of(file)) {
+                    Result::Ok(at) => {
+                        out.push(at);
+                    },
+                    Result::Err(why) => {
+                        if w.called {
+                            raise why;
+                        }
+                        continue;
+                    },
+                }
+            }
+            l.libraries.push(w.name);
+        }
+        return Result::Ok(out);
+    }
+
+    /// What the linker for `os` gets besides the object of `l`. The program looks for the
+    /// libraries that are not part of it in its own folder and in `lib` there.
+    pub fn to_link(Linked l, string os, string arch) -> Result<Vec<string>, string> {
+        let out = self.files;
+        let with: Vec<Native> = [];
+        for w in wanted(l) {
+            let name = w.name;
+            let inside = self.static_of(name);
+            if inside != "" {
+                if !is_file(inside).unwrap_or(false) {
+                    raise "--link-static `" + name + "`: no file `" + inside + "`";
+                }
+                out.push(inside);
+                l.libraries.push(name);
+                continue;
+            }
+            if self.is_linked(name) {
+                l.libraries.push(name);
+                continue;
+            }
+            match self.native(name) {
+                Option::Some(native) => {
+                    let file = file_name(name, os);
+                    let at = joined(native.path, file);
+                    if !is_file(at).unwrap_or(false) {
+                        raise "--ffi-native `" + name + "`: expected library at `" + at + "`";
+                    }
+                    let pins = self.pins_of(name);
+                    let sum = if pins.len() > 0 {
+                        sum_of(at)
+                    } else {
+                        ""
+                    };
+                    if pins.len() > 0 && !pins.contains(sum) {
+                        raise "`" + at + "`: its sha256 is " + sum + ", but `" + name +
+                              "` is pinned to " + pins[0] +
+                              "; the library changed since it was locked";
+                    }
+                    if os == "windows" || os == "macos" {
+                        out.push(at);
+                    } else {
+                        out.push("-L" + native.path);
+                        out.push("-l:" + file);
+                    }
+                    with.push(native);
+                    l.libraries.push(name);
+                },
+                Option::None => {
+                    // Any of the files may have its functions, which the linker knows.
+                    if self.files.len() > 0 || !w.called {
+                        continue;
+                    }
+                    raise "FFI library `" + w.library + "` is loaded but has no `--ffi-native name=" +
+                          name + ",…`; pass one with name/version/path, or `--link-static " + name +
+                          "=FILE` (system libs like `c` need no entry)";
+                },
+            }
+        }
+        if with.len() > 0 {
+            l.natives = (Natives::of(with, os, arch)?).packed();
+            if os == "macos" {
+                out.push("-Wl,-rpath,@executable_path");
+                out.push("-Wl,-rpath,@executable_path/lib");
+            } else if os != "windows" {
+                out.push("-Wl,-rpath,$ORIGIN:$ORIGIN/lib");
+            }
+        }
+        for x in self.more {
+            out.push(x);
+        }
+        return Result::Ok(out);
+    }
+
+    fn static_of(string name) -> string {
+        for (of, path) in self.parts {
+            if of == name {
+                return path;
+            }
+        }
+        return "";
+    }
+
+    fn native(string name) -> Option<Native> {
+        for n in self.natives {
+            if n.name == name {
+                return Option::Some(n);
+            }
+        }
+        return Option::None;
+    }
+}

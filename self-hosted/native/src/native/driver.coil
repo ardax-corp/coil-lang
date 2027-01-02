@@ -7,6 +7,7 @@ use command::parse::Parsed;
 use io::fs::is_dir;
 use collections::vec::VecEq;
 use compiler::packages::Packages;
+use native::libraries::Libraries;
 use text::{Joined, Searchable};
 
 /// `argv` with what is beside the program `own`, unless it names a `--prelude`: the folder
@@ -127,8 +128,6 @@ class Package {
     pub dissect: bool,
     pub file: string,
     pub out: string,
-    /// What `cc` gets besides the object: more objects and libraries.
-    pub linked: Vec<string>,
     /// What the program gets, for `run`.
     pub args: Vec<string>,
     /// The flags, each value behind its own.
@@ -156,11 +155,11 @@ fn asked(Command root, Parsed p) -> Result<Package, string> {
         name == "dissect",
         "",
         "",
-        p.all("link"),
         p.rest,
         settled(name, p, p.flag_words(root)),
     );
     let _ = Packages::of(out.flags)?;
+    let _ = Libraries::of(out.flags)?;
     if tests {
         return Result::Ok(out);
     }

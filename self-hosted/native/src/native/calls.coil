@@ -1214,13 +1214,8 @@ class FfiTables {
 }
 
 /// Puts what the calls of a program need into its object, behind the code of all its
-/// functions. `libraries` are the names of those it is linked with besides C's own.
-fn put_ffi_tables(
-    Module m,
-    Linked l,
-    Outside outside,
-    Vec<string> libraries,
-) -> Result<FfiTables, string> {
+/// functions.
+fn put_ffi_tables(Module m, Linked l, Outside outside) -> Result<FfiTables, string> {
     for stack in outside.ways {
         let _ = put(m.define(WAY + stack.show(), variadic_way(stack)))?;
     }
@@ -1249,7 +1244,7 @@ fn put_ffi_tables(
         put_structs(m, shapes)?;
     }
     let linked = if outside.looks_up {
-        put_linked(m, l.externs.all, libraries)?
+        put_linked(m, l.externs.all, l.libraries)?
     } else {
         0
     };
