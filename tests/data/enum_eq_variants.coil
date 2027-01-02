@@ -1,0 +1,49 @@
+// `==` on enums that mix unit variants and variants with fields.
+use tests::assert;
+
+enum Kind {
+    Whole,
+    Wide(int),
+    Pair(int, int),
+    Name(string),
+    Nested(Option<int>),
+}
+
+fn kinds(int n) -> Vec<Kind> {
+    return [
+        Kind::Whole,
+        Kind::Wide(n),
+        Kind::Wide(n + 1),
+        Kind::Pair(n, n + 1),
+        Kind::Pair(n + 1, n),
+        Kind::Name("k${n}"),
+        Kind::Nested(None),
+        Kind::Nested(Some(n)),
+    ];
+}
+
+test("every variant equals only itself") {
+    let left = kinds(3);
+    let right = kinds(3);
+    for i in 0..left.len() {
+        for j in 0..right.len() {
+            assert!((left[i] == right[j]) == (i == j));
+            assert!((left[i] != right[j]) == (i != j));
+        }
+    }
+}
+
+test("enum fields of arrays and records compare by variant") {
+    let a = kinds(1);
+    let b = kinds(1);
+    assert!(a == b);
+    b[0] = Kind::Wide(0);
+    assert!(a != b);
+    let some: Option<Kind> = Some(Kind::Whole);
+    let other: Option<Kind> = Some(Kind::Wide(0));
+    let none: Option<Kind> = None;
+    assert!(some == Some(Kind::Whole));
+    assert!(some != other);
+    assert!(some != none);
+    assert!(none == None);
+}
