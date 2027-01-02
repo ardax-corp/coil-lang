@@ -38,7 +38,7 @@ shared class Runtimes {
     pub threads: int,
     folder: string,
     /// Whether the objects have debug information, as `--strip-symbols none` asks.
-    debug: bool,
+    pub debug: bool,
     flags: Vec<string>,
     made: Vec<Section>,
 }

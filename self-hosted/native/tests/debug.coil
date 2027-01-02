@@ -257,8 +257,6 @@ test("an object with names of its own") {
         assert!(has(bytes, part));
     }
     assert!(!has(bytes, "coil_aot_0"));
-    let windows = Machine::asked(["--target", "x86_64-pc-windows-gnu"])?;
-    assert!(Module::debugged(windows, name).is_err());
 }
 
 test("each operation has the place of its statement") {

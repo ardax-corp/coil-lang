@@ -121,13 +121,7 @@ fn program_debugged(
     string home,
     string kept,
 ) -> Result<Vec<byte>, string> {
-    let cpu = match machine.spec.linux_abi() {
-        Option::Some(cpu) => cpu,
-        Option::None => {
-            raise "no debug information for " + machine.facts.os + " yet";
-        },
-    };
-    let debug = Debug::of(l, cpu, home);
+    let debug = Debug::of(l, machine.facts.arch, home);
     let m = Module::debugged(machine, fn (string symbol) use (debug) => debug.name(symbol))?;
     how.debug = true;
     how.folder = kept;

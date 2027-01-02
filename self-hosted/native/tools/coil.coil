@@ -181,11 +181,23 @@ fn run(Vec<string> argv) -> Result<unit, string> {
     for x in libraries {
         line.push(x);
     }
-    let status = exec(cc, line);
+    let told = runtimes.debug;
+    if told && machine.is_windows() {
+        // A file beside the program, with its name.
+        line.push("-Wl,--pdb=");
+    }
+    let tool = cc;
+    let status = exec(tool, line);
+    if told && machine.facts.os == "macos" && status.unwrap_or(1) == 0 {
+        // The linker leaves the debug information in the object. This puts it in a folder
+        // beside the program.
+        tool = "dsymutil";
+        status = exec(tool, [what.out]);
+    }
     let _ = remove_file(object);
     return match status {
         Result::Ok(0) => Result::Ok(()),
-        Result::Ok(n) => Result::Err("`" + cc + "` ended with " + n.show()),
-        Result::Err(_) => Result::Err("cannot run `" + cc + "`, which links the program"),
+        Result::Ok(n) => Result::Err("`" + tool + "` ended with " + n.show()),
+        Result::Err(_) => Result::Err("cannot run `" + tool + "`, which makes " + what.out),
     };
 }

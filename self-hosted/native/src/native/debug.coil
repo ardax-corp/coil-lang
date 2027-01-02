@@ -1,7 +1,6 @@
 // What a debugger is told of a program (`docs/internals/debug-info.md`): the name of each
 // function, the line and column each of its instructions is for, what was copied into it
 // from other functions, and where its locals are. Armature writes it as DWARF.
-use armature::builtins::Native;
 use armature::dwarf::InlineSite;
 use armature::dwarf::Line;
 use armature::dwarf::Location;
@@ -46,7 +45,7 @@ shared class Debug {
 
 impl Debug {
     /// For a program on `cpu`. The names of its files are from the folder `home`.
-    pub static fn of(Linked l, Native cpu, string home) -> Debug {
+    pub static fn of(Linked l, string cpu, string home) -> Debug {
         let files: Vec<string> = [];
         for f in l.files {
             files
@@ -63,11 +62,13 @@ impl Debug {
         for i in 0..l.locals.len() {
             locals.insert(l.locals[i].function, i);
         }
-        let (pointer, bias) = match cpu {
-            Native::SystemV64 => (6, 0),
-            Native::Aapcs64 => (29, 0),
+        let (pointer, bias) = if cpu == "x86_64" {
+            (6, 0)
+        } else if cpu == "aarch64" {
+            (29, 0)
+        } else {
             // It is where the stack was before the call.
-            Native::Lp64d => (8, 16),
+            (8, 16)
         };
         return new Debug(
             files,

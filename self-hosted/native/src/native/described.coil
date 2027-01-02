@@ -1,8 +1,9 @@
 // What a debugger other than `coil debug` is told of the types of locals: how the values lie
 // in memory, as `native::look` reads them, in Armature's words for it. An object shows as a
 // pointer to a record with its fields.
-use armature::dwarf::{Enumerator, Field, Scalar, Type, Variant};
+use armature::dwarf::{Enumerator, Field, Scalar, Type};
 use collections::map::HashMap;
+use collections::set::HashSet;
 use compiler::lower::slots_of;
 use compiler::lower::words_of;
 use compiler::types::Case;
@@ -27,14 +28,21 @@ const INSIDE: int = 24;
 
 const MOST_INSIDE: int = 4;
 
-/// What the field that says which case an enum is has as its name.
-const TAG: string = "case";
+/// What the field that says which case an enum is has as its name, and the one with what its
+/// cases have. These are a record and a union, also for an enum: of debuggers only gdb shows
+/// the variants that DWARF has for that, and CodeView has none. `case` is no name for it:
+/// debuggers read C++.
+const TAG: string = "is";
+
+const PARTS: string = "as";
 
 /// The types of a program.
 shared class Described {
     pub types: Vec<Type>,
     /// The number of each in `types`, by a text that says all of it.
     known: HashMap<string, int>,
+    /// The names of records and unions: CodeView has one of each name.
+    taken: HashSet<string>,
     /// What the types at hand name.
     enums: Vec<EnumDef>,
     classes: Vec<ClassDef>,
@@ -42,7 +50,7 @@ shared class Described {
 
 impl Described {
     pub static fn new() -> Described {
-        return new Described([], HashMap::new(), [], []);
+        return new Described([], HashMap::new(), HashSet::new(), [], []);
     }
 
     /// The types from here on name these enums and classes by number.
@@ -70,8 +78,24 @@ impl Described {
         let i = self.types.len();
         self.known.insert(text, i);
         self.types.push(Type::Pointer(Scalar::U64));
-        self.types[i] = make();
+        let of = make();
+        self.types[i] = match of {
+            Type::Record(name, size, fields) => Type::Record(self.free(name), size, fields),
+            Type::Union(name, size, fields) => Type::Union(self.free(name), size, fields),
+            default => of,
+        };
         return Scalar::Type(i);
+    }
+
+    /// `name`, or if a type has that, with a number: two modules can each have a `Shape`.
+    fn free(string name) -> string {
+        let out = name;
+        let n = 1;
+        while !self.taken.insert(out) {
+            n += 1;
+            out = name + "#" + n.show();
+        }
+        return out;
     }
 
     fn pointer(string text, fn() -> Type make) -> Scalar {
@@ -218,17 +242,50 @@ impl Described {
 
     /// An enum whose tag, a `word`, is `tag` bytes from its start, and its payload `inside`.
     fn tagged(string name, Ty t, int size, Scalar word, int tag, int inside) -> Type {
-        let out: Vec<Variant> = [];
-        let all = cases(t, self.enums).unwrap_or(Vec::new());
-        for k in 0..all.len() {
-            let c = all[k];
-            let fields = self.parts(c.payload, c.fields, inside);
-            if c.payload.len() > MOST_INSIDE {
-                fields = self.behind(name + "::" + c.name, fields);
+        let out: Vec<Field> = [];
+        let room = 0;
+        let whole = self.whole(t) + "::";
+        for c in cases(t, self.enums).unwrap_or(Vec::new()) {
+            let fields = self.parts(c.payload, c.fields, 0);
+            if fields.len() == 0 {
+                continue;
             }
-            out.push(new Variant(k, fields));
+            let title = name + "::" + c.name;
+            let n = c.payload.len();
+            let of = Type::Record(title, 8 * n, fields);
+            let kind = if n > MOST_INSIDE {
+                n = 1;
+                self.pointer(whole + c.name, fn () use (of) => of)
+            } else if n == 1 && c.fields.len() == 0 {
+                // `s.as.Circle` and not `s.as.Circle._0`.
+                fields[0].kind
+            } else {
+                self.made(whole + c.name, fn () use (of) => of)
+            };
+            if 8 * n > room {
+                room = 8 * n;
+            }
+            out.push(new Field(c.name, kind, 0));
         }
-        return Type::Tagged(name, size, new Field(TAG, self.names(t, word), tag), out);
+        let which = new Field(TAG, self.names(t, word), tag);
+        if out.len() == 0 {
+            return Type::Record(name, size, [which]);
+        }
+        let title = name + " " + PARTS;
+        let what = new Field(
+            PARTS,
+            self.made(whole, fn () use (title, room, out) => Type::Union(title, room, out)),
+            inside,
+        );
+        return Type::Record(
+            name,
+            size,
+            if inside < tag {
+                [what, which]
+            } else {
+                [which, what]
+            },
+        );
     }
 
     /// The parts of a payload, one word each.
@@ -250,6 +307,10 @@ impl Described {
 
     /// The object of `n` words with these fields.
     fn inside(string name, Vec<Field> fields, int n) -> Type {
+        if fields.len() == 0 {
+            // GNU ld takes no CodeView for a record without any. This is in each object.
+            fields.push(new Field("kind", Scalar::U8, 0));
+        }
         return Type::Record(
             name,
             INSIDE + 8 * MOST_INSIDE,
@@ -429,21 +490,52 @@ impl Described {
     fn text() -> Type {
         let bytes = self.made("bytes", fn () => Type::Array(Scalar::U8, 30));
         let far = self.made("*byte", fn () => Type::Pointer(Scalar::U8));
-        return Type::Tagged(
+        let how = self.made(
+            "string case",
+            fn () => Type::Enumeration(
+                "string case",
+                Scalar::U8,
+                [
+                    new Enumerator("Inside", 0),
+                    new Enumerator("Elsewhere", 1),
+                    new Enumerator("Part", 2),
+                ],
+            ),
+        );
+        let one = Type::Record(
+            "string::Inside",
+            31,
+            [new Field("len", Scalar::U8, 0), new Field("text", bytes, 1)],
+        );
+        let two = Type::Record(
+            "string::Elsewhere",
+            31,
+            [new Field("text", far, 7), new Field("len", Scalar::I64, 23)],
+        );
+        let three = Type::Record(
+            "string::Part",
+            31,
+            [
+                new Field("of", far, 7),
+                new Field("start", Scalar::I64, 15),
+                new Field("len", Scalar::U32, 23),
+            ],
+        );
+        let parts = Type::Union(
+            "string " + PARTS,
+            31,
+            [
+                new Field("Inside", self.made("string::Inside", fn () use (one) => one), 0),
+                new Field("Elsewhere", self.made("string::Elsewhere", fn () use (two) => two), 0),
+                new Field("Part", self.made("string::Part", fn () use (three) => three), 0),
+            ],
+        );
+        return Type::Record(
             "string",
             40,
-            new Field("how", Scalar::U8, 8),
             [
-                new Variant(0, [new Field("len", Scalar::U8, 9), new Field("text", bytes, 10)]),
-                new Variant(1, [new Field("text", far, 16), new Field("len", Scalar::I64, 32)]),
-                new Variant(
-                    2,
-                    [
-                        new Field("of", far, 16),
-                        new Field("start", Scalar::I64, 24),
-                        new Field("len", Scalar::U32, 32),
-                    ],
-                ),
+                new Field(TAG, how, 8),
+                new Field(PARTS, self.made("string::", fn () use (parts) => parts), 9),
             ],
         );
     }

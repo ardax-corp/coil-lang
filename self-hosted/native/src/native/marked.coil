@@ -3,29 +3,50 @@
 //
 // `armature::inline_debug` is for this, but takes only functions with one number as their
 // result and no calls that give two, and none with lanes. So this goes one step further
-// down: it does what `armature::elf_unwind` does for a function with frame rules, with
-// markers that make no instruction.
+// down: it does what `armature::elf_unwind`, `armature::darwin_frames` and `armature::win64`
+// do for a function with frame rules, with markers that make no instruction.
 use armature::Code;
+use armature::a64::full_range as arm_range;
+use armature::a64::machine as arm_machine;
+use armature::cfi::Trace;
 use armature::compile_sites::Isolated;
 use armature::compiled::Body;
-use armature::compiled::Platform;
 use armature::compiled::Unwind;
+use armature::darwin::scalar_target as apple_floats;
+use armature::darwin_frames::enter;
+use armature::darwin_frames::leave;
 use armature::elf_unwind::Profile;
 use armature::elf_unwind::prepare_frame;
 use armature::elf_unwind::rv_profile;
 use armature::elf_unwind::scalar;
 use armature::elf_unwind::with_profile;
+use armature::fp::FloatTarget;
 use armature::fp::Markers;
 use armature::fp::SOURCE_ONLY;
+use armature::fp::SaveMap;
 use armature::graph::Graph;
 use armature::graph::verify_graph;
 use armature::ir::Error;
+use armature::ir::Node;
+use armature::ir::Width;
+use armature::machine::Machine;
 use armature::rv64::Rv64;
 use armature::scalar_graph::GraphMarkers;
 use armature::scalar_graph::emit_mapped_mode;
 use armature::scalar_graph::legalize_classified;
 use armature::signatures::Signatures;
+use armature::targets::PlatformAbi;
 use armature::targets::TargetSpec;
+use armature::vector_packed::Packing;
+use armature::vector_packed::win_inline;
+use armature::wide_args::PairRule;
+use armature::win64::scalar_target as windows_floats;
+use armature::win64::target as windows;
+use armature::win64_record::lower_pairs;
+use armature::x64::float_target;
+use armature::x64::full_range as intel_range;
+use armature::x64::machine as intel_machine;
+use armature::x64::win_full_range;
 use native::places::{matched, fitted};
 
 /// The code of a function.
@@ -44,27 +65,117 @@ shared class Seen {
     pub slot: int,
 }
 
+/// How a system wants a function.
+class How {
+    pub machine: Machine,
+    pub scalar: FloatTarget,
+    pub saves: Option<SaveMap>,
+    pub unshared: fn(Code, Machine, Vec<Node>, Vec<Width>, Vec<int>, Vec<int>, int, int, int) -> unit,
+    pub pairs: Option<PairRule>,
+    pub packing: Packing,
+    /// How to unwind it, once it is made.
+    pub unwind: fn() -> Unwind,
+}
+
+fn how_for(TargetSpec spec) -> Result<How, Error> {
+    if let Option::Some(cpu) = spec.linux_abi() {
+        let (_, frames, p) = if spec.riscv_v {
+            rv_profile(Rv64::with_v())
+        } else {
+            with_profile(cpu)
+        };
+        let (m, saves) = prepare_frame(p, p.machine());
+        return Result::Ok(
+            new How(
+                m,
+                scalar(p, m),
+                Option::Some(saves),
+                p.unshared,
+                Option::Some(p.pairs),
+                p.packing,
+                fn () use (frames) => Unwind::Dwarf(frames.relocation, frames.trace.rules.finish()),
+            ),
+        );
+    }
+    if spec.abi == PlatformAbi::WindowsX64 {
+        let m = windows();
+        return Result::Ok(
+            new How(
+                m,
+                windows_floats(m),
+                Option::None,
+                win_full_range,
+                Option::None,
+                Packing::Custom(win_inline),
+                fn () => Unwind::Win64,
+            ),
+        );
+    }
+    let arm = spec.abi == PlatformAbi::AppleArm64;
+    if !arm && spec.abi != PlatformAbi::MacX86_64 {
+        raise Error::Unsupported("debug information for this system");
+    }
+    let m = if arm {
+        arm_machine()
+    } else {
+        intel_machine()
+    };
+    m.abi.entry_bytes = 16;
+    m.abi.link = -1;
+    let trace = new Trace(Code::reserve(0), 0);
+    let ret = m.ret;
+    m.ret = fn (Code code) use (trace, arm, ret) => leave(trace, arm, code, ret);
+    let t = if arm {
+        apple_floats(m)
+    } else {
+        float_target(m)
+    };
+    t.abi.setup = Option::Some(fn (Code code) use (trace, arm) => enter(trace, arm, code));
+    return Result::Ok(
+        new How(
+            m,
+            t,
+            Option::None,
+            if arm {
+                arm_range
+            } else {
+                intel_range
+            },
+            Option::Some(
+                if arm {
+                    PairRule::Whole
+                } else {
+                    PairRule::Consecutive
+                },
+            ),
+            if arm {
+                Packing::Neon
+            } else {
+                Packing::Sse2
+            },
+            fn () use (trace) => Unwind::CompactCfi(trace.rules.finish()),
+        ),
+    );
+}
+
 /// The code of `input`, whose operations and ends are at the places `rows`.
 fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked, Error> {
-    let cpu = match spec.linux_abi() {
-        Option::Some(cpu) => cpu,
-        Option::None => {
-            raise Error::Unsupported("debug information for this system");
-        },
-    };
     let g = input.graph;
     let empty = Signatures::new();
     let calls = Signatures::new();
     for b in g.blocks {
         let _ = empty.calls(calls, b.params, b.nodes)?;
     }
-    let (_, frames, p) = if spec.riscv_v {
-        rv_profile(Rv64::with_v())
-    } else {
-        with_profile(cpu)
-    };
-    let (m, saves) = prepare_frame(p, p.machine());
-    let t = scalar(p, m);
+    let how = how_for(spec)?;
+    let m = how.machine;
+    let t = how.scalar;
+    let made = g;
+    if spec.abi == PlatformAbi::WindowsX64 {
+        if let Option::Some(adapted) = lower_pairs(g)? {
+            made = adapted;
+            rows = matched(g, made, rows, false);
+        }
+    }
     let seen = new Seen(-1, -1);
     let frame = m.frame;
     m.frame = fn (Code code, int bytes, bool enter) use (seen, frame) {
@@ -81,14 +192,14 @@ fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked,
         address(code, to, offset);
     };
     let (low, types, changed) = legalize_classified(
-        g,
-        verify_graph(g)?,
+        made,
+        verify_graph(made)?,
         t,
-        Option::Some(p.pairs),
-        p.packing,
+        how.pairs,
+        how.packing,
     )?;
     if changed {
-        rows = matched(g, low, rows, false);
+        rows = matched(made, low, rows, false);
     }
     rows = fitted(low, rows);
     let blocks: Vec<Option<Markers>> = Vec::with_capacity(low.blocks.len());
@@ -101,8 +212,8 @@ fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked,
         t,
         low,
         types,
-        Option::Some(saves),
-        Option::Some(p.unshared),
+        how.saves,
+        Option::Some(how.unshared),
         Option::Some(new GraphMarkers(blocks, [])),
         offsets,
         false,
@@ -134,8 +245,8 @@ fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked,
     return Result::Ok(
         new Marked(
             new Body(
-                Platform::Linux(cpu, spec.riscv_v),
-                Unwind::Dwarf(frames.relocation, frames.trace.rules.finish()),
+                spec.platform(),
+                how.unwind(),
                 code,
                 g.blocks[0].params,
                 g.result,
