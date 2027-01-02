@@ -1,0 +1,223 @@
+// The mistakes in a program for who reads them: a person at a terminal, or a tool. `--log-json`
+// gives a tool SARIF 2.1.0, one object for all of them, and `--log-lsp` a line for each, which
+// is a `Diagnostic` of the Language Server Protocol with the file as its `uri`.
+use string::{format, from_bytes, to_bytes};
+use syntax::diagnostic::{Diagnostic, LineMap, Severity, render};
+use text::{Joined, Text};
+
+enum Form {
+    Pretty,
+    Sarif,
+    Lsp,
+}
+
+/// A file and the mistakes in it, which may be none.
+class Report {
+    pub file: string,
+    pub source: string,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// `all` as `form` has them. In the order of `all`, and "" for nothing but where a tool is told
+/// that there is nothing.
+fn told(Form form, Vec<Report> all) -> string {
+    return match form {
+        Form::Pretty => {
+            let out = "";
+            for r in all {
+                out += render(r.diagnostics, r.source, r.file, 0);
+            }
+            out
+        },
+        Form::Sarif => sarif(all),
+        Form::Lsp => lsp(all),
+    };
+}
+
+/// A mistake that is at no place in a file, with its `code` or "".
+fn message_told(Form form, string code, string message) -> string {
+    let d = Diagnostic::error(code, message, 0, 0);
+    return match form {
+        Form::Pretty => message,
+        Form::Sarif => run_of(Vec::new(), [sarif_one(d, Option::None)]),
+        Form::Lsp => lsp_one(d, Option::None),
+    };
+}
+
+/// `text` as JSON has it.
+fn quoted(string text) -> string {
+    let out: Vec<byte> = to_bytes("\"");
+    for b in to_bytes(text) {
+        let c = b as int;
+        if c == 34 || c == 92 {
+            out.push(92 as byte);
+            out.push(b);
+        } else if c == 10 {
+            out.push(92 as byte);
+            out.push(110 as byte);
+        } else if c < 32 {
+            for x in to_bytes("\\u00") {
+                out.push(x);
+            }
+            let digits = to_bytes("0123456789abcdef");
+            out.push(digits[c >> 4]);
+            out.push(digits[c & 15]);
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(34 as byte);
+    return from_bytes(out).unwrap_or("\"\"");
+}
+
+/// The places that explain `d`, with what to say there: its own first.
+fn places(Diagnostic d) -> Vec<(int, int, string)> {
+    let out: Vec<(int, int, string)> = [];
+    if d.label != "" {
+        out.push((d.start, d.end, d.label));
+    }
+    for l in d.related {
+        out.push((l.start, l.end, l.message));
+    }
+    return out;
+}
+
+fn sarif(Vec<Report> all) -> string {
+    let files: Vec<string> = [];
+    let out: Vec<string> = [];
+    for r in all {
+        files.push("{\"location\":{\"uri\":" + quoted(r.file) + "}}");
+        for d in r.diagnostics {
+            out.push(sarif_one(d, Option::Some(r)));
+        }
+    }
+    return run_of(files, out);
+}
+
+fn run_of(Vec<string> files, Vec<string> results) -> string {
+    let artifacts = if files.len() == 0 {
+        ""
+    } else {
+        "\"artifacts\":[" + files.join(",") + "],"
+    };
+    return "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\"," +
+           "\"runs\":[{\"tool\":{\"driver\":{\"name\":\"coil\"}}," + artifacts + "\"results\":[" +
+           results.join(",") + "]}]}\n";
+}
+
+fn sarif_place(Report r, int start, int end) -> string {
+    return format(
+        "{\"physicalLocation\":{\"artifactLocation\":{\"uri\":%s},\"region\":{\"startOffset\":%i,\"endOffset\":%i,\"byteOffset\":%i,\"byteLength\":%i}}}",
+        quoted(r.file),
+        start,
+        end,
+        start,
+        end - start,
+    );
+}
+
+fn sarif_one(Diagnostic d, Option<Report> at) -> string {
+    let level = match d.severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Note => "note",
+    };
+    let out = "{";
+    if d.code != "" {
+        out += "\"ruleId\":" + quoted(d.code) + ",";
+    }
+    out = out + "\"level\":\"" + level + "\",\"message\":{\"text\":" + quoted(d.message) + "}";
+    if let Option::Some(r) = at {
+        out = out + ",\"locations\":[" + sarif_place(r, d.start, d.end) + "]";
+        let more: Vec<string> = [];
+        for (start, end, message) in places(d) {
+            more.push(
+                "{\"location\":" + sarif_place(r, start, end) + ",\"message\":{\"text\":" +
+                quoted(message) + "}}",
+            );
+        }
+        if more.len() > 0 {
+            out = out + ",\"relatedLocations\":[" + more.join(",") + "]";
+        }
+    }
+    if let Option::Some(help) = d.help {
+        out = out + ",\"properties\":{\"help\":" + quoted(help) + "}";
+    }
+    return out + "}";
+}
+
+fn lsp(Vec<Report> all) -> string {
+    let out = "";
+    for r in all {
+        if r.diagnostics.len() == 0 {
+            continue;
+        }
+        let lines = LineMap::of(r.source);
+        for d in r.diagnostics {
+            out += lsp_one(d, Option::Some((r, lines)));
+        }
+    }
+    return out;
+}
+
+/// The lines and columns of `start..end`, both from 0. Columns count units of UTF-16.
+fn range_of(string source, LineMap lines, int start, int end) -> string {
+    return "{\"start\":" + position(source, lines, start) + ",\"end\":" +
+           position(source, lines, end) + "}";
+}
+
+fn position(string source, LineMap lines, int at) -> string {
+    let to = if at < source.len() {
+        at
+    } else {
+        source.len()
+    };
+    let line = lines.line(to);
+    let column = 0;
+    for i in lines.starts[line]..to {
+        let b = source[i] as int;
+        // Each byte but those inside a character begins one, and the longest take two units.
+        if b < 128 || b >= 192 {
+            column += 1;
+        }
+        if b >= 240 {
+            column += 1;
+        }
+    }
+    return format("{\"line\":%i,\"character\":%i}", line, column);
+}
+
+fn lsp_one(Diagnostic d, Option<(Report, LineMap)> at) -> string {
+    let severity = match d.severity {
+        Severity::Error => 1,
+        Severity::Warning => 2,
+        Severity::Note => 3,
+    };
+    let uri = "untitled:coil";
+    let range = "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}";
+    let more: Vec<string> = [];
+    if let Option::Some(known) = at {
+        let (r, lines) = known;
+        uri = r.file;
+        range = range_of(r.source, lines, d.start, d.end);
+        for (start, end, message) in places(d) {
+            more.push(
+                "{\"location\":{\"uri\":" + quoted(uri) + ",\"range\":" +
+                range_of(r.source, lines, start, end) + "},\"message\":" + quoted(message) + "}",
+            );
+        }
+    }
+    let out = "{\"uri\":" + quoted(uri) + ",\"range\":" + range + ",\"severity\":" +
+              severity.show();
+    if d.code != "" {
+        out = out + ",\"code\":" + quoted(d.code);
+    }
+    out = out + ",\"source\":\"coil\",\"message\":" + quoted(d.message);
+    if more.len() > 0 {
+        out = out + ",\"relatedInformation\":[" + more.join(",") + "]";
+    }
+    if let Option::Some(help) = d.help {
+        out = out + ",\"data\":{\"help\":" + quoted(help) + "}";
+    }
+    return out + "}\n";
+}

@@ -9,6 +9,7 @@ makes `DIR/coil-seed-x86_64-linux.tar.xz` and prints its SHA-256. In it are
 - `coil`, the command, linked with a static C library, so that it runs on
   other Linux systems than the one that made it. It is there to run `coil package` on the compiler's sources;
 - `prelude`, the text of the runtime that belongs to it;
+- `builtin_docs`, what `coil builtin-docs` tells;
 - `seed.json`: the commit, what the compiler was made with, and how.
 
 `self-hosted-seed.yml` does this for a new name in `seed.txt` and releases it.
@@ -24,7 +25,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-from bootstrap import ARMATURE, DEPS, GRANTS, PARTS, REPO, STDLIB, checkout, run, say
+from bootstrap import ARMATURE, DEPS, DOCS, GRANTS, PARTS, PRELUDE, REPO, STDLIB, checkout, run, say
 
 COIL = REPO / "target/self-hosted/coil"
 NAME = "coil-seed-x86_64-linux"
@@ -47,7 +48,8 @@ def main():
         folder.mkdir()
         run(COIL, *flags, "-o", folder / "coil", cwd=REPO)
         run("strip", folder / "coil")
-        shutil.copytree(REPO / "compiler/src/prelude", folder / "prelude")
+        shutil.copytree(PRELUDE, folder / "prelude")
+        shutil.copytree(DOCS, folder / "builtin_docs")
         about = {
             "commit": run("git", "-C", REPO, "rev-parse", "HEAD").strip(),
             "changed": bool(run("git", "-C", REPO, "status", "--porcelain", "--untracked-files=no")),

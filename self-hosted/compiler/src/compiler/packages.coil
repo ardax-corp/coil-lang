@@ -1,0 +1,509 @@
+// The packages a program is made of, and which modules each of them sees.
+//
+// With `--package NAME=DIR` the folder DIR has the modules of package NAME, and with
+// `--dep [FROM/]NAME[:PREFIX]` the package FROM, or the program itself, depends on NAME.
+// A file names a module as its own package sees it: the modules of the package come first,
+// then those of the packages it depends on, with the prefix that it gave them. A package
+// also sees those that it does not say it depends on, and the program does not.
+//
+// A module has one name in the whole program, whoever imports it: the one by which the
+// program itself sees it. `canonical` gives that name for what a file says. The rules are
+// those of `docs/internals/packages.md`.
+use io::fs::{is_file, realpath};
+use text::{Joined, Searchable, Text};
+
+/// The program itself, where the number of a package is asked for.
+const OWN: int = -1;
+
+/// Text that the compiler wrote, which has each module by its one name.
+const KNOWS_ALL: int = -2;
+
+/// A package that another one, or the program, depends on.
+class Dep {
+    pub package: int,
+    /// What its modules stand behind there, or "".
+    pub prefix: string,
+}
+
+class Package {
+    pub name: string,
+    pub folders: Vec<string>,
+    pub deps: Vec<Dep>,
+    /// The prefix that the program has for it: what the names of its modules start with.
+    pub prefix: string,
+}
+
+/// What a file means by the path of a `use`.
+enum Meant {
+    /// What it says, or nothing at all.
+    Same,
+    /// The module or item of this path.
+    Path(Vec<string>),
+    /// Nothing that it may name: why, and what to do.
+    Mistake(string, string),
+}
+
+/// What one or none of several packages has.
+enum One {
+    None,
+    Package(int),
+    Mistake(string, string),
+}
+
+class Packages {
+    all: Vec<Package>,
+    /// What the program itself depends on.
+    deps: Vec<Dep>,
+    /// The folders of the program's own modules.
+    roots: Vec<string>,
+    /// The package that the program's file is in, or `OWN`.
+    pub entry: int,
+}
+
+fn no_packages() -> Packages {
+    return new Packages(Vec::new(), Vec::new(), Vec::new(), OWN);
+}
+
+fn is_name(string text) -> bool {
+    for i in 0..text.len() {
+        let c = text[i] as int;
+        if !(c == 95 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || i > 0 && c >= 48 && c <= 57) {
+            return false;
+        }
+    }
+    return text != "";
+}
+
+/// The file of the path `segments` below one of `folders`: of a module, or else of the module
+/// that the last of them is an item of.
+fn below(Vec<string> folders, Vec<string> segments) -> Option<string> {
+    let file = below_exactly(folders, segments);
+    if file.is_none() && segments.len() > 1 {
+        return below_exactly(folders, first(segments, segments.len() - 1));
+    }
+    return file;
+}
+
+/// The file of the module of this path.
+fn below_exactly(Vec<string> folders, Vec<string> segments) -> Option<string> {
+    let path = "/" + segments.join("/") + ".coil";
+    for f in folders {
+        if is_file(f + path).unwrap_or(false) {
+            return Option::Some(f + path);
+        }
+    }
+    return Option::None;
+}
+
+fn first(Vec<string> segments, int n) -> Vec<string> {
+    let out: Vec<string> = [];
+    for i in 0..n {
+        out.push(segments[i]);
+    }
+    return out;
+}
+
+fn without_first(Vec<string> segments) -> Vec<string> {
+    let out: Vec<string> = [];
+    for i in 1..segments.len() {
+        out.push(segments[i]);
+    }
+    return out;
+}
+
+fn named(string prefix, Vec<string> segments) -> Vec<string> {
+    let out: Vec<string> = [];
+    if prefix != "" {
+        out.push(prefix);
+    }
+    for s in segments {
+        out.push(s);
+    }
+    return out;
+}
+
+impl Packages {
+    /// The packages that the flags among `words` tell of.
+    pub static fn of(Vec<string> words) -> Result<Packages, string> {
+        let out = no_packages();
+        for i in 0..words.len() - 1 {
+            if words[i] == "--package" {
+                out.add(words[i + 1])?;
+            } else if words[i] == "--root" {
+                out.roots.push(words[i + 1]);
+            }
+        }
+        for i in 0..words.len() - 1 {
+            if words[i] == "--dep" {
+                out.depend(words[i + 1])?;
+            }
+        }
+        for d in out.deps {
+            out.all[d.package].prefix = d.prefix;
+        }
+        return Result::Ok(out);
+    }
+
+    /// Whether all modules are in one space of names, as without any package.
+    pub fn is_none() -> bool {
+        return self.all.len() == 0;
+    }
+
+    /// Takes the value of a `--package`.
+    fn add(string spec) -> Result<unit, string> {
+        let (name, folder) = match spec.split_once("=") {
+            Option::Some(halves) => halves,
+            Option::None => {
+                raise "`--package " + spec + "`: expected NAME=DIR";
+            },
+        };
+        if !is_name(name) {
+            raise "`--package " + spec + "`: `" + name + "` is not a package name";
+        }
+        if folder == "" {
+            raise "`--package " + spec + "`: the directory is missing";
+        }
+        let at = self.index(name);
+        if at < 0 {
+            self.all.push(new Package(name, [folder], Vec::new(), ""));
+        } else {
+            self.all[at].folders.push(folder);
+        }
+        return Result::Ok(());
+    }
+
+    /// Takes the value of a `--dep`.
+    fn depend(string spec) -> Result<unit, string> {
+        let from = "";
+        let name = spec;
+        if let Option::Some(halves) = spec.split_once("/") {
+            let (a, b) = halves;
+            from = a;
+            name = b;
+        }
+        let prefix = "";
+        if let Option::Some(halves) = name.split_once(":") {
+            let (a, b) = halves;
+            name = a;
+            prefix = b;
+            if !is_name(prefix) {
+                raise "`--dep " + spec + "`: `" + prefix +
+                      "` is not a valid prefix (one identifier)";
+            }
+        }
+        for n in [name, from] {
+            if (n != "" || n == name) && self.index(n) < 0 {
+                raise "`--dep " + spec + "`: no `--package " + n + "=DIR`";
+            }
+        }
+        let of = self.index(name);
+        let owner = self.index(from);
+        if of == owner {
+            raise "`--dep " + spec + "`: a package does not depend on itself";
+        }
+        for d in self.deps_of(owner) {
+            if d.package == of {
+                if d.prefix == prefix {
+                    return Result::Ok(());
+                }
+                raise "`--dep " + spec + "`: `" + name + "` is already a dependency there";
+            }
+            if prefix != "" && d.prefix == prefix {
+                raise "`--dep " + spec + "`: the prefix `" + prefix + "` already names package `" +
+                      self.all[d.package].name + "`";
+            }
+        }
+        if owner < 0 {
+            self.deps.push(new Dep(of, prefix));
+        } else {
+            self.all[owner].deps.push(new Dep(of, prefix));
+        }
+        return Result::Ok(());
+    }
+
+    /// The number of the package `name`, or -1.
+    fn index(string name) -> int {
+        for i in 0..self.all.len() {
+            if self.all[i].name == name {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    fn deps_of(int owner) -> Vec<Dep> {
+        return if owner < 0 {
+            self.deps
+        } else {
+            self.all[owner].deps
+        };
+    }
+
+    /// The same for the program of `file`, which may have modules beside it, in `folder`.
+    pub fn of_file(string file, string folder) -> Packages {
+        let out = self;
+        if out.is_none() {
+            return out;
+        }
+        out.roots.push(folder);
+        let real = realpath(file).unwrap_or(file);
+        let most = 0;
+        for i in 0..out.all.len() {
+            for f in out.all[i].folders {
+                let inside = realpath(f).unwrap_or(f) + "/";
+                if inside.len() > most && real.starts_with(inside) {
+                    most = inside.len();
+                    out.entry = i;
+                }
+            }
+        }
+        return out;
+    }
+
+    /// The file of the module with this name, and the package that it is in.
+    pub fn place(Vec<string> module) -> Option<(string, int)> {
+        return self.look(module, true);
+    }
+
+    /// The file that the name `segments` leads to, that of a module or of an item.
+    fn look(Vec<string> segments, bool exactly) -> Option<(string, int)> {
+        for i in 0..self.all.len() {
+            if segments.len() > 1 && self.all[i].prefix != "" && segments[0] == self.all[i].prefix {
+                let rest = without_first(segments);
+                return self.in_folders(self.all[i].folders, rest, i, exactly);
+            }
+        }
+        let own = self.in_folders(self.roots, segments, OWN, exactly);
+        if own.is_some() {
+            return own;
+        }
+        for i in 0..self.all.len() {
+            if self.all[i].prefix == "" {
+                let there = self.in_folders(self.all[i].folders, segments, i, exactly);
+                if there.is_some() {
+                    return there;
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    fn in_folders(
+        Vec<string> folders,
+        Vec<string> segments,
+        int owner,
+        bool exactly,
+    ) -> Option<(string, int)> {
+        let file = if exactly {
+            below_exactly(folders, segments)
+        } else {
+            below(folders, segments)
+        };
+        return match file {
+            Option::Some(f) => Option::Some((f, owner)),
+            Option::None => Option::None,
+        };
+    }
+
+    fn has(int i, Vec<string> segments) -> bool {
+        return segments.len() > 0 && below(self.all[i].folders, segments).is_some();
+    }
+
+    /// The package with the name that `segments` starts with, when it has the rest, or -1.
+    fn by_name(Vec<string> segments) -> int {
+        let i = self.index(segments[0]);
+        return if i >= 0 && self.has(i, without_first(segments)) {
+            i
+        } else {
+            -1
+        };
+    }
+
+    /// The name of the module `name` that a file of `owner` declares with `mod`.
+    pub fn beside(int owner, string name) -> Vec<string> {
+        return if owner >= 0 && below_exactly(self.all[owner].folders, [name]).is_some() {
+            named(self.all[owner].prefix, [name])
+        } else {
+            [name]
+        };
+    }
+
+    /// What a file of `owner` means by `segments`, the path of a `use`.
+    pub fn canonical(int owner, Vec<string> segments) -> Meant {
+        if owner == KNOWS_ALL || self.is_none() {
+            return Meant::Same;
+        }
+        let deps = self.deps_of(owner);
+        let head = segments[0];
+        for d in deps {
+            if d.prefix != "" && d.prefix == head {
+                if segments.len() == 1 {
+                    return Meant::Mistake(
+                        "`" + head + "` is the prefix of package `" + self.all[d.package].name +
+                        "`, not a module",
+                        "import a module of it, such as `use " + head + "::<module>`",
+                    );
+                }
+                return self.target(d.package, without_first(segments));
+            }
+        }
+        if owner >= 0 {
+            if self.has(owner, segments) {
+                return self.target(owner, segments);
+            }
+        } else if below(self.roots, segments).is_some() {
+            return Meant::Same;
+        }
+        let declared: Vec<int> = [];
+        for d in deps {
+            if d.prefix == "" {
+                declared.push(d.package);
+            }
+        }
+        match self.only(declared, segments) {
+            One::Mistake(why, help) => {
+                return Meant::Mistake(why, help);
+            },
+            One::Package(i) => {
+                return self.target(i, segments);
+            },
+            One::None => (),
+        }
+        let by_name = self.by_name(segments);
+        for i in declared {
+            if i == by_name {
+                return self.target(i, without_first(segments));
+            }
+        }
+        if owner >= 0 {
+            return self.undeclared(owner, by_name, segments);
+        }
+        return self.not_seen(by_name, segments);
+    }
+
+    /// What `segments` is for package `owner` in a package that it does not say it needs.
+    fn undeclared(int owner, int by_name, Vec<string> segments) -> Meant {
+        let others: Vec<int> = [];
+        for i in 0..self.all.len() {
+            let known = i == owner;
+            for d in self.all[owner].deps {
+                known = known || d.package == i;
+            }
+            if !known {
+                others.push(i);
+            }
+        }
+        match self.only(others, segments) {
+            One::Mistake(why, help) => {
+                return Meant::Mistake(why, help);
+            },
+            One::Package(i) => {
+                return self.target(i, segments);
+            },
+            One::None => (),
+        }
+        others.push(owner);
+        for i in others {
+            if i == by_name {
+                return self.target(i, without_first(segments));
+            }
+        }
+        return Meant::Same;
+    }
+
+    /// Why the program itself does not see `segments`, if a package has it.
+    fn not_seen(int by_name, Vec<string> segments) -> Meant {
+        let written = segments.join("::");
+        for d in self.deps {
+            let has = self.has(d.package, segments);
+            if d.prefix != "" && (has || by_name == d.package) {
+                let module = if has {
+                    written
+                } else {
+                    without_first(segments).join("::")
+                };
+                return Meant::Mistake(
+                    "`" + written + "` is in package `" + self.all[d.package].name +
+                    "`, which this project imports under the prefix `" + d.prefix + "`",
+                    "write `use " + d.prefix + "::" + module + "`",
+                );
+            }
+        }
+        let at = by_name;
+        for i in 0..self.all.len() {
+            if self.has(i, segments) {
+                at = i;
+                break;
+            }
+        }
+        if at < 0 {
+            return Meant::Same;
+        }
+        let name = self.all[at].name;
+        return Meant::Mistake(
+            "`" + written + "` is in package `" + name +
+            "`, which is not a dependency of this project",
+            "add `" + name + "` to [dependencies] in coil.toml",
+        );
+    }
+
+    /// The one of the packages `among` that has `segments`.
+    fn only(Vec<int> among, Vec<string> segments) -> One {
+        let names: Vec<string> = [];
+        let found = -1;
+        for i in among {
+            if self.has(i, segments) {
+                found = i;
+                names.push("`" + self.all[i].name + "`");
+            }
+        }
+        if names.len() > 1 {
+            return One::Mistake(
+                "`" + segments.join("::") + "` is provided by more than one package: " +
+                names.join(", "),
+                "give all but one of them a prefix (`prefix = \"…\"` on the dependency in coil.toml)",
+            );
+        }
+        return if found < 0 {
+            One::None
+        } else {
+            One::Package(found)
+        };
+    }
+
+    /// The name of `segments` of package `i`, which no other module may have.
+    fn target(int i, Vec<string> segments) -> Meant {
+        let name = named(self.all[i].prefix, segments);
+        if let Option::Some(mine) = below(self.all[i].folders, segments) {
+            let other = match self.look(name, false) {
+                Option::Some(found) => found,
+                Option::None => ("", i),
+            };
+            let (file, _) = other;
+            if file != mine {
+                let package = self.all[i].name;
+                return Meant::Mistake(
+                    "module `" + name.join("::") + "` of package `" + package +
+                    "` has the same name as `" + file + "`",
+                    "import package `" + package + "` under a prefix in the project (`" + package +
+                    " = { …, prefix = \"…\" }` in coil.toml)",
+                );
+            }
+        }
+        return Meant::Path(name);
+    }
+
+    /// The name of `segments` where a file of `owner` sees such a module.
+    pub fn seen(int owner, Vec<string> segments) -> Option<Vec<string>> {
+        return match self.canonical(owner, segments) {
+            Meant::Path(name) => Option::Some(name),
+            Meant::Same => if owner == KNOWS_ALL ||
+                              owner == OWN && below(self.roots, segments).is_some() {
+                Option::Some(segments)
+            } else {
+                Option::None
+            },
+            Meant::Mistake(_, _) => Option::None,
+        };
+    }
+}

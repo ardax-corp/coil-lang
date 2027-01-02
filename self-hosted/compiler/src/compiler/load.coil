@@ -13,8 +13,13 @@ use compiler::derive::derived;
 use compiler::grants::Permits;
 use compiler::macros::Macro;
 use compiler::macros::lowered;
+use compiler::packages::Meant;
+use compiler::packages::OWN;
+use compiler::packages::Packages;
 use compiler::stage::Edit;
+use compiler::stage::Part;
 use compiler::stage::Stage;
+use compiler::stage::part_of;
 use compiler::target::Target;
 use compiler::target::TargetName;
 use compiler::target::gate;
@@ -23,6 +28,7 @@ use io::file::read_text;
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
 use syntax::ast::File;
+use syntax::ast::Item;
 use syntax::ast::ItemKind;
 use syntax::diagnostic::Diagnostic;
 use syntax::parser::parse_at;
@@ -56,6 +62,36 @@ class Module {
     pub open: bool,
     /// What it calls the module `target`.
     pub target: Vec<TargetName>,
+    /// The number of its package (`compiler::packages`), whose view of the modules it has.
+    pub owner: int,
+}
+
+/// The packages whose view the text at `at` has, the first that knows a module first: in what
+/// a macro wrote that of the macro and then that of its caller, and in what it copied from
+/// there the other way round.
+fn views(Vec<Part> parts, Vec<int> owners, int own, int at) -> Vec<int> {
+    let p = part_of(parts, at);
+    if p < 0 {
+        return [own];
+    }
+    let part = parts[p];
+    for c in part.copies {
+        if c.at <= at && at < c.end {
+            let out = views(parts, owners, own, c.from + at - c.at);
+            if part.provider >= 0 {
+                out.push(owners[part.provider]);
+            }
+            return out;
+        }
+    }
+    let out: Vec<int> = [];
+    if part.provider >= 0 {
+        out.push(owners[part.provider]);
+    }
+    for o in views(parts, owners, own, part.from) {
+        out.push(o);
+    }
+    return out;
 }
 
 /// A name a `use` brings in.
@@ -168,6 +204,7 @@ class Modules {
     pub next_id: int,
     /// What the program may do when it runs.
     pub may: Permits,
+    pub packages: Packages,
     /// What the constants are that only the program's code says and that an array has as
     /// its length, by `Length::key`. Of those that are none, nothing.
     pub lengths: HashMap<string, Option<int>>,
@@ -193,10 +230,11 @@ const OPEN: int = 1;
 const DONE: int = 2;
 
 /// Reads `source` and what it needs. `find` gives the text of the module at a
-/// path like `a/b`, if there is one.
-fn read(string source, string -> Option<string> find, Target target) -> Loader {
+/// path like `a/b`, if there is one. `owner` is the package whose view `source` has.
+fn read(string source, string -> Option<string> find, Target target, int owner) -> Loader {
     let l = new Loader(Vec::new(), 0, HashMap::new(), 0, target);
     l.add("", source, false);
+    l.modules[0].owner = owner;
     l.link_new(find);
     // `string::format` is known without a `use`.
     l.module(["string"], find);
@@ -331,6 +369,7 @@ impl Loader {
             ),
             false,
             Vec::new(),
+            OWN,
         );
         self.modules.push(m);
         let at = self.modules.len() - 1;
@@ -476,7 +515,8 @@ impl Loader {
         for item in self.modules[i].tree.items {
             if let ItemKind::Mod(name) = item.kind {
                 // Its items have their names with its path only.
-                if self.module([name.text], find) >= 0 && is_builtin(name.text) {
+                let path = self.target.packages.beside(self.modules[i].owner, name.text);
+                if self.module(path, find) >= 0 && is_builtin(path.join("::")) {
                     self.beside(name.text, find);
                 }
             }
@@ -493,6 +533,7 @@ impl Loader {
                     if let Option::Some(r) = n.rename {
                         name = r.text;
                     }
+                    path = self.meant(i, path, item, find);
                     // `a::b::c` is `c` of the file `a/b/c`, else of `a/b`.
                     let item_name = path[path.len() - 1];
                     let whole = path.join("::");
@@ -560,10 +601,72 @@ impl Loader {
             return at;
         }
         if let Option::Some(text) = find(path.join("/")) {
-            return self.add(name, text, false);
+            let at = self.add(name, text, false);
+            self.own(at, path);
+            return at;
         }
         self.known.insert(name, -1);
         return -1;
+    }
+
+    /// Notes the package of module `at`, which has this name.
+    fn own(int at, Vec<string> path) {
+        if self.target.packages.is_none() {
+            return;
+        }
+        if let Option::Some(found) = self.target.packages.place(path) {
+            let (_, owner) = found;
+            self.modules[at].owner = owner;
+        }
+    }
+
+    /// The name that `path`, of the `use` that `item` of module `i` is, has in the whole
+    /// program. What the file may not name is a mistake.
+    fn meant(int i, Vec<string> path, Item item, string -> Option<string> find) -> Vec<string> {
+        let packages = self.target.packages;
+        if packages.is_none() || self.modules[i].native || self.is_compilers(path, find) {
+            return path;
+        }
+        let views = self.views(i, item.start);
+        if views.len() > 1 {
+            for o in views {
+                if let Option::Some(name) = packages.seen(o, path) {
+                    return name;
+                }
+            }
+            return path;
+        }
+        return match packages.canonical(views[0], path) {
+            Meant::Path(name) => name,
+            Meant::Same => path,
+            Meant::Mistake(why, help) => {
+                let d = Diagnostic::error("E0900", why, item.start, item.end);
+                d.help = Option::Some(help);
+                self.modules[i].diagnostics.push(d);
+                path
+            },
+        };
+    }
+
+    /// Whether `path` is a module of the compiler, or an item of one.
+    fn is_compilers(Vec<string> path, string -> Option<string> find) -> bool {
+        if self.own_text(path.join("::")).is_some() {
+            return true;
+        }
+        if !is_builtin(path[0]) || path.len() != 2 {
+            return false;
+        }
+        let of = home(path[0], path[1]);
+        return is_closed(path[0]) ||
+               self.own_text(of).is_some() && self.has(self.module([of], find), path[1]);
+    }
+
+    fn views(int i, int at) -> Vec<int> {
+        let owners: Vec<int> = [];
+        for m in self.modules {
+            owners.push(m.owner);
+        }
+        return views(self.modules[i].stage.parts, owners, self.modules[i].owner, at);
     }
 
     /// The text of the compiler's module `name`.
@@ -596,6 +699,7 @@ impl Loader {
         }
         if let Option::Some(text) = find(name.split("::").join("/")) {
             let made = self.add(name, text, false);
+            self.own(made, name.split("::"));
             self.known.insert(name, at);
             self.known.insert(key, made);
             return made;

@@ -1,0 +1,70 @@
+// What a `Builder` notes of the mistakes in a program, and what it makes of warnings.
+use clock::wall_nanos;
+use io::file::write_text;
+use io::fs::create_dir_all;
+use io::fs::remove_dir_all;
+use link::build::Builder;
+use syntax::diagnostic::Severity;
+use tests::assert;
+use text::Searchable;
+
+const LATE: string = "fn f() -> int { return 1; return 2; }";
+
+/// What `flags` make of a program where each of three files has one warning: the program's, a
+/// module of it, and one of a dependency in `.deps`. HOME in them is the folder of all.
+fn told(Vec<string> flags) -> string {
+    let home = "/tmp/coil_reports_" + wall_nanos().show();
+    for folder in ["/own", "/.deps/far"] {
+        let _ = create_dir_all(home + folder);
+    }
+    let _ = write_text(home + "/own/near.coil", LATE);
+    let _ = write_text(home + "/.deps/far/away.coil", LATE);
+    let _ = write_text(
+        home + "/main.coil",
+        "use near::{f};
+use away;
+fn main() { let _ = f() + away::f(); return; let _ = 1; }",
+    );
+    let argv: Vec<string> = ["--root", home + "/.deps/far"];
+    for f in flags {
+        argv.push(f.replace_all("HOME", home));
+    }
+    let make = Builder::of(argv);
+    let out = match make.linked(home + "/main.coil") {
+        // Without the text of the runtime there is no program.
+        Result::Ok(_) => "made",
+        Result::Err(why) => why,
+    };
+    for r in make.reports {
+        for d in r.diagnostics {
+            out = out + "\n" + r.file.replace_all(home, "HOME") + match d.severity {
+                Severity::Error => " error",
+                default => " warning",
+            };
+        }
+    }
+    let _ = remove_dir_all(home);
+    return out;
+}
+
+test("a warning stays one") {
+    let out = told(["--root", "HOME/own"]);
+    assert!(!out.contains("error"), out);
+    assert!(out.contains("HOME/main.coil warning"), out);
+}
+
+test("with `--deny-warnings` those of the project are errors") {
+    let out = told(["--root", "HOME/own", "--deny-warnings"]);
+    assert!(out.contains("Error: [E0118]") && out.contains("`#[allow(E0118)] { … }`"), out);
+    assert!(out.contains("HOME/main.coil error") && out.contains("HOME/own/near.coil error"), out);
+    assert!(out.contains("HOME/.deps/far/away.coil warning"), out);
+}
+
+test("a package that the project names is not its own") {
+    let out = told(["--package", "near=HOME/own", "--dep", "near", "--deny-warnings", "--log-lsp"]);
+    assert!(out.starts_with("{\"uri\":\"") && out.contains("\"severity\":2"), out);
+    assert!(
+        out.contains("HOME/main.coil error") && out.contains("HOME/own/near.coil warning"),
+        out,
+    );
+}

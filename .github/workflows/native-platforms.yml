@@ -2,11 +2,31 @@
 # `main`: JIT and AOT on macOS and Windows, for each PR into a feature branch.
 # `scripts/native_platform_smoke.sh` runs every way a program starts, and the
 # AOT tests fail on a fallback to the JIT runner.
+#
+# It builds the compiler written in Rust. A change that cannot reach that one
+# does not take a macOS and a Windows runner for it: `self-hosted/` has its own
+# workflow, and neither the compiler nor the tests here read documentation, the
+# corpus (but for the two files named below) or the tools in `examples/` of a
+# crate.
 name: Native platforms
 
 on:
   pull_request:
     branches: ['feature/**']
+    # The last pattern that matches a file decides.
+    paths:
+      - '**'
+      - '!self-hosted/**'
+      - '!.github/workflows/self-hosted*.yml'
+      - '!docs/**'
+      - '!.claude/**'
+      - '!**/*.md'
+      - 'compiler/src/**'
+      - '!compiler/examples/**'
+      - '!parser/examples/**'
+      - '!tests/**/*.coil'
+      - 'tests/tasks/cancel_actions.coil'
+      - 'tests/macros/attr_macro.coil'
   workflow_dispatch:
 
 concurrency:

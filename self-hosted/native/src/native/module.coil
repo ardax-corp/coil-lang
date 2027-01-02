@@ -1,0 +1,346 @@
+// A compiled program in a file, `.ccoil` by its name: what `coil compile` makes, `coil run`
+// starts in its own process, and a program in C loads with `coil_runtime_load`
+// (`docs/internals/embedding.md`).
+//
+// It is an image of the program and its runtime for one kind of machine, whose code can be
+// anywhere. All numbers have 8 bytes, the lowest first, so that the loader for C, which has no
+// more than raw memory (`compiler/src/prelude/load.coil`), finds everything by its place:
+//
+//     `HEAD` numbers        as the constants below name them
+//     entries               where each of `ENTRIES` is, or -1
+//     places                where in the image an address of the image itself goes: what is there
+//                           is how far it is from the start
+//     outside               the same for the address of a C function: where it goes, and the
+//                           number of its name; what is there is added to it
+//     names, libraries,     texts, each with a 0 behind it. Then zeros up to the next number
+//     and the machine
+//     the image             up to where it has only zeros
+use armature::image::Plan;
+use collections::map::HashMap;
+use io::file::read_bytes;
+use mem::raw::{load64, store64, store8};
+use native::code::said;
+use native::hosts::HOST_CALLS;
+use native::hosts::LOADER_CALLS;
+use native::jit::Loaded;
+use native::jit::found;
+use native::jit::open_libraries;
+use native::jit::ready;
+use native::system::pages;
+use native::libraries::Libraries;
+use native::machine::Machine;
+use string::{from_bytes, slice_bytes, to_bytes};
+use text::{Joined, Searchable, Text};
+
+/// What a file begins with, and the number of its form: another one is not read.
+const MARK: string = "coilcode";
+
+const FORM: int = 1;
+
+/// The places of the numbers of the head, after those two.
+const SIZE: int = 2;
+
+/// The ends of its code, which is first, and of its constants.
+const CODE: int = 3;
+
+const CONSTANTS: int = 4;
+
+/// How many bytes of it are in the file.
+const BYTES: int = 5;
+
+const N_ENTRIES: int = 6;
+
+const N_PLACES: int = 7;
+
+const N_OUTSIDE: int = 8;
+
+/// The bytes of the names, the libraries and the machine.
+const N_NAMES: int = 9;
+
+const N_LIBRARIES: int = 10;
+
+const N_MACHINE: int = 11;
+
+/// How many `extern fn`s it has for a host.
+const N_EXPORTS: int = 12;
+
+const HEAD: int = 16;
+
+/// The same numbers for the loader for C.
+fn numbers() -> Vec<(string, int)> {
+    let mark = 0;
+    let text = to_bytes(MARK);
+    for k in 0..8 {
+        mark |= (text[k] as int) << 8 * k;
+    }
+    return [
+        ("MARK", mark),
+        ("FORM", FORM),
+        ("SIZE", SIZE),
+        ("CODE", CODE),
+        ("CONSTANTS", CONSTANTS),
+        ("BYTES", BYTES),
+        ("ENTRIES", N_ENTRIES),
+        ("PLACES", N_PLACES),
+        ("OUTSIDE", N_OUTSIDE),
+        ("NAMES", N_NAMES),
+        ("LIBRARIES", N_LIBRARIES),
+        ("MACHINE", N_MACHINE),
+        ("EXPORTS", N_EXPORTS),
+        ("WORDS", HEAD),
+    ];
+}
+
+/// The functions that who loads it calls, by their place in this list.
+fn entries() -> Vec<string> {
+    let out: Vec<string> = ["main", "coil_runtime_new"];
+    for calls in [LOADER_CALLS, HOST_CALLS] {
+        for (symbol, _, _) in calls {
+            out.push(symbol);
+        }
+    }
+    return out;
+}
+
+/// Where the image is for the file, and how far apart the functions it has not itself are: an
+/// address tells by that what it is one of.
+const BASE: int = 1 << 62;
+
+const APART: int = 1 << 32;
+
+shared class Parts {
+    pub image: Vec<byte>,
+    pub places: Vec<int>,
+    pub outside: Vec<int>,
+}
+
+/// Writes down that the address `value` goes to `at`.
+fn address(Parts parts, int at, int value) {
+    if value >= BASE - APART / 2 {
+        parts.places.push(at);
+        set_word(parts.image, at, value - BASE);
+    } else {
+        let n = (value + APART / 2) / APART;
+        parts.outside.push(at);
+        parts.outside.push(n - 1);
+        set_word(parts.image, at, value - n * APART);
+    }
+}
+
+/// The file for the program of `plan` with `exports` functions for a host, which says this of
+/// its libraries (`Libraries::to_say`).
+fn packed(
+    Plan plan,
+    Machine machine,
+    int exports,
+    Vec<string> libraries,
+) -> Result<Vec<byte>, string> {
+    let names = plan.imports();
+    let imports: HashMap<string, int> = HashMap::new();
+    for i in 0..names.len() {
+        imports.insert(names[i], (i + 1) * APART);
+    }
+    let parts = new Parts([], [], []);
+    let done = plan.emit_prefix(
+        BASE,
+        imports,
+        fn (Vec<byte> bytes) use (parts) {
+            parts.image = bytes;
+        },
+        fn (int at, int value) use (parts) {
+            address(parts, at, value);
+        },
+    );
+    if let Result::Err(why) = done {
+        raise "the compiled program: " + said(why);
+    }
+    let list = entries();
+    let named = texts(names);
+    let needed = texts(libraries);
+    let triple = texts([machine.facts.triple]);
+    let out = to_bytes(MARK);
+    for n in [
+        FORM,
+        plan.size,
+        plan.readonly,
+        plan.writable,
+        parts.image.len(),
+        list.len(),
+        parts.places.len(),
+        parts.outside.len() / 2,
+        named.len(),
+        needed.len(),
+        triple.len(),
+        exports,
+        0,
+        0,
+        0,
+    ] {
+        put_word(out, n);
+    }
+    for name in list {
+        put_word(out, plan.offset(name).unwrap_or(-1));
+    }
+    for at in parts.places {
+        put_word(out, at);
+    }
+    for n in parts.outside {
+        put_word(out, n);
+    }
+    for part in [named, needed, triple] {
+        for b in part {
+            out.push(b);
+        }
+    }
+    while out.len() % 8 != 0 {
+        out.push(0 as byte);
+    }
+    for b in parts.image {
+        out.push(b);
+    }
+    return Result::Ok(out);
+}
+
+fn texts(Vec<string> all) -> Vec<byte> {
+    let out: Vec<byte> = [];
+    for text in all {
+        for b in to_bytes(text) {
+            out.push(b);
+        }
+        out.push(0 as byte);
+    }
+    return out;
+}
+
+fn put_word(Vec<byte> out, int n) {
+    for k in 0..8 {
+        out.push((n >> 8 * k & 255) as byte);
+    }
+}
+
+fn set_word(Vec<byte> out, int at, int n) {
+    for k in 0..8 {
+        out[at + k] = (n >> 8 * k & 255) as byte;
+    }
+}
+
+fn word_at(Vec<byte> bytes, int at) -> int {
+    let n = 0;
+    for k in 0..8 {
+        n |= (bytes[at + k] as int) << 8 * k;
+    }
+    return n;
+}
+
+/// Whether a file with this name is a compiled program.
+fn is_module(string path) -> bool {
+    return path.ends_with(".ccoil");
+}
+
+/// A compiled program, as its file has it.
+class Module {
+    bytes: Vec<byte>,
+    path: string,
+    /// Where its entries, places, names and image are.
+    entries: int,
+    places: int,
+    outside: int,
+    names: int,
+    image: int,
+}
+
+impl Module {
+    /// The one in the file at `path`, which a file of another form is not.
+    pub static fn read(string path) -> Result<Module, string> {
+        let bytes = match read_bytes(path) {
+            Result::Ok(bytes) => bytes,
+            Result::Err(_) => {
+                raise "cannot read `" + path + "`";
+            },
+        };
+        let broken = "`" + path + "` is not a compiled program, or is from another coil: make it again with `coil compile`";
+        if bytes.len() < 8 * HEAD || from_bytes(to_bytes(MARK)) != from_bytes(part(bytes, 0, 8)) {
+            raise broken;
+        }
+        if word_at(bytes, 8) != FORM {
+            raise broken;
+        }
+        let m = new Module(bytes, path, 8 * HEAD, 0, 0, 0, 0);
+        m.places = m.entries + 8 * m.head(N_ENTRIES);
+        m.outside = m.places + 8 * m.head(N_PLACES);
+        m.names = m.outside + 16 * m.head(N_OUTSIDE);
+        let end = m.names + m.head(N_NAMES) + m.head(N_LIBRARIES) + m.head(N_MACHINE);
+        m.image = (end + 7) / 8 * 8;
+        if m.image + m.head(BYTES) != bytes.len() {
+            raise "`" + path + "` is not whole: make it again with `coil compile`";
+        }
+        return Result::Ok(m);
+    }
+
+    fn head(int k) -> int {
+        return word_at(self.bytes, 8 * k);
+    }
+
+    /// The texts in the `n` bytes at `at`.
+    fn texts(int at, int n) -> Vec<string> {
+        let all = from_bytes(part(self.bytes, at, n)).unwrap_or("").split("\0");
+        let _ = all.pop();
+        return all;
+    }
+
+    pub fn libraries() -> Vec<string> {
+        return self.texts(self.names + self.head(N_NAMES), self.head(N_LIBRARIES));
+    }
+
+    /// The machine it is for, as a target triple.
+    pub fn machine() -> string {
+        let at = self.names + self.head(N_NAMES) + self.head(N_LIBRARIES);
+        return self.texts(at, self.head(N_MACHINE)).join("");
+    }
+
+    /// The program in memory, ready to run here.
+    pub fn loaded(Libraries from, string here) -> Result<Loaded, string> {
+        if self.machine() != here {
+            raise "`" + self.path + "` is for " + self.machine() + " and this is " + here +
+                  ": compile it with `--target " + here + "`";
+        }
+        open_libraries(from.said(self.libraries(), self.path)?)?;
+        let names = self.texts(self.names, self.head(N_NAMES));
+        let imports = found(names)?;
+        let base = pages(self.head(SIZE));
+        if base == 0 {
+            raise "no memory for the program's code";
+        }
+        for i in 0..self.head(BYTES) {
+            store8(base + i, self.bytes[self.image + i] as int);
+        }
+        for i in 0..self.head(N_PLACES) {
+            let at = base + word_at(self.bytes, self.places + 8 * i);
+            store64(at, load64(at) + base);
+        }
+        for i in 0..self.head(N_OUTSIDE) {
+            let at = base + word_at(self.bytes, self.outside + 16 * i);
+            let name = names[word_at(self.bytes, self.outside + 16 * i + 8)];
+            store64(at, load64(at) + imports.get(name).unwrap_or(0));
+        }
+        let places: HashMap<string, int> = HashMap::new();
+        let list = entries();
+        for i in 0..list.len() {
+            places.insert(list[i], word_at(self.bytes, self.entries + 8 * i));
+        }
+        return ready(
+            base,
+            self.head(CODE),
+            self.head(CONSTANTS),
+            fn (string name) use (places) => places.get(name).unwrap_or(-1),
+        );
+    }
+}
+
+fn part(Vec<byte> bytes, int at, int n) -> Vec<byte> {
+    let out: Vec<byte> = [];
+    for i in at..at + n {
+        out.push(bytes[i]);
+    }
+    return out;
+}

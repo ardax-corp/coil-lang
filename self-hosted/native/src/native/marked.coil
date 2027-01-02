@@ -8,19 +8,18 @@
 use armature::Code;
 use armature::compile_sites::Isolated;
 use armature::compiled::Body;
-use armature::compiled::Platform;
 use armature::compiled::Unwind;
+use armature::compiled::linux_platform;
 use armature::elf_unwind::Profile;
 use armature::elf_unwind::prepare_frame;
-use armature::elf_unwind::rv_profile;
 use armature::elf_unwind::scalar;
-use armature::elf_unwind::with_profile;
+use armature::elf_unwind::tuned_profile;
 use armature::fp::Markers;
 use armature::fp::SOURCE_ONLY;
 use armature::graph::Graph;
 use armature::graph::verify_graph;
 use armature::ir::Error;
-use armature::rv64::Rv64;
+use armature::native_forms::native_graph;
 use armature::scalar_graph::GraphMarkers;
 use armature::scalar_graph::emit_mapped_mode;
 use armature::scalar_graph::legalize_classified;
@@ -58,11 +57,7 @@ fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked,
     for b in g.blocks {
         let _ = empty.calls(calls, b.params, b.nodes)?;
     }
-    let (_, frames, p) = if spec.riscv_v {
-        rv_profile(Rv64::with_v())
-    } else {
-        with_profile(cpu)
-    };
+    let (_, frames, p) = tuned_profile(cpu, spec.riscv_v, spec.features);
     let (m, saves) = prepare_frame(p, p.machine());
     let t = scalar(p, m);
     let seen = new Seen(-1, -1);
@@ -80,9 +75,11 @@ fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked,
         }
         address(code, to, offset);
     };
+    // The operations stay where they are, as those of the processor.
+    let types = verify_graph(g)?;
     let (low, types, changed) = legalize_classified(
-        g,
-        verify_graph(g)?,
+        native_graph(g, types, spec.features),
+        types,
         t,
         Option::Some(p.pairs),
         p.packing,
@@ -134,7 +131,7 @@ fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked,
     return Result::Ok(
         new Marked(
             new Body(
-                Platform::Linux(cpu, spec.riscv_v),
+                linux_platform(cpu, spec.riscv_v, spec.features),
                 Unwind::Dwarf(frames.relocation, frames.trace.rules.finish()),
                 code,
                 g.blocks[0].params,

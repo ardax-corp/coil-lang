@@ -1,0 +1,19 @@
+// @needs ffi
+// @flags --allow-libc --allow-ffi-exec
+// What C gives back may be a pointer to a function, by the name of its type too.
+type Of = extern fn(int n) -> int;
+
+extern "c" {
+    fn dlsym(int from, string name) -> Of;
+
+    #[symbol("dlsym")]
+    fn dlsym_plain(int from, string name) -> ptr;
+}
+
+test("C gives back a function") {
+    let size = dlsym(0, "labs");
+    let same = dlsym_plain(0, "labs") as Of;
+    if size(-7) != 7 || same(-8) != 8 {
+        raise "another function";
+    }
+}

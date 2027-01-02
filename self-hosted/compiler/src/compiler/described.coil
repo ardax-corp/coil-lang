@@ -1,0 +1,390 @@
+// Machines that a file describes (`--target ./board.toml`), for a system that cannot be in
+// the list of `compiler::target`: `docs/internals/cross-targets.md` has the form of the file.
+// The form, `key = value` without tables, is also that of `kit.toml`.
+use conv::parse_int;
+use env::var;
+use io::file::read_text;
+use io::fs::is_file;
+use text::{Joined, Searchable, Text};
+
+const LETTERS: string = "abcdefghijklmnopqrstuvwxyz";
+
+const CAPITALS: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+enum Value {
+    Words(string),
+    Number(int),
+    List(Vec<string>),
+}
+
+/// The values of such a file by their keys.
+class Fields {
+    all: Vec<(string, Value)>,
+}
+
+impl Fields {
+    pub static fn of(string text) -> Result<Fields, string> {
+        let r = new Reader(text, 0, 1);
+        let out: Vec<(string, Value)> = [];
+        while true {
+            r.skip(true);
+            if r.at == text.len() {
+                return Result::Ok(new Fields(out));
+            }
+            let key = r.name();
+            if key == "" {
+                raise r.wrong("expected `key = value`");
+            }
+            r.skip(false);
+            if !r.take("=") {
+                raise r.wrong("expected `=` after `" + key + "`");
+            }
+            r.skip(false);
+            let value = r.value(key)?;
+            r.skip(false);
+            if r.at < text.len() && !r.take("\n") {
+                raise r.wrong("more after the value of `" + key + "`");
+            }
+            r.line += 1;
+            for (other, _) in out {
+                if other == key {
+                    raise "`" + key + "` is given twice";
+                }
+            }
+            out.push((key, value));
+        }
+    }
+
+    pub fn keys() -> Vec<string> {
+        let out: Vec<string> = [];
+        for (key, _) in self.all {
+            out.push(key);
+        }
+        return out;
+    }
+
+    pub fn get(string key) -> Option<Value> {
+        for (known, value) in self.all {
+            if known == key {
+                return Option::Some(value);
+            }
+        }
+        return Option::None;
+    }
+
+    pub fn words(string key) -> Result<string, string> {
+        return match self.get(key) {
+            Option::Some(Value::Words(s)) => Result::Ok(s),
+            Option::Some(_) => Result::Err("`" + key + "` is not a string"),
+            Option::None => Result::Err("missing `" + key + "`"),
+        };
+    }
+
+    /// The same, or `other` where there is none.
+    pub fn words_or(string key, string other) -> Result<string, string> {
+        return if let Option::None = self.get(key) {
+            Result::Ok(other)
+        } else {
+            self.words(key)
+        };
+    }
+
+    pub fn list(string key) -> Result<Vec<string>, string> {
+        return match self.get(key) {
+            Option::Some(Value::List(l)) => Result::Ok(l),
+            Option::Some(_) => Result::Err("`" + key + "` is not a list of strings"),
+            Option::None => Result::Ok(Vec::new()),
+        };
+    }
+
+    /// Whether `format` is 1, the only one there is so far.
+    pub fn check_format() -> Result<unit, string> {
+        return match self.get("format") {
+            Option::Some(Value::Number(1)) => Result::Ok(()),
+            Option::Some(Value::Number(n)) => Result::Err(
+                "format " + n.show() + "; this coil reads format 1",
+            ),
+            default => Result::Err("missing `format`"),
+        };
+    }
+}
+
+class Reader {
+    text: string,
+    pub at: int,
+    pub line: int,
+}
+
+impl Reader {
+    pub fn wrong(string why) -> string {
+        return "line " + self.line.show() + ": " + why;
+    }
+
+    /// The character here, "" at the end. All that is looked for has one byte.
+    fn next() -> string {
+        return string::slice_bytes(self.text, self.at, self.at + 1)
+            .unwrap_or(
+                if self.at < self.text.len() {
+                    "?"
+                } else {
+                    ""
+                },
+            );
+    }
+
+    pub fn take(string c) -> bool {
+        if self.next() != c {
+            return false;
+        }
+        self.at += 1;
+        return true;
+    }
+
+    /// Passes blanks and comments, and with `lines` the ends of lines.
+    pub fn skip(bool lines) {
+        while true {
+            let c = self.next();
+            if c == "#" {
+                while self.next() != "\n" && self.next() != "" {
+                    self.at += 1;
+                }
+            } else if c == " " || c == "\t" || c == "\r" {
+                self.at += 1;
+            } else if c == "\n" && lines {
+                self.at += 1;
+                self.line += 1;
+            } else {
+                return;
+            }
+        }
+    }
+
+    pub fn name() -> string {
+        let out = "";
+        while self.next() != "" && (LETTERS + CAPITALS + "0123456789_-").contains(self.next()) {
+            out += self.next();
+            self.at += 1;
+        }
+        return out;
+    }
+
+    pub fn value(string key) -> Result<Value, string> {
+        if self.take("\"") {
+            return Result::Ok(Value::Words(self.string()?));
+        }
+        if self.take("[") {
+            let all: Vec<string> = [];
+            while true {
+                self.skip(true);
+                if self.take("]") {
+                    return Result::Ok(Value::List(all));
+                }
+                if !self.take("\"") {
+                    raise self.wrong("`" + key + "`: expected a string or `]`");
+                }
+                all.push(self.string()?);
+                self.skip(true);
+                if !self.take(",") && self.next() != "]" {
+                    raise self.wrong("`" + key + "`: expected `,` or `]`");
+                }
+            }
+        }
+        let digits = "";
+        while self.next() != "" && "0123456789_".contains(self.next()) {
+            if self.next() != "_" {
+                digits += self.next();
+            }
+            self.at += 1;
+        }
+        return match parse_int(digits) {
+            Result::Ok(n) => Result::Ok(Value::Number(n)),
+            Result::Err(_) => Result::Err(
+                self.wrong("`" + key + "`: expected a string, number or list"),
+            ),
+        };
+    }
+
+    /// The rest of a string, whose first `"` is passed.
+    fn string() -> Result<string, string> {
+        let out = "";
+        let from = self.at;
+        while true {
+            let c = self.next();
+            if c == "" || c == "\n" {
+                raise self.wrong("unterminated string");
+            }
+            if c != "\"" && c != "\\" {
+                self.at += 1;
+                continue;
+            }
+            out += string::slice_bytes(self.text, from, self.at).unwrap_or("");
+            self.at += 1;
+            if c == "\"" {
+                return Result::Ok(out);
+            }
+            let e = self.next();
+            out += if e == "\"" || e == "\\" {
+                e
+            } else if e == "n" {
+                "\n"
+            } else if e == "t" {
+                "\t"
+            } else {
+                raise self.wrong("unknown escape `\\" + e + "`");
+            };
+            self.at += 1;
+            from = self.at;
+        }
+    }
+}
+
+/// The folder of this program, once `looks_beside` was told of it.
+static let OWN_FOLDER: string = "";
+
+/// Kits are also looked for beside `program`, which is the path of this one.
+fn looks_beside(string program) {
+    let parts = program.split("/");
+    let _ = parts.pop();
+    OWN_FOLDER = parts.join("/");
+}
+
+/// The folders that have one for each machine, with what programs for it are linked with
+/// (`native::kits`), and `lld`: the first that has something wins.
+fn target_roots() -> Vec<string> {
+    let out: Vec<string> = [];
+    for (folder, below) in [
+        (var("COIL_TARGETS_DIR").unwrap_or(""), ""),
+        (OWN_FOLDER, "/targets"),
+        (var("COIL_HOME").unwrap_or(""), "/targets"),
+        (var("HOME").unwrap_or(var("USERPROFILE").unwrap_or("")), "/.coil/targets"),
+    ] {
+        if folder != "" {
+            out.push(folder + below);
+        }
+    }
+    return out;
+}
+
+/// The file `name` of machine `triple` in the first such folder that has it.
+fn kit_file(string triple, string name) -> Option<string> {
+    for root in target_roots() {
+        let path = root + "/" + triple + "/" + name;
+        if is_file(path).unwrap_or(false) {
+            return Option::Some(path);
+        }
+    }
+    return Option::None;
+}
+
+/// A machine that a file describes.
+class Described {
+    pub path: string,
+    /// It stands for the triple.
+    pub name: string,
+    pub arch: string,
+    /// "elf", "macho" or "coff".
+    pub object: string,
+    pub os: string,
+    pub env: string,
+    /// What the processor has besides what all of its kind have.
+    pub cpu: Vec<string>,
+}
+
+/// What `--target` says with `word`, which names no machine of the list, if it is a file or
+/// one of a kit.
+fn described(string word, Vec<string> taken) -> Result<Option<Described>, string> {
+    let path = if word.ends_with(".toml") || is_file(word).unwrap_or(false) {
+        word
+    } else if let Option::Some(path) = kit_file(word, "target.toml") {
+        path
+    } else {
+        return Result::Ok(Option::None);
+    };
+    let text = match read_text(path) {
+        Result::Ok(text) => text,
+        Result::Err(_) => {
+            raise "cannot read target file `" + path + "`";
+        },
+    };
+    return match description(path, text, taken) {
+        Result::Ok(d) => Result::Ok(Option::Some(d)),
+        Result::Err(why) => Result::Err("target file `" + path + "`: " + why),
+    };
+}
+
+const KEYS: string = "format, name, arch, object, c_abi, cpu, os_name, env, link";
+
+/// What `text` describes. `taken` are the names it may not have.
+fn description(string path, string text, Vec<string> taken) -> Result<Described, string> {
+    let f = Fields::of(text)?;
+    for key in f.keys() {
+        if !(", " + KEYS + ", ").contains(", " + key + ", ") {
+            raise "unknown key `" + key + "` (one of: " + KEYS + ")";
+        }
+    }
+    f.check_format()?;
+    let name = plain("name", f.words("name")?, false)?;
+    for t in taken {
+        if t == name || name == "host" {
+            raise "`name` = \"" + name +
+                  "\" is a target coil already has: give it a name of its own";
+        }
+    }
+    let arch = one_of("arch", f.words("arch")?, ["aarch64", "x86_64"])?;
+    let object = one_of("object", f.words("object")?, ["elf", "macho", "coff"])?;
+    let abi = one_of("c_abi", f.words("c_abi")?, ["aapcs64", "apple-arm64", "sysv64", "win64"])?;
+    let cpu = f.list("cpu")?;
+    for c in cpu {
+        if c == "" || c.contains(",") {
+            raise "`cpu`: `" + c + "` is not a feature name";
+        }
+    }
+    let os = plain("os_name", f.words("os_name")?, false)?;
+    let env = plain("env", f.words_or("env", "")?, true)?;
+    let link = f.words_or("link", "none")?;
+    if link != "none" {
+        raise "`link` = \"" + link + "\": only `none` (the platform's own tools link what `--emit obj` and `--emit lib` write)";
+    }
+    let known = false;
+    for way in [
+        "aarch64 elf aapcs64",
+        "aarch64 macho apple-arm64",
+        "x86_64 elf sysv64",
+        "x86_64 macho sysv64",
+        "x86_64 coff win64",
+    ] {
+        known = known || way == arch + " " + object + " " + abi;
+    }
+    if !known {
+        raise "coil cannot build `" + object + "` objects with `" + abi + "` for `" + arch + "`: aarch64 takes elf with aapcs64 or macho with apple-arm64; x86_64 takes elf or macho with sysv64, or coff with win64";
+    }
+    return Result::Ok(new Described(path, name, arch, object, os, env, cpu));
+}
+
+fn one_of(string key, string value, Vec<string> all) -> Result<string, string> {
+    for a in all {
+        if a == value {
+            return Result::Ok(value);
+        }
+    }
+    let last = all.pop().unwrap_or("");
+    raise "`" + key + "` = \"" + value + "\": " + all.join(", ") + " or " + last;
+}
+
+/// `value` if it can be part of a file's name and of what `target::os()` and the like give.
+fn plain(string key, string value, bool may_be_empty) -> Result<string, string> {
+    let right = may_be_empty || value != "";
+    for i in 0..value.len() {
+        let c = string::slice_bytes(value, i, i + 1).unwrap_or("?");
+        right = right && ((LETTERS + "0123456789_").contains(c) || c == "-" && key == "name");
+    }
+    if right {
+        return Result::Ok(value);
+    }
+    raise "`" + key + "` = \"" + value + "\": use lowercase letters, digits and `_`" + if key ==
+                                                                                          "name" {
+        " or `-`"
+    } else {
+        ""
+    };
+}

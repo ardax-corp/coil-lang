@@ -1,0 +1,560 @@
+// The scripts with which a shell completes the commands, flags and values of a `Command`.
+use command::model::{Command, Flag, Word, values_of};
+use collections::vec::VecEq;
+use text::{Joined, Searchable, Text};
+
+/// The shells there is a script for.
+const SHELLS: string = "bash,zsh,fish,powershell,elvish,nushell,clink";
+
+/// The script for `shell`, which completes the program `c`.
+fn script(string shell, Command c) -> Result<string, string> {
+    // What writes the script for each, by all its names.
+    let writers: Vec<(string, Command -> string)> = [
+        ("bash", bash),
+        ("zsh", zsh),
+        ("fish", fish),
+        ("powershell pwsh", powershell),
+        ("elvish", elvish),
+        ("nushell nu", nushell),
+        ("clink cmd", clink),
+    ];
+    for (names, write) in writers {
+        if names.split(" ").contains(shell) {
+            return Result::Ok(write(c));
+        }
+    }
+    raise "invalid value '" + shell + "' for '<SHELL>' (" + SHELLS.replace_all(",", ", ") + ")";
+}
+
+/// A command and the names that lead to it, each with the other names it has.
+class Place {
+    pub names: Vec<Vec<string>>,
+    pub command: Command,
+}
+
+/// All of `c`, the program itself first.
+fn places(Command c, Vec<Vec<string>> names) -> Vec<Place> {
+    let out: Vec<Place> = [new Place(names, c)];
+    for s in c.seen_commands() {
+        let more = names;
+        more.push(s.names());
+        for p in places(s, more) {
+            out.push(p);
+        }
+    }
+    return out;
+}
+
+/// The name of a shell function for what `names` lead to.
+fn ident(string program, Vec<Vec<string>> names) -> string {
+    let out = "_" + program;
+    for n in names {
+        out += "__" + n[0];
+    }
+    return out.replace_all("-", "_");
+}
+
+/// Each way to name what `names` lead to, from the first alternatives to the last.
+fn spelled(Vec<Vec<string>> names, string between) -> Vec<string> {
+    let out: Vec<string> = [""];
+    for alternatives in names {
+        let more: Vec<string> = [];
+        for before in out {
+            for n in alternatives {
+                more.push(
+                    if before == "" {
+                        n
+                    } else {
+                        before + between + n
+                    },
+                );
+            }
+        }
+        out = more;
+    }
+    return out;
+}
+
+/// Text between single quotes, where a shell writes one in it as `doubled`.
+fn single(string text, string doubled) -> string {
+    return "'" + text.replace_all("'", doubled) + "'";
+}
+
+fn bash(Command c) -> string {
+    let all = places(c, Vec::new());
+    let own = ident(c.name, Vec::new());
+    let steps = "";
+    let cases = "";
+    for p in all {
+        let at = ident(c.name, p.names);
+        for s in p.command.seen_commands() {
+            let more = p.names;
+            more.push(s.names());
+            steps += "            " + at + "," + s.names().join("|" + at + ",") + ")\n" +
+                     "                cmd=\"" + ident(c.name, more) + "\"\n" +
+                     "                ;;\n";
+        }
+        let words: Vec<string> = [];
+        let values = "";
+        for f in p.command.seen_flags() {
+            for s in f.spellings() {
+                words.push(s);
+            }
+            if f.value != "" && !f.joined {
+                values += "                " + f.spellings().join("|") + ")\n" +
+                          "                    " + bash_values(f.hint) + "\n" +
+                          "                    return 0\n                    ;;\n";
+            }
+        }
+        for s in p.command.seen_commands() {
+            for n in s.names() {
+                words.push(n);
+            }
+        }
+        for w in p.command.words {
+            for v in values_of(w.hint) {
+                words.push(v);
+            }
+        }
+        cases += "        " + at + ")\n            case \"${prev}\" in\n" + values +
+                 "            esac\n            opts=\"" + words.join(" ") + "\"\n            ;;\n";
+    }
+    return own + "() {\n    local i cur prev opts cmd\n    COMPREPLY=()\n" +
+           "    if [[ \"${BASH_VERSINFO[0]}\" -ge 4 ]]; then\n        cur=\"$2\"\n    else\n" +
+           "        cur=\"${COMP_WORDS[COMP_CWORD]}\"\n    fi\n    prev=\"$3\"\n    cmd=\"" + own +
+           "\"\n    opts=\"\"\n\n    for i in \"${COMP_WORDS[@]:1:COMP_CWORD-1}\"; do\n" +
+           "        case \"${cmd},${i}\" in\n" + steps + "        esac\n    done\n\n" +
+           "    case \"${cmd}\" in\n" + cases + "    esac\n" +
+           "    # Other words are files, which bash completes itself.\n" +
+           "    if [[ ${cur} == -* || -n $(compgen -W \"${opts}\" -- \"${cur}\") ]]; then\n" +
+           "        COMPREPLY=( $(compgen -W \"${opts}\" -- \"${cur}\") )\n    fi\n}\n\n" + "if [[ \"${BASH_VERSINFO[0]}\" -eq 4 && \"${BASH_VERSINFO[1]}\" -ge 4 || \"${BASH_VERSINFO[0]}\" -gt 4 ]]; then\n" +
+           "    complete -F " + own + " -o nosort -o bashdefault -o default " + c.name +
+           "\nelse\n    complete -F " + own + " -o bashdefault -o default " + c.name + "\nfi\n";
+}
+
+fn bash_values(string hint) -> string {
+    let values = values_of(hint);
+    if values.len() > 0 {
+        return "COMPREPLY=( $(compgen -W \"" + values.join(" ") + "\" -- \"${cur}\") )";
+    }
+    // With nothing of ours bash completes files.
+    return if hint == "dir" {
+        "COMPREPLY=( $(compgen -d -- \"${cur}\") )"
+    } else {
+        "COMPREPLY=()"
+    };
+}
+
+/// Help in a list of zsh's `_arguments`.
+fn zsh_text(string text) -> string {
+    let out = text.replace_all("\\", "\\\\").replace_all("'", "'\\''");
+    for c in ["[", "]", ":", "$", "`"] {
+        out = out.replace_all(c, "\\" + c);
+    }
+    return out;
+}
+
+fn zsh_values(string hint) -> string {
+    let values = values_of(hint);
+    if values.len() > 0 {
+        return "(" + values.join(" ") + ")";
+    }
+    return if hint == "file" {
+        "_files"
+    } else if hint == "dir" {
+        "_files -/"
+    } else if hint == "exe" {
+        "_command_names -e"
+    } else {
+        "_default"
+    };
+}
+
+fn zsh(Command c) -> string {
+    let own = ident(c.name, Vec::new());
+    let out = "#compdef " + c.name + "\n";
+    for p in places(c, Vec::new()) {
+        let at = ident(c.name, p.names);
+        out += "\n" + at + "() {\n    local curcontext=\"$curcontext\" state line\n" +
+               "    typeset -A opt_args\n    _arguments -s -S -C \\\n";
+        for f in p.command.seen_flags() {
+            let more = if f.many {
+                "*"
+            } else {
+                ""
+            };
+            for s in f.spellings() {
+                let value = if f.value == "" {
+                    ""
+                } else if f.joined {
+                    "=-"
+                } else if s.starts_with("--") {
+                    "="
+                } else {
+                    "+"
+                };
+                let what = if f.value == "" {
+                    ""
+                } else if f.joined {
+                    "::" + zsh_text(f.value) + ":" + zsh_values(f.hint)
+                } else {
+                    ":" + zsh_text(f.value) + ":" + zsh_values(f.hint)
+                };
+                out += "        '" + more + s + value + "[" + zsh_text(f.help) + "]" + what +
+                       "' \\\n";
+            }
+        }
+        let commands = p.command.seen_commands();
+        if commands.len() == 0 {
+            for w in p.command.words {
+                out += "        '" + if w.many {
+                    "*"
+                } else {
+                    ""
+                } + "::" + zsh_text(w.name) + ":" + zsh_values(w.hint) + "' \\\n";
+            }
+            out += "        && return 0\n}\n";
+            continue;
+        }
+        out += "        '1: :->command' \\\n        '*::: :->rest' \\\n        && return 0\n" +
+               "    case $state in\n        command)\n            local -a commands\n" +
+               "            commands=(\n";
+        for s in commands {
+            for n in s.names() {
+                out += "                '" + n + ":" + zsh_text(s.about) + "'\n";
+            }
+        }
+        out += "            )\n            _describe -t commands 'command' commands\n";
+        if p.command.words.len() > 0 {
+            out += "            " + zsh_values(p.command.words[0].hint) + "\n";
+        }
+        out += "            ;;\n        rest)\n            words=($line[1] \"${words[@]}\")\n" +
+               "            (( CURRENT += 1 ))\n            case $line[1] in\n";
+        for s in commands {
+            let more = p.names;
+            more.push(s.names());
+            out += "                " + s.names().join("|") + ") " + ident(c.name, more) + " ;;\n";
+        }
+        out += "                *) _default ;;\n            esac\n            ;;\n" +
+               "    esac\n}\n";
+    }
+    return out + "\nif [ \"$funcstack[1]\" = \"" + own + "\" ]; then\n    " + own +
+           " \"$@\"\nelse\n    compdef " + own + " " + c.name + "\nfi\n";
+}
+
+fn fish_text(string text) -> string {
+    return "'" + text.replace_all("\\", "\\\\").replace_all("'", "\\'") + "'";
+}
+
+fn fish(Command c) -> string {
+    let own = "__fish_" + c.name.replace_all("-", "_") + "_at";
+    // The commands that a line names, flags and their values left out.
+    let taking: Vec<string> = [];
+    let out = "";
+    let all = places(c, Vec::new());
+    for p in all {
+        for f in p.command.seen_flags() {
+            if f.value != "" && !f.joined {
+                for s in f.spellings() {
+                    if !(" " + taking.join(" ") + " ").contains(" " + s + " ") {
+                        taking.push(s);
+                    }
+                }
+            }
+        }
+        let at = spelled(p.names, " ");
+        let test = own + " " + single(at.join("|"), "\\'");
+        let commands = p.command.seen_commands();
+        for f in p.command.seen_flags() {
+            out += "complete -c " + c.name + " -n \"" + test + "\"";
+            if f.short != "" {
+                out += " -s " + f.short;
+            }
+            if f.long != "" {
+                out += " -l " + f.long;
+            }
+            out += " -d " + fish_text(f.help);
+            if f.value != "" && !f.joined {
+                out += " -r" + fish_values(f.hint);
+            }
+            out += "\n";
+        }
+        for s in commands {
+            for n in s.names() {
+                out += "complete -c " + c.name + " -n \"" + test + "\" -a " + n + " -d " +
+                       fish_text(s.about) + "\n";
+            }
+        }
+        for w in p.command.words {
+            let values = values_of(w.hint);
+            if values.len() > 0 {
+                out += "complete -c " + c.name + " -n \"" + test + "\" -f -a '" + values.join(" ") +
+                       "'\n";
+            }
+        }
+    }
+    let known: Vec<string> = [];
+    for p in all {
+        for s in spelled(p.names, " ") {
+            if s != "" {
+                known.push(single(s, "\\'"));
+            }
+        }
+    }
+    let first = "# Whether the line is at one of the commands in $argv[1], between `|`.\n" +
+                "function " + own + "\n    set -l at\n    set -l skip 0\n" +
+                "    for word in (commandline -opc)[2..-1]\n" +
+                "        if test $skip = 1\n            set skip 0\n            continue\n" +
+                "        end\n        switch $word\n";
+    if taking.len() > 0 {
+        first += "            case " + taking.join(" ") + "\n                set skip 1\n";
+    }
+    first += "            case '-*'\n            case '*'\n" +
+             "                set -l next (string trim -- \"$at $word\")\n" +
+             "                contains -- \"$next\" " + known.join(" ") +
+             "; and set at \"$next\"\n        end\n    end\n" +
+             "    contains -- \"$at\" (string split '|' -- $argv[1])\nend\n\n";
+    return first + out;
+}
+
+fn fish_values(string hint) -> string {
+    let values = values_of(hint);
+    if values.len() > 0 {
+        return " -f -a '" + values.join(" ") + "'";
+    }
+    return if hint == "dir" {
+        " -f -a \"(__fish_complete_directories)\""
+    } else if hint == "" {
+        ""
+    } else {
+        " -F"
+    };
+}
+
+fn powershell(Command c) -> string {
+    let out = "\nusing namespace System.Management.Automation\n" +
+              "using namespace System.Management.Automation.Language\n\n" +
+              "Register-ArgumentCompleter -Native -CommandName '" + c.name +
+              "' -ScriptBlock {\n    param($wordToComplete, $commandAst, $cursorPosition)\n\n" +
+              "    $commandElements = $commandAst.CommandElements\n    $command = @(\n        '" +
+              c.name + "'\n        for ($i = 1; $i -lt $commandElements.Count; $i++) {\n" +
+              "            $element = $commandElements[$i]\n" +
+              "            if ($element -isnot [StringConstantExpressionAst] -or\n" +
+              "                $element.StringConstantType -ne [StringConstantType]::BareWord -or\n" +
+              "                $element.Value.StartsWith('-') -or\n" +
+              "                $element.Value -eq $wordToComplete) {\n                break\n" +
+              "            }\n            $element.Value\n        }) -join ';'\n\n" +
+              "    $completions = @(switch ($command) {\n";
+    for (at, rows) in candidates(c) {
+        out += "        " + single(at, "''") + " {\n";
+        for (text, help, command) in rows {
+            let t = single(text, "''");
+            out += "            [CompletionResult]::new(" + t + ", " + t +
+                   ", [CompletionResultType]::" + if command {
+                "ParameterValue"
+            } else {
+                "ParameterName"
+            } + ", " + single(
+                if help == "" {
+                    text
+                } else {
+                    help
+                },
+                "''",
+            ) + ")\n";
+        }
+        out += "            break\n        }\n";
+    }
+    return out + "    })\n\n" +
+           "    $completions.Where{ $_.CompletionText -like \"$wordToComplete*\" } |\n" +
+           "        Sort-Object -Property ListItemText\n}\n";
+}
+
+/// For each command, by its names between `;` from the program on, what may follow, what that
+/// is, and whether it is a command.
+fn candidates(Command c) -> Vec<(string, Vec<(string, string, bool)>)> {
+    let out: Vec<(string, Vec<(string, string, bool)>)> = [];
+    for p in places(c, Vec::new()) {
+        let rows: Vec<(string, string, bool)> = [];
+        for f in p.command.seen_flags() {
+            for s in f.spellings() {
+                rows.push((s, f.help, false));
+            }
+        }
+        for s in p.command.seen_commands() {
+            for n in s.names() {
+                rows.push((n, s.about, true));
+            }
+        }
+        for w in p.command.words {
+            for v in values_of(w.hint) {
+                rows.push((v, "", true));
+            }
+        }
+        for at in spelled(p.names, ";") {
+            out.push(
+                (
+                    if at == "" {
+                        c.name
+                    } else {
+                        c.name + ";" + at
+                    },
+                    rows,
+                ),
+            );
+        }
+    }
+    return out;
+}
+
+fn elvish(Command c) -> string {
+    let out = "\nuse builtin;\nuse str;\n\nset edit:completion:arg-completer[" + c.name +
+              "] = {|@words|\n    fn spaces {|n|\n        builtin:repeat $n ' ' | str:join ''\n" +
+              "    }\n    fn cand {|text desc|\n" + "        edit:complex-candidate $text &display=$text' '(spaces (- 14 (wcswidth $text)))$desc\n" +
+              "    }\n    var command = '" + c.name +
+              "'\n    for word $words[1..-1] {\n        if (str:has-prefix $word '-') {\n" +
+              "            break\n        }\n        set command = $command';'$word\n    }\n" +
+              "    var completions = [\n";
+    for (at, rows) in candidates(c) {
+        out += "        &" + single(at, "''") + "= {\n";
+        for (text, help, _) in rows {
+            out += "            cand " + text + " " + single(help, "''") + "\n";
+        }
+        out += "        }\n";
+    }
+    return out + "    ]\n    if (has-key $completions $command) {\n        $completions[$command]\n" +
+           "    } else {\n        edit:complete-filename $words[-1]\n    }\n}\n";
+}
+
+fn nu_type(string hint) -> string {
+    return if hint == "file" || hint == "exe" {
+        "path"
+    } else if hint == "dir" {
+        "directory"
+    } else {
+        "string"
+    };
+}
+
+fn nushell(Command c) -> string {
+    let out = "module completions {\n";
+    for p in places(c, Vec::new()) {
+        for at in spelled(p.names, " ") {
+            let whole = (c.name + " " + at).trim_end();
+            let lists = "";
+            let rows: Vec<(string, string)> = [];
+            for f in p.command.seen_flags() {
+                let name = if f.long == "" {
+                    "-" + f.short
+                } else if f.short == "" {
+                    "--" + f.long
+                } else {
+                    "--" + f.long + "(-" + f.short + ")"
+                };
+                if f.value != "" {
+                    name += ": " + nu_type(f.hint);
+                    if f.values().len() > 0 {
+                        let list = "nu-complete " + whole + " " + f.name();
+                        lists += nu_list(list, f.values());
+                        name += "@\"" + list + "\"";
+                    }
+                }
+                rows.push((name, f.help));
+            }
+            for w in p.command.words {
+                let name = if w.many {
+                    "..." + w.name
+                } else {
+                    w.name + "?"
+                } + ": " + nu_type(w.hint);
+                if w.values().len() > 0 {
+                    let list = "nu-complete " + whole + " " + w.name;
+                    lists += nu_list(list, w.values());
+                    name += "@\"" + list + "\"";
+                }
+                rows.push((name, w.help));
+            }
+            out += "\n" + lists + "  # " + p.command.about + "\n  export extern \"" + whole +
+                   "\" [\n";
+            for (name, help) in rows {
+                out += "    " + name + " # " + help + "\n";
+            }
+            out += "  ]\n";
+        }
+    }
+    return out + "}\n\nexport use completions *\n";
+}
+
+fn nu_list(string name, Vec<string> values) -> string {
+    return "  def \"" + name + "\" [] {\n    [ \"" + values.join("\" \"") + "\" ]\n  }\n\n";
+}
+
+fn lua(string text) -> string {
+    return "\"" + text.replace_all("\\", "\\\\").replace_all("\"", "\\\"") + "\"";
+}
+
+fn lua_values(string hint) -> string {
+    let values = values_of(hint);
+    if values.len() > 0 {
+        let out: Vec<string> = [];
+        for v in values {
+            out.push(lua(v));
+        }
+        return "{" + out.join(", ") + "}";
+    }
+    return if hint == "dir" {
+        "clink.dirmatches"
+    } else {
+        "clink.filematches"
+    };
+}
+
+/// For `cmd` of Windows with Clink.
+fn clink(Command c) -> string {
+    // What a matcher names is above it.
+    let all = places(c, Vec::new());
+    let out = "-- Clink completions for " + c.name +
+              " (cmd.exe). Put this file in a Clink scripts directory\n" +
+              "-- (`clink info` lists them).\n";
+    for i in 0..all.len() {
+        let p = all[all.len() - 1 - i];
+        let first: Vec<string> = [];
+        let flags: Vec<string> = [];
+        let told: Vec<string> = [];
+        for s in p.command.seen_commands() {
+            let more = p.names;
+            more.push(s.names());
+            for n in s.names() {
+                first.push(lua(n) + " .. " + ident("m", more));
+                told.push("[" + lua(n) + "] = " + lua(s.about));
+            }
+        }
+        for f in p.command.seen_flags() {
+            for s in f.spellings() {
+                flags
+                    .push(
+                        if f.value == "" || f.joined {
+                            lua(s)
+                        } else {
+                            lua(s) + " .. clink.argmatcher():addarg(" + lua_values(f.hint) + ")"
+                        },
+                    );
+                told.push("[" + lua(s) + "] = " + lua(f.help));
+            }
+        }
+        out += if p.names.len() == 0 {
+            "clink.argmatcher(" + lua(c.name) + ")\n"
+        } else {
+            "local " + ident("m", p.names) + " = clink.argmatcher()\n"
+        };
+        if first.len() > 0 {
+            out += "    :addarg({" + first.join(", ") + "})\n";
+        } else if p.command.words.len() > 0 {
+            out += "    :addarg(" + lua_values(p.command.words[0].hint) + ")\n    :loop()\n";
+        }
+        out += "    :addflags({" + flags.join(", ") + "})\n    :adddescriptions({" + told.join(
+            ", ",
+        ) + "})\n";
+    }
+    return out;
+}

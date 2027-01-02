@@ -1,0 +1,90 @@
+use command::parse::parse;
+use command::shells::script;
+use command::spec::read_spec;
+use command::spec::with_those_of;
+use command::table::coil;
+use tests::assert;
+use text::{Joined, Searchable};
+
+const TOOL: string = "# a tool\ncmd\ttool\tA tool\nflag\t\tverbose\tv\t\t\tSay more\ncmd\tbuild\tBuild it\nalias\tbuild\tb\nflag\tbuild\tlevel\tl\tLEVEL\tvalues:fast,small\tHow fast\narg\tbuild\tFILE\tfile\t1\tThe files\ncmd\tcache\tThe cache\r\ncmd\tcache gc\tClean\nlike\tcache gc\tcompletions\n";
+
+fn why(string spec) -> string {
+    return match read_spec(spec, coil()) {
+        Result::Ok(_) => "",
+        Result::Err(why) => why,
+    };
+}
+
+test("a spec has commands, other names, flags, words and those of coil") {
+    let c = read_spec(TOOL, coil())?;
+    assert!(c.name == "tool" && c.about == "A tool");
+    let p = parse(c, ["b", "-lfast", "x", "y"])?;
+    assert!(p.path.join(" ") == "build" && p.words.join(" ") == "x y");
+    assert!(p.get("level").unwrap_or("") == "fast");
+    let gc = c.at(["cache", "gc"]).unwrap_or(c);
+    assert!(gc.flags[0].long == "spec" && gc.words[0].name == "SHELL");
+    assert!(c.at(["cache"]).unwrap_or(c).about == "The cache");
+    let needs = match parse(c, ["cache"]) {
+        Result::Ok(_) => "",
+        Result::Err(why) => why,
+    };
+    assert!(needs.contains("`tool cache` requires a subcommand (gc)"));
+}
+
+test("a spec that is wrong says where") {
+    assert!(why("") == "the spec is empty");
+    assert!(why("flag\t\tx\n").contains("spec line 1: the spec must start with"));
+    assert!(why("cmd\tt\tT\nflag\tno\tx\n").contains("spec line 2: `no` is used before"));
+    assert!(why("cmd\tt\tT\n\nflag\t\tx\t\tV\tany\n") == "spec line 3: unknown hint `any`");
+    assert!(why("cmd\tt\tT\nlike\t\tnope\n").contains("there is no `nope`"));
+    assert!(why("cmd\tt\tT\nflags\t\tx\n").contains("unknown record `flags`"));
+}
+
+test("every shell has a script with the commands, flags and values") {
+    let c = read_spec(TOOL, coil())?;
+    for shell in [
+        "bash",
+        "zsh",
+        "fish",
+        "powershell",
+        "pwsh",
+        "elvish",
+        "nushell",
+        "nu",
+        "clink",
+        "cmd",
+    ] {
+        let text = script(shell, c)?;
+        for word in ["build", "gc", "level", "verbose"] {
+            assert!(text.contains(word), shell + " has no " + word);
+        }
+        // These two complete a name alone.
+        if !shell.starts_with("p") && shell != "elvish" {
+            assert!(text.contains("fast") && text.contains("small"), shell + " has no values");
+        }
+    }
+    let none = match script("tcsh", c) {
+        Result::Ok(_) => "",
+        Result::Err(why) => why,
+    };
+    assert!(none.contains("'tcsh'") && none.contains("bash, zsh, fish"));
+}
+
+test("text in a script is quoted as the shell wants it") {
+    let c = read_spec("cmd\tt\tT\nflag\t\tx\t\t\t\tIt's [a] \"b\" $c `d` \\e: f\n", coil())?;
+    assert!((script("zsh", c)?).contains("It'\\''s \\[a\\] \"b\" \\$c \\`d\\` \\\\e\\: f"));
+    assert!((script("fish", c)?).contains("'It\\'s [a] \"b\" $c `d` \\\\e: f'"));
+    assert!((script("powershell", c)?).contains("'It''s [a]"));
+    assert!((script("elvish", c)?).contains("'It''s [a]"));
+    assert!((script("clink", c)?).contains("\"It's [a] \\\"b\\\" $c `d` \\\\e: f\""));
+}
+
+test("the flags of a tool are those it says") {
+    let theirs = read_spec("cmd\tcoil-fmt\tx\nflag\t\tcheck\t\t\t\tOnly look\n", coil())?;
+    let c = coil();
+    let i = c.index("fmt").unwrap_or(0);
+    c.commands[i] = with_those_of(c.commands[i], theirs);
+    assert!((script("bash", c)?).contains("--check"));
+    // It still gets all that follows.
+    assert!((parse(c, ["fmt", "--new"])?).rest.join(" ") == "--new");
+}

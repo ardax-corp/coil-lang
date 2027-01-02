@@ -5,7 +5,6 @@ use compiler::compile::compile;
 use compiler::compile::compile_for;
 use compiler::target::machine_of;
 use link::archive::VERSION;
-use link::exports::exported;
 use link::link::Linked;
 use link::link::Piece;
 use link::link::link;
@@ -62,6 +61,15 @@ test("a static is made before main, and one nobody reads is not") {
     assert!(l.startup.len() == 1);
     assert!(names(l).contains("__module_setup"));
     assert!(!names(l).contains("$A") && !names(l).contains("$C"));
+}
+
+test("a static nobody reads is made where anyone could tell") {
+    let l = linked(
+        "class Res { pub n: int } impl Res { fn drop() { } } enum One { None, Of(Res) } fn two(int n) -> Vec<int> { return [n]; } fn half(int n) -> int { return 9 / n; } static let Calls: Vec<int> = two(2); static let Ends: Res = new Res(1); static let Holds: Vec<Res> = [new Res(2)]; static let Traps: int = half(0); static let Empty: Vec<Res> = []; fn main() { }",
+    )?;
+    let all = names(l);
+    assert!(all.contains("$Ends") && all.contains("$Holds") && all.contains("$Traps"), all);
+    assert!(!all.contains("$Calls") && !all.contains("$Empty"), all);
 }
 
 test("functions of one name get names of their own") {
@@ -162,37 +170,15 @@ test("threads, tasks and handles are in the program") {
     optimize(l.section);
 }
 
-/// With the functions it has for C.
-fn with_exports(string source) -> Result<Linked, string> {
-    let (plain, names) = exported(source);
-    return link(
-        [new Piece(compile(plain), "", ["a.coil"], false, names)],
-        false,
-        Memory::counting(),
-    );
-}
-
 test("a function for C is in the program though nothing calls it") {
     let source = "class C { pub n: int }\n/// Not extern.\nextern fn scale(int x, float f) -> float { return f; }\n" + "#[inline(never)] extern fn made(string s, C c, bool b) { } fn other() { } fn main() { }";
-    let (plain, found) = exported(source);
-    assert!(plain.len() == source.len() && plain.contains("/// Not extern.\n       fn scale"));
-    assert!(found.len() == 2);
-    let l = with_exports(source)?;
+    let l = linked(source)?;
     optimize_program(l.section, l.roots());
     let all = names(l);
     assert!(all.contains("scale ") && all.contains("made ") && !all.contains("other"));
     // `ExportSig::encode`: the result, how many there are, and each.
     assert!(l.exports[0].symbol == "scale" && l.exports[0].sig == (2 | 2 << 3 | 1 << 8 | 2 << 11));
     assert!(l.exports[1].sig == (3 << 3 | 5 << 8 | 6 << 11 | 3 << 14));
-}
-
-test("what C has no form of is not for it") {
-    let why = with_exports("extern fn f(Vec<int> v) { } fn main() { }").err().unwrap_or("");
-    assert!(why.contains("`extern fn f`"), why);
-    let why = with_exports("extern fn f() -> (int, int) { return (1, 2); } fn main() { }")
-        .err()
-        .unwrap_or("");
-    assert!(why.contains("result"), why);
 }
 
 test("a parameter has its name for a debugger, and one of two words none") {
