@@ -160,7 +160,7 @@ impl Twins {
         let look = Look::of(from);
         let gives = look.gives(own, self);
         if gives.is_none() {
-            gives = look.gives_cases(self);
+            gives = look.gives_cases(own, self);
         }
         let takes = look.takes(own, self);
         if gives.is_some() || takes.len() > 0 {
@@ -1056,7 +1056,7 @@ impl Look {
 
     /// The words of a result that is an object in some cases, or an instance of
     /// an enum, if it is made in the function each time.
-    pub fn gives_cases(Twins twins) -> Option<Gives> {
+    pub fn gives_cases(int own, Twins twins) -> Option<Gives> {
         let what = match self.f.ret? {
             Ty::NicheOpt => Kind::Some,
             Ty::NicheRes => Kind::Ok,
@@ -1083,6 +1083,15 @@ impl Look {
                     continue;
                 }
                 let op = self.made[m.root]?;
+                // One object less is nothing for a tree, which may go at one time if it is
+                // whole (`opt::regions`).
+                for v in reads(op) {
+                    if let Option::Some(from) = self.made[self.first(v)] {
+                        if called(from) == own {
+                            return Option::None;
+                        }
+                    }
+                }
                 let g = self.words_of(m.root, op, elems_in(op))?;
                 objects.push(m.case);
                 for k in 0..g.width {

@@ -50,6 +50,19 @@ fn fast_byte_at(int ctx, int s, int at) -> int {
     return load8(wrapping_add(text_bytes(s), at));
 }
 
+// `vec_drain` where the last elements of an array of words that are no objects go.
+#[no_alloc]
+fn fast_vec_drain(int ctx, int o, int from, int to) -> int {
+    if o != 0 && load8(o) == KIND_ARRAY &&
+       load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT)) == LAYOUT_ARRAY_WORDS_TAG &&
+       !owns_elements(o, LAYOUT_ARRAY_WORDS_TAG) && from >= 0 && from < to &&
+       to == load64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT)) {
+        store64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT), from);
+        return 0;
+    }
+    return vec_drain(ctx, o, from, to);
+}
+
 // `map_find` with what the table and the keys say read once.
 #[no_alloc]
 fn fast_map_find(int ctx, int t, int keys, int h, int k, int mode) -> int {
@@ -450,10 +463,13 @@ fn fast_field_any(int ctx, int addr, int slot, int value) -> int {
     return 0;
 }
 
+// An object with more slots than this has them elsewhere (`fill_store` of the runtime).
+const INLINE_SLOTS: int = 4;
+
 // Slot `slot` of an instance, a tuple or a value of an enum.
 #[no_alloc]
 fn fast_slot(int addr, int slot) -> int {
-    if load8(wrapping_add(addr, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
+    if slot < INLINE_SLOTS && load8(wrapping_add(addr, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
         return load64(wrapping_add(addr, wrapping_add(LAYOUT_STORE_SLOTS_AT, wrapping_mul(slot, 8))));
     }
     return load64(
@@ -467,7 +483,8 @@ fn fast_place(int addr, int slot) -> int {
     if addr == 0 || addr & 7 != 0 || load8(addr) != KIND_INSTANCE {
         return 0;
     }
-    if load8(wrapping_add(addr, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
+    if slot < INLINE_SLOTS &&
+       load8(wrapping_add(addr, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
         return wrapping_add(addr, wrapping_add(LAYOUT_STORE_SLOTS_AT, wrapping_mul(slot, 8)));
     }
     return wrapping_add(load64(wrapping_add(addr, LAYOUT_STORE_SPILL_PTR_AT)), wrapping_mul(slot, 8));

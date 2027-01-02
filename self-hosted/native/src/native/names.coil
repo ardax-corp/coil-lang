@@ -134,7 +134,7 @@ const WITH_HOW: int = 2;
 /// The natives that are called at their own function of the runtime, that function, and
 /// what it takes before the native's words. None is of a stream and none may block.
 static let DIRECT: Vec<(string, string, int)> = [
-    ("vec_drain", "coil_rt::vec_drain", WITH_CTX),
+    ("vec_drain", "coil_rt::fast_vec_drain", WITH_CTX),
     ("vec_rotate_in", "coil_rt::vec_rotate_in", WITH_CTX),
     ("vec_clear", "coil_rt::vec_clear", WITH_CTX),
     ("vec_insert", "coil_rt::vec_insert", WITH_CTX),
