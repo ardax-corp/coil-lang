@@ -1227,7 +1227,7 @@ fn put_ffi_tables(
     let rows = open_callbacks(l, outside);
     for k in outside.callbacks {
         if let Option::Some(t) = callback_types(k.aux) {
-            let g = entry_graph(t, "coil_native_callback", k.body, k.aux)?;
+            let g = entry_graph(t, "coil_native_callback", label_of(l, k.body), k.aux)?;
             let _ = put(m.graph(outside.callback(k.body, k.aux), g))?;
         } else {
             raise "a callback of signature " + k.aux.show();
@@ -1237,7 +1237,7 @@ fn put_ffi_tables(
         let words: Vec<int> = [];
         let to: Vec<Pointer> = [];
         for k in rows {
-            words.push(k.body);
+            words.push(label_of(l, k.body));
             words.push(k.aux);
             to.push(new Pointer(8 * words.len(), outside.callback(k.body, k.aux), 0));
             words.push(0);
@@ -1254,6 +1254,15 @@ fn put_ffi_tables(
         0
     };
     return Result::Ok(new FfiTables(shapes.len() > 0, linked, rows.len()));
+}
+
+/// What a value has for the function of body `body`, by which the runtime finds it.
+fn label_of(Linked l, int body) -> int {
+    return if body == CLOSURE {
+        body
+    } else {
+        l.section.bodies[body].entry ?? body
+    };
 }
 
 /// The code that goes on in the function whose address is behind `stack` words on the
