@@ -39,6 +39,7 @@ use compiler::target::this_target;
 use env::{args, exit, var};
 use io::file::write_bytes;
 use io::fs::read_link;
+use io::fs::realpath;
 use io::sync::eprintln;
 use io::sync::print;
 use io::sync::println;
@@ -70,6 +71,7 @@ use native::mutate::mutate;
 use native::mutate::options_of;
 use native::runtimes::Runtimes;
 use native::suite::Suite;
+use string::slice_bytes;
 use syntax::report::{Form, message_told, quoted};
 use text::{Searchable, Text};
 
@@ -90,10 +92,22 @@ fn main() {
         }
         // The mistake is the program's or the caller's, so there is no trace of this one.
         if why != "" {
-            let _ = eprintln(why.trim_end());
+            let _ = eprintln(as_error(why.trim_end()));
         }
         exit(1);
     }
+}
+
+/// `why` with `error: ` before it, unless it says so itself as what is wrong in a source does.
+fn as_error(string why) -> string {
+    let said = why.starts_with("error:") ||
+               why.starts_with("Error:") ||
+               why.starts_with("Warning:");
+    return if said {
+        why
+    } else {
+        "error: " + why
+    };
 }
 
 fn run(Vec<string> given) -> Result<unit, string> {
@@ -163,6 +177,7 @@ fn compiled(Builder make, string file) -> Result<Linked, string> {
             } else if l.warnings != "" {
                 let _ = eprintln(l.warnings.trim_end());
             }
+            l.files = below_here(l.files);
             Result::Ok(l)
         },
         Result::Err(why) => {
@@ -173,6 +188,21 @@ fn compiled(Builder make, string file) -> Result<Linked, string> {
             Result::Err(why)
         },
     };
+}
+
+/// `files` with the whole paths below the folder this process works in by what they are there,
+/// which is what a program that panics says. Either may go through a link.
+fn below_here(Vec<string> files) -> Vec<string> {
+    let here = realpath(".").unwrap_or("");
+    for i in 0..files.len() {
+        if files[i].starts_with("/") && here != "" {
+            let real = realpath(files[i]).unwrap_or("");
+            if real.starts_with(here + "/") {
+                files[i] = slice_bytes(real, here.len() + 1, real.len()).unwrap_or(files[i]);
+            }
+        }
+    }
+    return files;
 }
 
 /// Runs `program` with the words for it, and ends with its status.

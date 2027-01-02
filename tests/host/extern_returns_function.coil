@@ -1,5 +1,5 @@
 // @needs ffi
-// @flags --allow-libc
+// @flags --allow-libc --allow-ffi-exec
 // What C gives back may be a pointer to a function, by the name of its type too.
 type Of = extern fn(int n) -> int;
 
