@@ -1,0 +1,132 @@
+// A program as an editor asks for it: checked even where some of it cannot be read.
+use compiler::compile::examine;
+use compiler::compile::look_inside;
+use compiler::effects::effects_of;
+use compiler::expand::no_macros;
+use compiler::target::this_target;
+use compiler::types::ty_text;
+use tests::assert;
+use text::{Joined, Searchable};
+
+fn file(string path) -> Option<string> {
+    return if path == "a/b" {
+        Option::Some("fn twice(int x) -> int {\n    return x * 2;\n}\n")
+    } else {
+        Option::None
+    };
+}
+
+/// The codes of what is wrong, by module.
+fn codes(string source, bool anyway) -> string {
+    let x = examine(source, file, no_macros(this_target()), anyway);
+    let out: Vec<string> = [];
+    for f in x.found {
+        for d in f.diagnostics {
+            out.push(f.module + ":" + d.code);
+        }
+    }
+    return out.join(" ");
+}
+
+static let BROKEN: string = "use a::b::twice;\nfn f() -> int {\n    let n = twice(1);\n    return n + ;\n}\n\nfn g() -> bool {\n    return twice(2);\n}\n";
+
+test("what cannot be read ends it, unless it is to go on") {
+    let macros = no_macros(this_target());
+    assert!(examine(BROKEN, file, macros, false).checked.is_none());
+    let x = examine(BROKEN, file, macros, true);
+    assert!(x.modules.modules.len() > 1);
+    let types: Vec<string> = [];
+    match x.checked {
+        Option::Some(c) => {
+            for l in c.locals[0] {
+                types.push(l.name + ": " + ty_text(l.ty));
+            }
+        },
+        Option::None => {},
+    }
+    assert!(types.join(", ") == "n: int");
+}
+
+test("what is wrong with the memory of the program is found too") {
+    assert!(codes("#[allocator] fn main() { }", false) == ":E0416");
+}
+
+test("what is wrong with the types is left out where the text is") {
+    let text = codes(BROKEN, false);
+    assert!(text != "" && !text.contains("E0200"));
+    assert!(codes(BROKEN, true) == text);
+}
+
+test("a program without mistakes has what is in its functions") {
+    let macros = no_macros(this_target());
+    let fine = "use a::b::twice;\nfn main() {\n    let n = twice(1);\n}\n";
+    let x = examine(fine, file, macros, true);
+    match x.checked {
+        Option::Some(c) => {
+            assert!(look_inside(c, x.modules, x.found, []).is_some());
+        },
+        Option::None => {
+            assert!(false);
+        },
+    }
+    // Only the bodies show that `s` has no value there.
+    let bare = "fn main() {\n    let s: string;\n    let t = s;\n}\n";
+    let y = examine(bare, file, macros, true);
+    match y.checked {
+        Option::Some(c) => {
+            let found = y.found;
+            assert!(found[0].diagnostics.len() == 0);
+            assert!(look_inside(c, y.modules, found, []).is_none());
+            assert!(found[0].diagnostics.len() == 1);
+        },
+        Option::None => {
+            assert!(false);
+        },
+    }
+}
+
+test("what a function does is said in a line") {
+    let source = "static let HITS: int = 0;
+fn bump(int x) -> int {
+    HITS = HITS + 1;
+    return x;
+}
+fn twice(int x, int -> int f) -> int {
+    return f(f(x));
+}
+fn add2(int x) -> int {
+    return twice(x, fn (int y) => y + 1);
+}
+fn two<T>(T x, T -> int f) -> int {
+    return f(x) + f(x);
+}
+shared class Log { pub n: int }
+fn count(Log l) {
+    l.n += 1;
+}
+";
+    let x = examine(source, file, no_macros(this_target()), true);
+    let c = match x.checked {
+        Option::Some(c) => c,
+        Option::None => panic "not checked",
+    };
+    let inside = match look_inside(c, x.modules, x.found, []) {
+        Option::Some(i) => i,
+        Option::None => panic "a mistake",
+    };
+    let out: Vec<string> = [];
+    for i in 0..c.functions.len() {
+        if c.functions[i].module == 0 {
+            if let Option::Some(text) = effects_of(c, inside.trees, inside.made, inside.natives, i) {
+                out.push(c.functions[i].name + " " + text);
+            }
+        }
+    }
+    let all = out.join("\n");
+    assert!(all.contains("bump uses {read, mutate}: "));
+    assert!(all.contains("static `HITS`"));
+    assert!(all.contains("\ntwice pure apart from its parameters: calls parameter `f`\n"));
+    assert!(all.contains("\nadd2 pure\n"));
+    assert!(all.contains("\ntwo pure apart from its parameters: calls parameter `f`\n"));
+    assert!(all.contains("\ncount "));
+}

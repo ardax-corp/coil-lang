@@ -4,10 +4,16 @@
 // Both are done before anything else looks at a module, so a branch that is not taken
 // may name what does not exist.
 use compiler::grants::Permits;
+use compiler::described::Described;
+use compiler::described::described;
 use compiler::heap::MOST_BYTES;
 use compiler::grants::nothing;
 use compiler::outside::Grant;
+use compiler::outside::Keeping;
 use compiler::outside::grant;
+use compiler::outside::no_keeping;
+use compiler::packages::Packages;
+use compiler::packages::no_packages;
 use conv::parse_int;
 use compiler::stage::{Edit, Part, replace};
 use syntax::ast::Arg;
@@ -28,6 +34,7 @@ use syntax::walk::Node;
 use syntax::walk::children;
 use syntax::walk::roots;
 use compiler::outside::SECONDS;
+use collections::vec::VecEq;
 use target;
 use text::{Joined, Searchable};
 
@@ -39,6 +46,10 @@ class Target {
     pub env: string,
     pub pointer_width: int,
     pub endian: string,
+    /// Its name for `--target`.
+    pub triple: string,
+    /// The file that describes it, if one does.
+    pub described: Option<Described>,
     /// Each a name and its value, as `--define` gives them.
     pub defines: Vec<(string, string)>,
     /// What code that runs while compiling may do.
@@ -49,6 +60,8 @@ class Target {
     pub memory: int,
     /// How many seconds each may take, where it reads files or the like.
     pub seconds: int,
+    /// Whether and where what they come to is kept.
+    pub keeps: Keeping,
     /// What the program may do when it runs.
     pub may: Permits,
     /// Whether a function also says where its blocks end and where what cannot go wrong is,
@@ -57,12 +70,26 @@ class Target {
     /// Whether to note the statement that each operation is for, as debuggers and the
     /// report on copies want it.
     pub marks: bool,
+    /// Which contracts are checked when the program runs (`compiler::levels`).
+    pub contracts: int,
+    /// The packages that its modules are in.
+    pub packages: Packages,
+    /// Whether to tell what is known of each function (`Program.facts`).
+    pub facts: bool,
     /// The folder with the compiler's modules that are files, `--prelude`. Without one
     /// (`""`) a program cannot use them.
     pub prelude: string,
     /// Whether calls with known arguments are computed (`compiler::fold`).
     pub folds: bool,
 }
+
+/// No clause is checked.
+const OFF: int = 0;
+
+/// Those that a caller must see to.
+const REQUIRES: int = 1;
+
+const ALL: int = 2;
 
 /// So many end in a few seconds.
 const STEPS: int = 100000000;
@@ -76,13 +103,19 @@ fn this_target() -> Target {
         target::env(),
         target::pointer_width(),
         target::endian(),
+        triple_of(target::arch(), target::os(), target::env()),
+        Option::None,
         Vec::new(),
         Vec::new(),
         STEPS,
         MOST_BYTES,
         SECONDS,
+        no_keeping(),
         nothing(),
         false,
+        false,
+        ALL,
+        no_packages(),
         false,
         "",
         false,
@@ -93,52 +126,61 @@ fn this_target() -> Target {
 /// `target::env()` of each.
 static let TRIPLES: Vec<(string, string, string, string)> = [
     ("x86_64-unknown-linux-gnu", "x86_64", "linux", "gnu"),
-    ("x86_64-unknown-linux-musl", "x86_64", "linux", "musl"),
     ("aarch64-unknown-linux-gnu", "aarch64", "linux", "gnu"),
-    ("aarch64-unknown-linux-musl", "aarch64", "linux", "musl"),
     ("riscv64gc-unknown-linux-gnu", "riscv64", "linux", "gnu"),
+    ("x86_64-unknown-linux-musl", "x86_64", "linux", "musl"),
+    ("aarch64-unknown-linux-musl", "aarch64", "linux", "musl"),
     ("x86_64-apple-darwin", "x86_64", "macos", ""),
     ("aarch64-apple-darwin", "aarch64", "macos", ""),
     ("x86_64-pc-windows-gnu", "x86_64", "windows", "gnu"),
+    ("aarch64-linux-android", "aarch64", "android", ""),
+    ("x86_64-linux-android", "x86_64", "android", ""),
+    ("aarch64-apple-ios", "aarch64", "ios", ""),
+    ("aarch64-apple-ios-sim", "aarch64", "ios", ""),
+    ("x86_64-pc-windows-msvc", "x86_64", "windows", "msvc"),
     ("wasm32-wasip1", "wasm32", "wasi", ""),
 ];
+
+fn triples() -> Vec<string> {
+    let out: Vec<string> = [];
+    for (name, _, _, _) in TRIPLES {
+        out.push(name);
+    }
+    return out;
+}
+
+/// The first of them with this, or "".
+fn triple_of(string arch, string os, string env) -> string {
+    for (name, a, o, e) in TRIPLES {
+        if a == arch && o == os && e == env {
+            return name;
+        }
+    }
+    return "";
+}
+
+/// The systems that the runtime has parts of its own for.
+static let UNIXES: Vec<string> = ["linux", "android", "macos", "ios", "freebsd"];
 
 /// The machine that `--target` names among `words`, or else this one.
 fn target_of(Vec<string> words) -> Result<Target, string> {
     let t = this_target();
     for i in 0..words.len() - 1 {
-        if words[i] != "--target" || words[i + 1] == "host" {
-            continue;
+        if words[i] == "--target" && words[i + 1] != "host" {
+            t.aim(words[i + 1])?;
         }
-        let known = false;
-        let all = "";
-        for (name, arch, os, env) in TRIPLES {
-            all += " " + name;
-            if name == words[i + 1] {
-                known = true;
-                t.arch = arch;
-                t.os = os;
-                t.env = env;
-            }
-        }
-        if !known {
-            raise "no target `" + words[i + 1] + "`, only host" + all;
-        }
-        t.family = if t.os == "windows" {
-            "windows"
-        } else if t.arch == "wasm32" {
-            "wasm"
-        } else {
-            "unix"
-        };
-        t.pointer_width = if t.arch == "wasm32" {
-            32
-        } else {
-            64
-        };
-        t.endian = "little";
     }
     return Result::Ok(t);
+}
+
+/// The level that `--contracts NAME` names.
+fn level_of(string name) -> Option<int> {
+    for (known, level) in [("off", OFF), ("requires", REQUIRES), ("all", ALL)] {
+        if known == name {
+            return Option::Some(level);
+        }
+    }
+    return Option::None;
 }
 
 /// `NAME` or `NAME=VALUE`.
@@ -168,10 +210,57 @@ fn machine_of(Vec<string> words, string source) -> Target {
 }
 
 impl Target {
+    /// Makes it the machine that `word` names.
+    pub fn aim(string word) -> Result<unit, string> {
+        self.triple = "";
+        for (name, arch, os, env) in TRIPLES {
+            if name == word {
+                self.triple = name;
+                self.arch = arch;
+                self.os = os;
+                self.env = env;
+            }
+        }
+        if self.triple == "" {
+            self.described = described(word, triples())?;
+            if let Option::Some(d) = self.described {
+                self.triple = d.name;
+                self.arch = d.arch;
+                self.os = d.os;
+                self.env = d.env;
+            } else {
+                raise "unknown target `" + word + "`; one of: " + triples().join(", ") +
+                      " (or `host`, or a `target.toml` describing one)";
+            }
+        }
+        self.family = if self.os == "windows" {
+            "windows"
+        } else if UNIXES.contains(self.os) {
+            "unix"
+        } else if self.arch == "wasm32" {
+            "wasm"
+        } else {
+            // The runtime reaches it through the functions of `coil_platform.h`.
+            "platform"
+        };
+        self.pointer_width = if self.arch == "wasm32" {
+            32
+        } else {
+            64
+        };
+        // The low byte of a word comes first in all of them.
+        self.endian = "little";
+        return Result::Ok(());
+    }
+
     pub fn take(Vec<string> words) {
         self.may.take(words);
+        for i in 0..words.len() {
+            self.keeps.take(words, i);
+        }
         for w in words {
             self.ends = self.ends || w == "--coverage";
+            self.facts = self.facts || w == "--effects";
             self.folds = self.folds || w == "--opt";
             self.marks = self.marks || w == "--cow-report";
         }
@@ -182,6 +271,8 @@ impl Target {
                 self.prelude = words[i + 1];
             } else if words[i] == "--strip-symbols" {
                 self.marks = self.marks || words[i + 1] == "none";
+            } else if words[i] == "--contracts" {
+                self.contracts = level_of(words[i + 1]).unwrap_or(self.contracts);
             } else if words[i] == "--fold-calls" {
                 self.folds = self.folds && words[i + 1] != "off";
             } else if words[i] == "--comptime-steps" {

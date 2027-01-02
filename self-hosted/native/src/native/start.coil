@@ -16,11 +16,15 @@ use native::code::Code;
 use native::hosted::MARK;
 use native::layout::CTX_BAIL;
 use native::layout::CTX_STACK_LIMIT;
+use native::hosts::HOST_CALLS;
+use native::hosts::LOADER_CALLS;
+use native::hosts::NEW_RUNTIME;
 use native::page::SETUP;
 use native::page::drive;
 use native::page::page_of;
 use native::page::put_page;
 use native::stubs::put_stubs;
+use native::tables::HEAP_BYTES;
 use native::wasm::MODULE_START;
 use native::whole::NEXT_FRAME;
 use native::wasm::module_start;
@@ -34,6 +38,9 @@ use string::to_bytes;
 
 /// The function that runs the program, an entry like those of its bodies.
 const START: string = "coil_aot_start";
+
+/// The function of the thread that `main` starts for Android.
+const APART: string = "coil_native_main";
 
 /// In the state of the runtime: the stack `init` made for the program, or 0, and the
 /// limit of the stack at hand.
@@ -57,17 +64,30 @@ const COMBINE: int = 0x517cc1b727220a95;
 /// Puts the code that starts the program into `m`.
 fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
     let wasm = m.machine.is_wasm();
+    if wasm && l.is_library() && l.exports.len() == 0 {
+        raise "a module without `main` and without an `extern fn`, which nobody can call";
+    }
     if !wasm {
         put_stubs(m)?;
     }
     put(m, "coil_hash_bytes", hash_graph()?)?;
-    put(m, "coil_runtime_new", nothing_graph()?)?;
-    let main = l.main.unwrap_or(-1);
-    // A host may have functions to call in one without it.
-    if main < 0 && !(wasm && l.exports.len() > 0) {
-        raise "a program without `main`";
+    put(m, START, start_graph(l, l.main)?)?;
+    if m.machine.has_host(l) {
+        put(m, "coil_runtime_new", new_graph()?)?;
+        for (symbol, body, words) in HOST_CALLS {
+            put(m, symbol, passing_graph(body, words)?)?;
+        }
+        if l.loads {
+            for (symbol, body, words) in LOADER_CALLS {
+                put(m, symbol, passing_graph(body, words)?)?;
+            }
+        }
+        if l.is_library() {
+            return Result::Ok(());
+        }
+    } else {
+        put(m, "coil_runtime_new", nothing_graph()?)?;
     }
-    put(m, START, start_graph(l, main)?)?;
     if l.cases.len() > 0 {
         put_cases(m, l)?;
     }
@@ -80,14 +100,15 @@ fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
     let cases = l.cases.len() > 0;
     let threads = facts.threads;
     if wasm {
+        let places = label_places(l.section);
         let page = page_of(
             l,
-            label_places(l.section).get(main).unwrap_or(-1),
+            l.main.and_then(fn (int label) use (places) => places.get(label)).unwrap_or(-1),
             calls_host(l.section, NEXT_FRAME),
         );
         put_page(m, l, page)?;
         if page.frames.is_some() {
-            put(m, SETUP, start_graph(l, -1)?)?;
+            put(m, SETUP, start_graph(l, Option::None)?)?;
         }
         return put(
             m,
@@ -104,6 +125,10 @@ fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
                 fn (Code c, int ctx, int limit) use (threads) => ended(c, ctx, limit, threads),
             )?,
         );
+    }
+    if m.machine.facts.os == "android" {
+        put(m, APART, apart_graph(threads, cases)?)?;
+        return put(m, "main", starting_graph()?);
     }
     return put(m, "main", main_graph(threads, cases, facts.copies)?);
 }
@@ -151,7 +176,7 @@ fn put_cases(Module m, Linked l) -> Result<unit, string> {
     }
     for k in 0..l.cases.len() {
         let name = "coil_aot_start_" + k.show();
-        put(m, name, start_graph(l, l.cases[k])?)?;
+        put(m, name, start_graph(l, Option::Some(l.cases[k]))?)?;
         table.address(name, 0);
     }
     table.define(m, "coil_test_starts", 8)?;
@@ -163,15 +188,15 @@ fn put_cases(Module m, Linked l) -> Result<unit, string> {
     return chosen.define(m, "coil_test_start", 8);
 }
 
-/// Runs what goes before `main`, then the function with label `last`, if not -1. One that
-/// stops with a panic is the last.
-fn start_graph(Linked l, int last) -> Result<Graph, string> {
+/// Runs what goes before `main`, then the function with label `last` if there is one. One
+/// that stops with a panic is the last.
+fn start_graph(Linked l, Option<int> last) -> Result<Graph, string> {
     let places = label_places(l.section);
     let c = Code::new([Width::I64, Width::I64]);
     let out = c.label();
     let calls = l.startup;
-    if last >= 0 {
-        calls.push(last);
+    if let Option::Some(label) = last {
+        calls.push(label);
     }
     for label in calls {
         let at = places.get(label).unwrap_or(-1);
@@ -193,43 +218,126 @@ fn start_graph(Linked l, int last) -> Result<Graph, string> {
 /// is one, tells of its panic and frees what is left. Gives 1 after a panic.
 fn main_graph(bool threads, bool cases, bool copies) -> Result<Graph, string> {
     let c = Code::new([Width::I32, Width::I64]);
-    let ctx = c.push(Node::Address("coil_rt_ctx"));
     let argc = c.push(Node::Convert(Conversion::SignExtend, 0));
-    let ready = c.call("coil_rt::init", [ctx, argc, 1]);
+    let failed = put_main(c, argc, 1, Option::None, threads, cases, copies);
+    c.ret(status(c, failed));
+    return c.finish(Width::I32);
+}
+
+/// What `main` and the thread it starts for Android have in common: how many arguments there
+/// are and where, what the stack has room for, and whether the program failed.
+const SHARED_BYTES: int = 32;
+
+/// `main` for Android, where C functions that the program calls may be for Java. Its machine
+/// takes calls only on the stack that it knows the thread by, so the deep stack has to be
+/// that of a thread. `main` waits for it. Where none can be made its own stack has to do.
+fn starting_graph() -> Result<Graph, string> {
+    let c = Code::new([Width::I32, Width::I64]);
+    let all = c.push(Node::StackSlot(SHARED_BYTES));
+    c.store(all, 0, c.push(Node::Convert(Conversion::SignExtend, 0)));
+    c.store(all, 8, 1);
+    c.store(all, 16, c.int(DEEP_STACK - 2 * STACK_ROOM));
+    // The thread's attributes take less than that, and its name a word.
+    let how = c.push(Node::StackSlot(128));
+    let who = c.push(Node::StackSlot(8));
+    let _ = c.call("pthread_attr_init", [how]);
+    let _ = c.call("pthread_attr_setstacksize", [how, c.int(DEEP_STACK)]);
+    let code = c.push(Node::Address(APART));
+    let wrong = c.push(
+        Node::Convert(Conversion::Truncate, c.call("pthread_create", [who, how, code, all])),
+    );
+    let none = c.push(Node::Convert(Conversion::ZeroExtend, wrong));
+    let apart = c.label();
+    let here = c.label();
+    let end = c.label();
+    c.branch(c.with(Binary::Ne, none, 0), here, apart);
+    c.at(here);
+    c.store(all, 16, c.int(OWN_STACK));
+    let _ = c.call(APART, [all]);
+    c.jump(end, Vec::new());
+    c.at(apart);
+    let _ = c.call("pthread_join", [c.load(who, 0), c.int(0)]);
+    c.jump(end, Vec::new());
+    c.at(end);
+    c.ret(status(c, c.load(all, 24)));
+    return c.finish(Width::I32);
+}
+
+fn apart_graph(bool threads, bool cases) -> Result<Graph, string> {
+    let c = Code::new([Width::I64]);
+    let failed = put_main(
+        c,
+        c.load(0, 0),
+        c.load(0, 8),
+        Option::Some(c.load(0, 16)),
+        threads,
+        cases,
+        false,
+    );
+    c.store(0, 24, failed);
+    c.ret(c.int(0));
+    return c.finish(Width::I64);
+}
+
+/// The program itself with `argc` arguments at `argv`, and whether it failed. `room` is what it
+/// may use of the stack at hand, if it is not to have one of its own.
+fn put_main(
+    Code c,
+    int argc,
+    int argv,
+    Option<int> room,
+    bool threads,
+    bool cases,
+    bool copies,
+) -> int {
+    let ctx = c.push(Node::Address("coil_rt_ctx"));
+    let end = c.label();
+    let result = c.push(Node::StackSlot(8));
+    let ready = c.call("coil_rt::init", [ctx, argc, argv]);
     let go = c.label();
     let fail = c.label();
     c.branch(c.with(Binary::Ne, ready, 0), go, fail);
     c.at(fail);
-    c.ret(status(c, c.int(1)));
+    c.store(result, 0, c.int(1));
+    c.jump(end, Vec::new());
     c.at(go);
     // What the start of the other stack writes to. It is also where this one is now.
     let record = c.push(Node::StackSlot(32));
-    let limit = c.with(Binary::Sub, record, OWN_STACK);
+    let limit = match room {
+        Option::Some(room) => c.push(Node::Apply(Binary::Sub, record, room)),
+        Option::None => c.with(Binary::Sub, record, OWN_STACK),
+    };
     c.store(ctx, CTX_STACK_LIMIT, limit);
     let rt = c.push(Node::Address("coil_rt_state"));
     let base = c.load(rt, RT_MAIN_STACK);
     let code = program_code(c, cases);
     let own = c.label();
-    let deep = c.label();
     let ran = c.label();
-    c.branch(c.with(Binary::Ne, base, 0), deep, own);
+    if room.is_some() {
+        c.jump(own, Vec::new());
+    } else {
+        let deep = c.label();
+        c.branch(c.with(Binary::Ne, base, 0), deep, own);
+        c.at(deep);
+        c.store(ctx, CTX_STACK_LIMIT, c.with(Binary::Add, base, STACK_ROOM));
+        let top = c.with(Binary::Add, base, DEEP_STACK);
+        if copies {
+            keep_stack(c, record);
+        }
+        let _ = c.call("coil_rt_fiber_start", [record, top, code, ctx, c.int(0)]);
+        if copies {
+            leave_stack(c);
+        }
+        c.jump(ran, Vec::new());
+    }
     c.at(own);
     let _ = c.push(Node::Call(code, [ctx, c.int(0)], Width::I64));
     c.jump(ran, Vec::new());
-    c.at(deep);
-    c.store(ctx, CTX_STACK_LIMIT, c.with(Binary::Add, base, STACK_ROOM));
-    let top = c.with(Binary::Add, base, DEEP_STACK);
-    if copies {
-        keep_stack(c, record);
-    }
-    let _ = c.call("coil_rt_fiber_start", [record, top, code, ctx, c.int(0)]);
-    if copies {
-        leave_stack(c);
-    }
-    c.jump(ran, Vec::new());
     c.at(ran);
-    c.ret(status(c, ended(c, ctx, limit, threads)));
-    return c.finish(Width::I32);
+    c.store(result, 0, ended(c, ctx, limit, threads));
+    c.jump(end, Vec::new());
+    c.at(end);
+    return c.load(result, 0);
 }
 
 /// What comes after the program: it tells of its panic and frees what is left. Gives 1 after a
@@ -259,6 +367,29 @@ fn ended(Code c, int ctx, int limit, bool threads) -> int {
 
 fn status(Code c, int word) -> int {
     return c.push(Node::Convert(Conversion::Truncate, word));
+}
+
+/// `coil_runtime_new()`: a runtime with the tables of this one, whose state is never used but
+/// for that.
+fn new_graph() -> Result<Graph, string> {
+    let c = Code::new(Vec::new());
+    let ctx = c.push(Node::Address("coil_rt_ctx"));
+    let start = c.push(Node::Address(START));
+    c.ret(c.call(NEW_RUNTIME, [ctx, start, c.int(HEAP_BYTES)]));
+    return c.finish(Width::I64);
+}
+
+/// A function of C that calls `body` of the runtime with its `words`.
+fn passing_graph(string body, int words) -> Result<Graph, string> {
+    let widths: Vec<Width> = [];
+    let args: Vec<int> = [];
+    for i in 0..words {
+        widths.push(Width::I64);
+        args.push(i);
+    }
+    let c = Code::new(widths);
+    c.ret(c.call(body, args));
+    return c.finish(Width::I64);
 }
 
 /// A function that gives 0. The runtime names `coil_runtime_new`, which only a library

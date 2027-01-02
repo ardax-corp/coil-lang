@@ -1,0 +1,221 @@
+// Which modules the packages of a program see, and by what name. The folders stand in a
+// scratch folder, as a build has them.
+use clock::wall_nanos;
+use compiler::compile::compile_for;
+use compiler::packages::KNOWS_ALL;
+use compiler::packages::Meant;
+use compiler::packages::OWN;
+use compiler::packages::Packages;
+use compiler::program::Program;
+use compiler::target::this_target;
+use io::file::read_text;
+use io::file::write_text;
+use io::fs::create_dir_all;
+use io::fs::remove_dir_all;
+use tests::assert;
+use text::{Joined, Searchable};
+
+/// The files of a project: `app` is its own root, and the others are packages.
+fn files() -> Vec<(string, string)> {
+    return [
+        ("out/out.coil", "fn say(string s) -> int { return s.len(); }"),
+        (
+            "shapes/shapes.coil",
+            "class Point { pub x: int, pub y: int }
+fn sum(Point p) -> int { return p.x + p.y; }",
+        ),
+        (
+            "geo/geo.coil",
+            "use shapes::{Point};
+use out;
+fn corner() -> Point { let _ = out::say(\"corner\"); return new shapes::Point(3, 4); }",
+        ),
+        (
+            "geo/greet.coil",
+            "use macro::{Code, Expr};
+macro shout(Expr e) -> Code { return quote expr { out::say(${e}) }; }
+macro total(Expr p) -> Code { return quote expr { sh::shapes::sum(${p}) }; }",
+        ),
+        ("other/shapes.coil", "fn sum() -> int { return 0; }"),
+        // No clash with the `out` of the package, which has a prefix.
+        (
+            "app/out/local.coil",
+            "fn seven() -> int { return 7; }
+fn name() -> string { return \"seven\"; }",
+        ),
+        (
+            "hello/hi.coil",
+            "class Name { pub text: string }
+fn hi(Name n) -> string { return n.text; }",
+        ),
+        ("lib/lib.coil", "use hello::hi::{Name};
+fn name() -> Name { return new Name(\"ann\"); }"),
+    ];
+}
+
+/// What `of` gives for a folder with these files.
+fn in_project<T>(string -> Result<T, string> of) -> Result<T, string> {
+    let home = "/tmp/coil_packages_" + wall_nanos().show();
+    for (path, text) in files() {
+        let parts = path.split("/");
+        parts.pop();
+        let _ = create_dir_all(home + "/" + parts.join("/"));
+        let _ = write_text(home + "/" + path, text);
+    }
+    let out = of(home);
+    let _ = remove_dir_all(home);
+    return out;
+}
+
+/// The packages `deps` of the project in `home`.
+fn packages(string home, string deps) -> Result<Packages, string> {
+    let words: Vec<string> = ["--root", home + "/app"];
+    for name in ["out", "shapes", "geo", "hello", "lib"] {
+        words.push("--package");
+        words.push(name + "=" + home + "/" + name);
+    }
+    for w in deps.split(" ") {
+        if w.contains("=") {
+            words.push("--package");
+            words.push(w.replace_all("=", "=" + home + "/"));
+        } else {
+            words.push("--dep");
+            words.push(w);
+        }
+    }
+    return Result::Ok((Packages::of(words)?).of_file(home + "/app/main.coil", home + "/app"));
+}
+
+/// The program of `source` with these packages, or its first mistake.
+fn made(string source, string deps) -> Result<Program, string> {
+    return in_project(fn (string home) use (source, deps) {
+        let all = packages(home, deps)?;
+        let target = this_target();
+        target.packages = all;
+        target.prelude = "../../compiler/src/prelude";
+        let program = compile_for(
+            source,
+            fn (string path) use (all) => match all.place(path.split("/")) {
+                Option::Some(found) => {
+                    let (file, _) = found;
+                    read_text(file).ok()
+                },
+                Option::None => Option::None,
+            },
+            target,
+        );
+        return if program.functions.len() > 0 {
+            Result::Ok(program)
+        } else {
+            Result::Err(program.errors("main.coil"))
+        };
+    });
+}
+
+fn why(string source, string deps) -> string {
+    return match made(source, deps) {
+        Result::Ok(_) => "",
+        Result::Err(e) => e,
+    };
+}
+
+/// Fails with the mistake `said`, if there is one.
+fn compiles(string said) {
+    if said != "" {
+        panic said;
+    }
+}
+
+test("a module has one set of types, with and without a prefix") {
+    let source = "use std::out::{say};
+use pkg::shapes::{Point, sum};
+use geo::{corner};
+use out::local::{seven};
+fn main() {
+    let p: Point = corner();
+    let q: pkg::shapes::Point = corner();
+    let _ = say(\"a\") + sum(p) + seven();
+    let _ = std::out::say(\"b\") + pkg::shapes::sum(q);
+}";
+    compiles(why(source, "out:std shapes:pkg geo"));
+}
+
+test("a macro names modules as its own package sees them, and its arguments as the caller") {
+    let source = "use greet::{shout, total};
+use out::local;
+use std::out;
+use pkg::shapes::{Point};
+fn main() {
+    let _ = shout!(out::local::name()) + total!(new pkg::shapes::Point(3, 4));
+}";
+    compiles(why(source, "out:std geo shapes:pkg geo/shapes:sh"));
+}
+
+test("a package without a prefix has its own name too") {
+    let source = "use hi::{hi};
+use lib::{name};
+fn main() {
+    let n: hello::hi::Name = name();
+    let _ = hello::hi::hi(n).len() + hi(n).len();
+}";
+    compiles(why(source, "lib hello"));
+    assert!(
+        why("use hello::hi::{hi};
+fn main() { let _ = hi; }", "lib hello:h")
+            .contains("write `use h::hi::hi`"),
+    );
+}
+
+test("what the program may not name") {
+    let plain = why("use out::{say};
+fn main() {}", "out:std shapes geo");
+    assert!(
+        plain.contains("under the prefix `std`") && plain.contains("write `use std::out::say`"),
+    );
+    let unsaid = why("use shapes::{Point};
+fn main() {}", "out:std geo");
+    assert!(unsaid.contains("which is not a dependency of this project"));
+    let two = why("use shapes::{sum};
+fn main() {}", "other=other out:std shapes other");
+    assert!(two.contains("provided by more than one package: `shapes`, `other`"));
+    assert!(
+        why("use std;
+fn main() {}", "out:std")
+            .contains("is the prefix of package `out`, not a module"),
+    );
+}
+
+test("flags that make no sense") {
+    for (spec, want) in [
+        ("--package a", "expected NAME=DIR"),
+        ("--package a-b=c", "`a-b` is not a package name"),
+        ("--package a=", "the directory is missing"),
+        ("--dep a", "no `--package a=DIR`"),
+        ("--package a=x --dep b/a", "no `--package b=DIR`"),
+        ("--package a=x --dep a/a", "does not depend on itself"),
+        ("--package a=x --dep a:1", "`1` is not a valid prefix"),
+        ("--package a=x --dep a --dep a:b", "already a dependency there"),
+        ("--package a=x --package b=y --dep a:p --dep b:p", "already names package `a`"),
+    ] {
+        let told = match Packages::of(spec.split(" ")) {
+            Result::Ok(_) => "",
+            Result::Err(e) => e,
+        };
+        assert!(told.contains(want), spec);
+    }
+    assert!((Packages::of("--package a=x --dep a --dep a".split(" "))).is_ok());
+}
+
+test("names the compiler wrote are those of the whole program") {
+    assert!(
+        in_project(fn (string home) {
+            let all = packages(home, "out:std geo")?;
+            let same = match all.canonical(KNOWS_ALL, ["shapes", "sum"]) {
+                Meant::Same => true,
+                default => false,
+            };
+            let path = all.seen(OWN, ["std", "out"]).unwrap_or(Vec::new());
+            return Result::Ok(same && path.join("::") == "std::out");
+        })?,
+    );
+}

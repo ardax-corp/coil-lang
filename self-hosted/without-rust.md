@@ -19,14 +19,14 @@ About 318,000 lines of our own, 53,000 of them tests, and 82,000 of Cranelift in
 
 | In Rust | Lines | In Coil |
 |---|---:|---|
-| `parser`, `compiler`, `comptime` | 217,000 | `syntax`, `compiler`, `opt`, `mir`, `link`. Not there: fork-join of loops (`--auto-par`), `--contracts`, `--package` and `--dep`, `compiler::verify`, the facts that the language server asks for |
-| `coil-native`, `coil-runtime`, `coil-host`, `third_party` | 105,000 | `native`, for `package` on all desktop systems and `run` on x86-64 Linux |
-| `coil-wasm`, `coil-wasm-interp` | 13,000 | nothing makes wasm. Code that runs while compiling has `compiler::run` |
-| `src` (`coil`), `coil-args`, `coil-cli`, `reporting`, `common` | 23,000 | `native::driver` has `run`, `package`, `test`, `mutate` and `debug` with some of their flags |
-| `coil-test` | 7,000 | `native::suite`, `native::mutate`, on x86-64 Linux |
-| `coil-debug` | 5,000 | `native::debugger`, on x86-64 Linux |
-| `coil-dissect` | 500 | the text forms are in `mir::text` and `compiler::print`; there is no command |
-| `coil-load`, `coil-embed` | 700 | nothing loads a `.ccoil` |
+| `parser`, `compiler`, `comptime` | 217,000 | `syntax`, `compiler`, `opt`, `mir`, `link`. Not there: fork-join of loops (`--auto-par`), `compiler::verify`, the facts that the language server asks for |
+| `coil-native`, `coil-runtime`, `coil-host`, `third_party` | 105,000 | `native`, on all desktop systems |
+| `coil-wasm`, `coil-wasm-interp` | 13,000 | `native`, for WASI preview 1. Not there: C libraries, threads and emscripten. Code that runs while compiling has `compiler::run` |
+| `src` (`coil`), `coil-args`, `coil-cli`, `reporting`, `common` | 23,000 | `command` and `native::driver` |
+| `coil-test` | 7,000 | `native::suite`, `native::mutate` |
+| `coil-debug` | 5,000 | `native::debugger` |
+| `coil-dissect` | 500 | `native::dissect` |
+| `coil-load`, `coil-embed` | 700 | `native::module`, `native::loader` with `compiler/src/prelude/load.coil` |
 | `tests/*.rs` and the tests in the crates | 53,000 | the corpus in `tests/` and the tests of the packages here |
 | spool's `coil-fmt`, `coil-doc`, `coil-lsp`, `coil-verify` | 20,000 | nothing. They are built on the crates `parser` and `compiler` of this repository |
 
@@ -41,32 +41,40 @@ others can go beside them.
 
 `coil` takes what today's takes and answers the same.
 
-1. A table of the commands and their flags, which parsing, `--help`, `completions` and the
+1. (Done: [`command`](command).) A table of the commands and their flags, which parsing, `--help`, `completions` and the
    errors for a wrong flag come from. `coil FILE`, `--version`, and `fmt`, `doc`, `lsp`, `verify`
    and `wire`, which run the programs of those names.
-2. The profiles (`--release`, `--profile`, `-g`, `--contracts`). A program is optimized without
-   asking, as today. Roots: `src` without a flag, `--package`, `--dep`.
-3. What a tool reads: `--log-json`, `--log-lsp`, `--deny-warnings`, `test --json` with warnings,
-   `builtin-docs`.
-4. `dissect`.
+2. (Done.) The profiles (`--release`, `--profile`, `-g`, `--contracts`). A program is optimized
+   without asking, as today. Modules are first looked for in `src`.
+3. (Done.) `--package`, `--dep`: the modules of each dependency by the name that the project gives
+   it.
+4. (Done.) What a tool reads: `--log-json`, `--log-lsp`, `--deny-warnings`, `test --json` with
+   warnings, `builtin-docs`.
+5. (Done.) `dissect`, with the text forms of our own.
 
 Done when spool's tests pass with this `coil`, and `spool build`, `run`, `test` and `check` work
 in a project with dependencies.
 
 ### B. `package`
 
-`--emit obj|lib|shared`, `--link-static`, `--link-arg`, `--ffi-native`, `--check-native`,
-`natives`, `--target-cpu`, `--strip-symbols`, the link kits with lld and `targets`, and the cache.
-Android and iOS are kits and a few rules of their own.
+1. (Done.) The C libraries of a program: `--link-static`, `--link-arg`, `--ffi-native`, `natives`.
+2. (Done.) `--emit obj|lib|shared` for a program in C, with the header. `--target-cpu`, the link
+   kits with lld, `targets`, a machine that a file describes, Android and iOS.
+3. (Done.) The cache of compile-time results (`--comptime-cache`, `--comptime-offline`,
+   `--comptime-refresh`).
 
 Done when what `tests/package_cli.rs` and `tests/cross_target_cli.rs` check passes.
 
 ### C. Archives and hosts that load them
 
-`compile`, `run X.ccoil`, and the library that loads a module into a host (`coil-load`), which
-spool's `kind = "module"` and wire's `coil.ccoil` need. An archive gets a format of our own:
-today's is that of a Rust library. `--no-aot`, a package without a linker, becomes an executable
-that `native` writes itself, or goes.
+(Done.) `compile`, `run X.ccoil`, and the library that loads a module into a host
+(`coil loader`, once `coil-load`), which spool's `kind = "module"` and wire's `coil.ccoil` need. An
+archive has a format of our own: an image that only has to be put in memory. A release need not
+carry the library: any `coil` writes it, for each target.
+
+Checked with the tests in Rust of the command line (`tests/*_cli.rs`), which run the program that
+`CARGO_BIN_EXE_coil` names: with the self-hosted `coil` there, all pass but those of what goes
+without a replacement (below) and of gdb in a program that a host loaded (#3949).
 
 ### D. Other systems
 
@@ -75,7 +83,7 @@ information there (#3928). `bootstrap.py` has to work on each of them, as a rele
 
 ### E. WebAssembly
 
-`package --target wasm32-wasip1`, `-threads` and `wasm32-unknown-emscripten`, from the same MIR,
+(Done: `package --target wasm32-wasip1`.) `-threads` and `wasm32-unknown-emscripten`, from the same MIR,
 then `coil` itself as `coil.wasm`, which the playground of the website runs. The engine that runs
 wasm inside the compiler (`--engine wasm`) goes: the compiler has its own machine for code that
 runs while compiling, and a second answer to compare with comes from `-O0` and, until it is gone,
@@ -89,7 +97,9 @@ file says the same as today's.
 
 ### G. What the compiler does not do yet
 
-Fork-join of loops and calls (`--auto-par`), and the programs that run slower than through Cranelift (#3912).
+Fork-join of loops and calls (`--auto-par`), and the programs that run slower than
+through Cranelift (#3912). A cache of whole programs, which makes the second run of one start at
+once (#3907).
 
 ### H. Tests and scripts
 
@@ -112,4 +122,10 @@ fuzzer compares `-O0` with the optimized program.
 - `-O1`, `-O3`, `-Os` as levels of their own: there is optimized and not.
 - `--opt-stats`, `--clone-budget`, `COIL_HIR_BISECT`, `COIL_MIR_VERIFY` (`native::bodies` always
   checks) and the unit tests of passes that no longer exist.
-- `coil-embed`, if C finds no use for it.
+- `dissect --spills` and `--boxes`: the first counts for Cranelift, and the compiler here makes no
+  boxes for lack of a layout.
+- `--no-aot` and `--runner`, and with them `coil-embed`: a package that carries a compiler, for
+  programs that had no native code. All have it now.
+- `--check-native`: `--ffi-native` always looks for the file it names, and for its digest where
+  one is pinned.
+- `--include-tests`: `coil test` makes the programs of tests itself.

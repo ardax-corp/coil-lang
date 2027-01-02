@@ -8,6 +8,7 @@ The parts of the toolchain that are written in Coil, on the branch
 - [`compiler`](compiler): checker and lowering to MIR, for functions of
   numbers and control flow so far.
 - [`opt`](opt): makes MIR faster.
+- [`command`](command): what `coil` takes on its command line, its help and what shells complete.
 - [`link`](link): makes programs that run, with nothing of the Rust compiler in
   them.
 - [`native`](native): makes machine code of them with Armature, without

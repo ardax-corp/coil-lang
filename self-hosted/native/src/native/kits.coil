@@ -1,0 +1,393 @@
+// What programs for another machine are linked with: lld, which `coil` runs itself, and the
+// kit of the machine, a folder with its startup objects and its C library, which `kit.toml`
+// there names. `docs/internals/cross-targets.md` has where they are looked for.
+use command::table::VERSION;
+use compiler::described::Fields;
+use compiler::described::target_roots;
+use compiler::digest::sha256;
+use compiler::target::Target;
+use compiler::target::target_of;
+use compiler::target::this_target;
+use compiler::target::triples;
+use env::var;
+use io::file::read_text;
+use io::fs::is_file;
+use string::to_bytes;
+use syntax::report::quoted;
+use text::{Joined, Searchable, Text};
+
+/// How lld links for `t`: "elf", "mingw" or "macho", and "" for a machine whose programs are
+/// only linked on one of its kind, since the libraries they need are that system's own.
+fn flavor(Target t) -> string {
+    if t.described.is_some() {
+        return "";
+    }
+    return if t.os == "android" || t.os == "linux" && t.env == "musl" {
+        "elf"
+    } else if t.os == "macos" {
+        "macho"
+    } else if t.os == "windows" && t.env == "gnu" {
+        "mingw"
+    } else {
+        ""
+    };
+}
+
+/// What a kit says as its `coil_build_id`. It names functions of the system, which are those
+/// that the runtime calls, so a kit is for one runtime: that of the folder `prelude`.
+fn build_id(string prelude) -> string {
+    let text = read_text(prelude + "/rt.coil").unwrap_or("");
+    return VERSION + "-" + string::slice_bytes(sha256(to_bytes(text)), 0, 32).unwrap_or("");
+}
+
+class Kit {
+    pub folder: string,
+    pub triple: string,
+    build: string,
+    flavor: string,
+    /// Objects before those of the program.
+    pre: Vec<string>,
+    /// Libraries behind it.
+    libs: Vec<string>,
+    /// Objects behind all.
+    post: Vec<string>,
+    /// Libraries of the folder by their names for `-l`.
+    system: Vec<string>,
+}
+
+impl Kit {
+    /// The kit in `folder`, whose `kit.toml` is `text`.
+    pub static fn of(string folder, string text) -> Result<Kit, string> {
+        let f = Fields::of(text)?;
+        f.check_format()?;
+        let flavor = f.words("lld_flavor")?;
+        if flavor != "none" && flavor != "elf" && flavor != "mingw" && flavor != "macho" {
+            raise "unknown lld_flavor `" + flavor + "` (elf, mingw, macho or none)";
+        }
+        let out = new Kit(
+            folder,
+            f.words("triple")?,
+            f.words("coil_build_id")?,
+            flavor,
+            f.list("pre")?,
+            f.list("libs")?,
+            f.list("post")?,
+            f.list("system")?,
+        );
+        for name in out.files() {
+            let inside = name != "" && !name.starts_with("/") && !name.contains(":");
+            for part in name.split("\\").join("/").split("/") {
+                inside = inside && part != "..";
+            }
+            if !inside {
+                raise "`" + name + "` is not a file in the kit";
+            }
+        }
+        return Result::Ok(out);
+    }
+
+    fn files() -> Vec<string> {
+        let out: Vec<string> = [];
+        for list in [self.pre, self.libs, self.post] {
+            for name in list {
+                out.push(name);
+            }
+        }
+        return out;
+    }
+
+    /// The kit in `folder`, if it is one for `t` and for the `coil` that `build` names.
+    pub static fn load(string folder, Target t, string build) -> Result<Kit, string> {
+        let path = folder + "/kit.toml";
+        let text = match read_text(path) {
+            Result::Ok(text) => text,
+            Result::Err(_) => {
+                raise "cannot read `" + path + "`";
+            },
+        };
+        let kit = match Kit::of(folder, text) {
+            Result::Ok(kit) => kit,
+            Result::Err(why) => {
+                raise "`" + path + "`: " + why;
+            },
+        };
+        if kit.triple != t.triple {
+            raise "`" + path + "` is a kit for `" + kit.triple + "`, not `" + t.triple + "`";
+        }
+        if kit.flavor != flavor(t) {
+            raise "`" + path + "`: lld_flavor `" + kit.flavor + "` does not link `" + t.triple +
+                  "`";
+        }
+        if kit.build != build {
+            raise "the kit in `" + folder + "` is for another coil (build " + kit.build +
+                  ", this coil is " + build + "): its libraries would not have what the runtime of this coil calls; install the kit of this coil's release";
+        }
+        for name in kit.files() {
+            if !is_file(folder + "/" + name).unwrap_or(false) {
+                raise "`" + path + "` names `" + name + "`, which is not in the kit";
+            }
+        }
+        return Result::Ok(kit);
+    }
+
+    /// The first kit for `t`.
+    pub static fn find(Target t, string build) -> Result<Kit, string> {
+        let folder = kit_folder(t.triple);
+        if folder != "" {
+            return Kit::load(folder, t, build);
+        }
+        let tried: Vec<string> = [];
+        for root in target_roots() {
+            tried.push(root + "/" + t.triple);
+        }
+        raise "no link kit for `" + t.triple + "` (looked in " + tried.join(", ") +
+              "); install it with `spool target add " + t.triple + "`, or unpack `coil-target-" +
+              t.triple + ".tar.gz` from this coil's release into one of those";
+    }
+
+    /// What lld gets to make `output` of `objects`, the program's and the static libraries:
+    /// `shared` is the script with the names that a shared library shows, or "" for a
+    /// program, and `strip` what to leave out, as `--strip-symbols` says it.
+    pub fn arguments(
+        Target t,
+        Vec<string> objects,
+        string output,
+        string shared,
+        string strip,
+        Vec<string> more,
+    ) -> Vec<string> {
+        let out: Vec<string> = if self.flavor == "elf" {
+            ["-flavor", "gnu"]
+        } else if self.flavor == "mingw" {
+            [
+                "-flavor",
+                "gnu",
+                "-m",
+                "i386pep",
+                "--subsystem",
+                "console",
+                "--gc-sections",
+                "-Bstatic",
+            ]
+        } else {
+            let (arch, least) = if t.arch == "aarch64" {
+                ("arm64", "11.0")
+            } else {
+                ("x86_64", "10.12")
+            };
+            [
+                "-flavor",
+                "darwin",
+                "-arch",
+                arch,
+                "-platform_version",
+                "macos",
+                least,
+                least,
+                "-dead_strip",
+                "-adhoc_codesign",
+            ]
+        };
+        if self.flavor == "elf" {
+            let kind: Vec<string> = if shared == "" {
+                ["-static"]
+            } else {
+                ["-shared", "-soname", last_part(output), "--version-script=" + shared]
+            };
+            put_all(out, kind);
+            put_all(out, ["--gc-sections", "--eh-frame-hdr", "-z", "noexecstack", "--build-id"]);
+            if t.os == "android" {
+                // Its shops and devices want parts for pages of 16 KB.
+                put_all(out, ["-z", "max-page-size=16384"]);
+            }
+        }
+        put_all(out, ["-o", output, "-L" + self.folder]);
+        put_all(out, self.paths(self.pre));
+        put_all(out, objects);
+        let mac = self.flavor == "macho";
+        if !mac {
+            out.push("--start-group");
+        }
+        put_all(out, self.paths(self.libs));
+        for name in self.system {
+            out.push("-l" + name);
+        }
+        if !mac {
+            out.push("--end-group");
+        }
+        put_all(out, self.paths(self.post));
+        if strip != "none" {
+            let how: Vec<string> = if mac && strip == "all" {
+                ["-S", "-x"]
+            } else if mac {
+                ["-S"]
+            } else if strip == "all" {
+                ["--strip-all"]
+            } else {
+                ["--strip-debug"]
+            };
+            put_all(out, how);
+        }
+        put_all(out, more);
+        return out;
+    }
+
+    fn paths(Vec<string> names) -> Vec<string> {
+        let out: Vec<string> = [];
+        for name in names {
+            out.push(self.folder + "/" + name);
+        }
+        return out;
+    }
+}
+
+fn put_all(Vec<string> out, Vec<string> more) {
+    for x in more {
+        out.push(x);
+    }
+}
+
+fn last_part(string path) -> string {
+    let parts = path.split("/");
+    return parts[parts.len() - 1];
+}
+
+/// The first folder with a kit for `triple`, or "".
+fn kit_folder(string triple) -> string {
+    for root in target_roots() {
+        if is_file(root + "/" + triple + "/kit.toml").unwrap_or(false) {
+            return root + "/" + triple;
+        }
+    }
+    return "";
+}
+
+/// `args`, which a C compiler gives its linker or looks at itself, as lld takes them.
+fn for_lld(Vec<string> args) -> Vec<string> {
+    let out: Vec<string> = [];
+    for a in args {
+        if a.starts_with("-Wl,") {
+            let parts = a.split(",");
+            let _ = parts.remove(0);
+            put_all(out, parts);
+        } else if a != "-Xlinker" {
+            out.push(a);
+        }
+    }
+    return out;
+}
+
+/// The program `name` in the folders of PATH, or "".
+fn on_path(string name) -> string {
+    for folder in var("PATH").unwrap_or("").split(":") {
+        if folder != "" && is_file(folder + "/" + name).unwrap_or(false) {
+            return folder + "/" + name;
+        }
+    }
+    return "";
+}
+
+/// The lld that links for other machines. It is told its flavor, so each of its names does.
+fn find_lld() -> Result<string, string> {
+    let given = var("COIL_LLD").unwrap_or("");
+    if given != "" {
+        return Result::Ok(given);
+    }
+    let names: Vec<string> = ["ld.lld", "lld", "ld64.lld"];
+    for root in target_roots() {
+        for name in names {
+            let path = root + "/lld/" + name;
+            if is_file(path).unwrap_or(false) {
+                return Result::Ok(path);
+            }
+        }
+    }
+    for name in names {
+        let path = on_path(name);
+        if path != "" {
+            return Result::Ok(path);
+        }
+    }
+    raise "no lld to link with: install a coil release's `targets/lld` (or `spool target add`), lld from your distribution, or set COIL_LLD";
+}
+
+/// Whether programs for a machine are linked here, and with what.
+class State {
+    pub triple: string,
+    /// The folder of its kit, or "".
+    pub folder: string,
+    pub ready: bool,
+    /// Why not, or how where that takes no kit.
+    pub why: string,
+}
+
+fn state_of(string triple, string here, string build) -> Result<State, string> {
+    let t = target_of(["--target", triple])?;
+    if triple == here {
+        return Result::Ok(new State(triple, "", true, ""));
+    }
+    if t.os == "ios" {
+        return Result::Ok(new State(triple, "", true, "`--emit lib`: Xcode links the app"));
+    }
+    if t.arch == "wasm32" {
+        return Result::Ok(new State(triple, "", true, "needs no kit: the module is whole"));
+    }
+    if flavor(t) == "" {
+        return Result::Ok(new State(triple, "", false, "builds only on its own host"));
+    }
+    let folder = kit_folder(triple);
+    if folder == "" {
+        return Result::Ok(new State(triple, "", false, "no kit installed"));
+    }
+    return Result::Ok(
+        match Kit::load(folder, t, build) {
+            Result::Ok(_) => new State(triple, folder, true, ""),
+            Result::Err(why) => new State(triple, folder, false, why),
+        },
+    );
+}
+
+/// What `coil targets` prints, with `json` for other programs.
+fn targets_told(string build, bool json) -> Result<string, string> {
+    let here = this_target().triple;
+    let lld = find_lld();
+    let rows: Vec<State> = [];
+    let width = 0;
+    for triple in triples() {
+        rows.push(state_of(triple, here, build)?);
+        width = if triple.len() > width {
+            triple.len()
+        } else {
+            width
+        };
+    }
+    if json {
+        let all: Vec<string> = [];
+        for r in rows {
+            all.push(
+                "{\"triple\":" + quoted(r.triple) + ",\"dir\":" + quoted(r.folder) + ",\"ok\":" +
+                r.ready.show() + ",\"reason\":" + quoted(r.why) + "}",
+            );
+        }
+        return Result::Ok(
+            "{\"build_id\":" + quoted(build) + ",\"host\":" + quoted(here) + ",\"lld\":" +
+            quoted(lld.unwrap_or("")) + ",\"targets\":[" + all.join(",") + "]}\n",
+        );
+    }
+    let out = "coil build " + build + "\nlld: " + lld.unwrap_or(
+        "none found (COIL_LLD, targets/lld/ beside coil, ~/.coil/targets/lld or PATH); needed for other targets",
+    ) + "\n";
+    for r in rows {
+        let what = if r.triple == here {
+            "host (links with cc)"
+        } else if r.folder == "" {
+            r.why
+        } else if r.ready {
+            "kit " + r.folder
+        } else {
+            "kit " + r.folder + ": " + r.why
+        };
+        out += "  " + r.triple.pad_right(width, " ") + "  " + what + "\n";
+    }
+    return Result::Ok(out);
+}

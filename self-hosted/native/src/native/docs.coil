@@ -1,0 +1,94 @@
+// The documentation of what every program has, which `coil builtin-docs` gives to the tools that
+// show it, as JSON: {"modules": [{"path", "file", "source", "stub"}], "types": {"file",
+// "source"}, "keywords"}. `file` is where the text is in the repository.
+use collections::sort;
+use io::file::read_text;
+use io::fs::is_dir;
+use io::fs::list_dir;
+use string::slice_bytes;
+use syntax::report::quoted;
+use text::{Joined, Searchable};
+
+/// The modules of `prelude` that programs read themselves: their own source documents them. The
+/// others of the compiler have a file in `builtin_docs` with what they have and no code.
+fn with_code() -> Vec<string> {
+    return [
+        "macro",
+        "derive",
+        "task",
+        "process",
+        "simd",
+        "signal",
+        "arbitrary",
+        "core",
+        "thread_locks",
+        "ffi_buffers",
+        "stream_io",
+    ];
+}
+
+/// `argv` names the folder `prelude`, and beside that is `builtin_docs`.
+fn builtin_docs(Vec<string> argv) -> Result<string, string> {
+    let prelude = "";
+    for i in 0..argv.len() - 1 {
+        if argv[i] == "--prelude" {
+            prelude = argv[i + 1];
+        }
+    }
+    let docs = prelude + "/../builtin_docs";
+    if !is_dir(docs).unwrap_or(false) {
+        raise "the folder `builtin_docs`, which stands beside `coil`, is not there";
+    }
+    let out: Vec<string> = [];
+    for name in modules_in(docs, "")? {
+        if name != "types" {
+            out.push(module(docs, "builtin_docs", name, true)?);
+        }
+    }
+    for name in with_code() {
+        out.push(module(prelude, "prelude", name, false)?);
+    }
+    return Result::Ok(
+        "{\"modules\":[" + out.join(",") + "],\"types\":{\"file\":" +
+        quoted("compiler/src/builtin_docs/types.coil") + ",\"source\":" +
+        quoted(text(docs + "/types.coil")?) + "},\"keywords\":" +
+        quoted(text(docs + "/keywords.md")?) + "}",
+    );
+}
+
+/// The paths of the files in `folder`, which each begin with `before`, in order.
+fn modules_in(string folder, string before) -> Result<Vec<string>, string> {
+    let names = match list_dir(folder) {
+        Result::Ok(names) => names,
+        Result::Err(_) => {
+            raise "cannot read " + folder;
+        },
+    };
+    names = sort(names);
+    let out: Vec<string> = [];
+    for name in names {
+        if name.ends_with(".coil") {
+            out.push(before + slice_bytes(name, 0, name.len() - 5).unwrap_or(name));
+        } else if is_dir(folder + "/" + name).unwrap_or(false) {
+            for inside in modules_in(folder + "/" + name, before + name + "/")? {
+                out.push(inside);
+            }
+        }
+    }
+    return Result::Ok(out);
+}
+
+fn module(string folder, string kind, string name, bool stub) -> Result<string, string> {
+    return Result::Ok(
+        "{\"path\":" + quoted(name.replace_all("/", "::")) + ",\"file\":" +
+        quoted("compiler/src/" + kind + "/" + name + ".coil") + ",\"source\":" +
+        quoted(text(folder + "/" + name + ".coil")?) + ",\"stub\":" + stub.show() + "}",
+    );
+}
+
+fn text(string path) -> Result<string, string> {
+    return match read_text(path) {
+        Result::Ok(text) => Result::Ok(text),
+        Result::Err(_) => Result::Err("cannot read " + path),
+    };
+}

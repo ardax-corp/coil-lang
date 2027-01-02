@@ -977,6 +977,8 @@ shared class Teller {
     names: Vec<string>,
     /// Where each line of a file starts, once one asks.
     starts: HashMap<int, Vec<int>>,
+    /// Whether it tells no names and no places.
+    bare: bool,
 }
 
 impl Teller {
@@ -989,7 +991,7 @@ impl Teller {
         for b in l.section.bodies {
             names.push(told_name(b.name, there));
         }
-        return new Teller(l.files, l.sources, l.section.scopes, names, HashMap::new());
+        return new Teller(l.files, l.sources, l.section.scopes, names, HashMap::new(), l.bare);
     }
 
     pub fn told(Site s) -> Told {
@@ -1030,6 +1032,9 @@ impl Teller {
     /// The frames at `loc` in function `name`, the innermost first: one for each function
     /// that was copied in there, then its own.
     fn lines(string name, Option<Loc> loc) -> string {
+        if self.bare {
+            return "  in <unknown>\n";
+        }
         let own = source_name(cold_part_of(name).unwrap_or(name));
         let out: Vec<string> = [];
         // The start of the last line, up to its place.
@@ -1074,7 +1079,7 @@ impl Teller {
     /// `path:line:column`, with 0 for both where the text of the file is not known, or ""
     /// where there is no file.
     fn place(Loc l) -> string {
-        if l.file < 0 || l.file >= self.files.len() {
+        if self.bare || l.file < 0 || l.file >= self.files.len() {
             return "";
         }
         let path = self.files[l.file];
@@ -1142,6 +1147,9 @@ fn told_name(string name, HashMap<string, bool> there) -> string {
 
 /// The name in the source of a function made for some types (`common::source_fn_name`).
 fn source_name(string name) -> string {
+    if name.ends_with("$mono") {
+        return slice_bytes(name, 0, name.len() - 5).unwrap_or(name);
+    }
     return name.split("$mono$")[0].split("$inst$")[0];
 }
 

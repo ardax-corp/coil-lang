@@ -62,6 +62,8 @@ class Program {
     /// The functions with a contract that do no more than read and change what they are
     /// given.
     pub calm: Vec<string>,
+    /// A name of a function and what is known of it, where `Target.facts` asks for that.
+    pub facts: Vec<(string, string)>,
 }
 
 /// A `const` or `static let` whose value a function of the program makes.

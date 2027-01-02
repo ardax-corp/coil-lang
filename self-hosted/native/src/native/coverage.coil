@@ -12,9 +12,9 @@ use link::probes::Line;
 use link::probes::line_starts;
 use native::counts::Counters;
 use native::jit::Loaded;
-use native::json::quoted;
 use native::unmade::with_unmade;
 use string::{format, slice_bytes, to_bytes};
+use syntax::report::quoted;
 use text::{Joined, Searchable, Text};
 
 /// Where the lines go without `--coverage-out`.

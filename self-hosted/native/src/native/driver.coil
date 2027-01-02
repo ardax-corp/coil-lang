@@ -1,76 +1,17 @@
-// What a command of `coil` does with Armature: `package` makes a program, `run` runs
-// it from memory, `debug` runs it so under a debugger, `test` runs files of tests so, and
+// What a command of `coil` does with Armature: `package` makes a program, `compile` one for
+// another process to load, `run` runs it from memory, `debug` runs it so under a debugger, `test` runs files of tests so, and
 // `mutate` tests the tests.
 
+use command::model::Command;
+use command::parse::Parsed;
 use compiler::outside::slashed;
 use io::fs::is_dir;
+use collections::vec::VecEq;
+use compiler::packages::Packages;
+use native::host::default_name;
+use native::libraries::Libraries;
+use native::module::is_module;
 use text::{Joined, Searchable, Text};
-
-/// The flags that the next argument belongs to.
-static let VALUED: Vec<string> = [
-    "-o",
-    "--root",
-    "--prelude",
-    "--runtime",
-    "--cache",
-    "--strip-symbols",
-    "--memory",
-    "--link",
-    "--define",
-    "--fold-calls",
-    "--target",
-    "--allow-dload",
-    "--dload-trusted",
-    "--dload-pin",
-    "--comptime-steps",
-    "--comptime-mem",
-    "--comptime-timeout",
-    "-j",
-    "--jobs",
-    "--seed",
-    "--wall-timeout",
-    "--cell",
-    "--host",
-    "--contract-runs",
-    "--coverage-out",
-    "--coverage-per-test",
-    "--files",
-    "--operators",
-    "--timeout-factor",
-    "--min-score",
-    "-x",
-];
-
-fn has_value(string flag) -> bool {
-    for f in VALUED {
-        if f == flag {
-            return true;
-        }
-    }
-    return false;
-}
-
-/// `argv` with the value of each flag behind it, also where it was written `--flag=value`.
-/// What a program gets stays as it is.
-fn apart(Vec<string> argv) -> Vec<string> {
-    let out: Vec<string> = [];
-    let own = true;
-    for a in argv {
-        own = own && a != "--";
-        if own && a.starts_with("--") {
-            if let Option::Some(halves) = a.split_once("=") {
-                let (flag, value) = halves;
-                if has_value(flag) {
-                    out.push(flag);
-                    out.push(value);
-                    continue;
-                }
-            }
-        }
-        out.push(a);
-    }
-    return out;
-}
 
 /// `argv` with what is beside the program `own`, unless it names a `--prelude`: the folder
 /// `prelude` with the text of the runtime, and the folder `runtime` for `--runtime`, which is
@@ -96,6 +37,77 @@ fn with_folders(Vec<string> argv, string own) -> Vec<string> {
     if !kept && is_dir(home + "/runtime").unwrap_or(false) {
         out.push("--runtime");
         out.push(home + "/runtime");
+    }
+    return out;
+}
+
+/// The flags of command `name` as the parts of the compiler read them: in place of a profile
+/// or a level they have `--opt` for faster code, the level of `--contracts`, and `-g 0` where a
+/// backtrace is to tell nothing. The folder `src` here is the first that modules are in.
+fn settled(string name, Parsed p, Vec<string> flags) -> Vec<string> {
+    let level = p.get("opt-level").unwrap_or("");
+    let plain = level == "none" || level == "basic" || level == "0" || level == "1" || level == "g";
+    let profile = if p.has("release") {
+        "release"
+    } else {
+        p
+            .get("profile")
+            .unwrap_or(
+                if name == "package" {
+                    "release"
+                } else {
+                    "dev"
+                },
+            )
+    };
+    let all = if level != "" {
+        plain || name == "test" || name == "mutate"
+    } else {
+        profile == "dev"
+    };
+    let contracts = p
+        .get("contracts")
+        .unwrap_or(if all {
+            "all"
+        } else {
+            "requires"
+        });
+    let pairs: Vec<string> = ["--profile", "--opt-level", "--contracts", "-g"];
+    let alone: Vec<string> = ["--release", "--opt", "--strip-debug"];
+    let out: Vec<string> = [];
+    if is_dir("src").unwrap_or(false) && !p.all("root").contains("src") {
+        out.push("--root");
+        out.push("src");
+    }
+    let i = 0;
+    while i < flags.len() {
+        let f = flags[i];
+        if pairs.contains(f) {
+            i += 1;
+        } else if !alone.contains(f) {
+            out.push(f);
+        }
+        i += 1;
+    }
+    out.push("--contracts");
+    out.push(contracts);
+    if contracts == "off" && (name == "test" || name == "mutate") {
+        // Then there is nothing that a call for a try could break.
+        out.push("--contract-runs");
+        out.push("0");
+    }
+    // A debugger shows each operation as the source has it, and where it is.
+    if name == "dissect" && p.has("tests") {
+        out.push("--cases");
+    }
+    if name != "debug" {
+        if !plain {
+            out.push("--opt");
+        }
+        if p.has("strip-debug") || p.get("g").unwrap_or("") == "0" {
+            out.push("-g");
+            out.push("0");
+        }
     }
     return out;
 }
@@ -126,6 +138,8 @@ fn with_jobs(Vec<string> argv, int cores) -> Vec<string> {
 class Package {
     /// Whether to run it at once.
     pub run: bool,
+    /// Whether to compile it for another process (`native::module`).
+    pub compile: bool,
     /// Whether to run tests: those in `paths`, once or for each change of the sources.
     pub test: bool,
     pub mutate: bool,
@@ -137,104 +151,82 @@ class Package {
     pub batch: bool,
     /// Whether an editor drives the debugger, and says which file.
     pub dap: bool,
+    /// Whether to print what the compiler makes of it.
+    pub dissect: bool,
+    /// What `package` makes: "exe", or "obj", "lib" or "shared" for a host (`native::host`).
+    pub emit: string,
     pub file: string,
     pub out: string,
-    /// What `cc` gets besides the object: more objects and libraries.
-    pub linked: Vec<string>,
     /// What the program gets, for `run`.
     pub args: Vec<string>,
-    /// Whether `run` tells what the program copied.
-    pub copies: bool,
+    /// The flags, each value behind its own.
+    pub flags: Vec<string>,
 }
 
-/// What the arguments `argv` ask for, or why nothing here can do it.
-fn asked(Vec<string> argv) -> Result<Package, string> {
-    if argv.len() == 0 {
-        raise "usage: coil package [FLAGS] FILE.coil [-o PROGRAM], or coil run [FLAGS] FILE.coil [-- ARGS]";
-    }
-    let run = argv[0] == "run";
-    let mutate = argv[0] == "mutate";
-    let test = argv[0] == "test" || mutate;
-    let debug = argv[0] == "debug";
-    if !run && !test && !debug && argv[0] != "package" {
-        raise "the Armature backend has no `coil " + argv[0] +
-              "`, only `run`, `test`, `mutate`, `debug` and `package`";
-    }
+/// What `p`, the command line that `root` reads, asks the compiler for. One without a command
+/// runs a file.
+fn asked(Command root, Parsed p) -> Result<Package, string> {
+    let name = if p.path.len() == 0 {
+        "run"
+    } else {
+        p.path[0]
+    };
+    let tests = name == "test" || name == "mutate";
     let out = new Package(
-        run,
-        test,
-        mutate,
+        name == "run",
+        name == "compile",
+        tests,
+        name == "mutate",
         Vec::new(),
-        debug,
+        name == "debug",
+        p.get("x").unwrap_or(""),
+        p.has("batch"),
+        p.has("dap"),
+        name == "dissect",
+        p.get("emit").unwrap_or("exe"),
         "",
-        false,
-        false,
         "",
-        "",
-        Vec::new(),
-        Vec::new(),
-        false,
+        p.rest,
+        settled(name, p, p.flag_words(root)),
     );
-    let i = 1;
-    while i < argv.len() {
-        let a = argv[i];
-        if a == "--" && run {
-            // The rest is for the program alone.
-            for k in i + 1..argv.len() {
-                out.args.push(argv[k]);
-            }
-            break;
-        }
-        if has_value(a) {
-            if i + 1 == argv.len() {
-                raise "`" + a + "` needs a value";
-            }
-            if a == "-o" {
-                out.out = argv[i + 1];
-            }
-            if a == "--fold-calls" && argv[i + 1] != "on" && argv[i + 1] != "off" {
-                raise "`--fold-calls` is `on` or `off`, not `" + argv[i + 1] + "`";
-            }
-            if a == "-x" && debug {
-                out.script = argv[i + 1];
-            }
-            if a == "--link" {
-                out.linked.push(argv[i + 1]);
-            }
-            i += 2;
-            continue;
-        }
-        if a == "--dap" && debug {
-            out.dap = true;
-        }
-        if a == "--cow-report" {
-            if !run {
-                raise "`--cow-report` tells of a program that `coil run` runs";
-            }
-            out.copies = true;
-        }
-        if a == "--batch" {
-            out.batch = true;
-        }
-        if string::slice_bytes(a, 0, 1).unwrap_or("") != "-" {
-            a = slashed(a);
-            out.paths.push(a);
-            if out.file != "" && !test {
-                raise "two files: `" + out.file + "` and `" + a + "`";
-            }
-            out.file = a;
-        }
-        i += 1;
+    for w in p.words {
+        out.paths.push(slashed(w));
     }
-    if out.dap && (out.file != "" || out.script != "" || out.batch) {
-        raise "--dap cannot be combined with REPL flags or a positional file";
+    let _ = Packages::of(out.flags)?;
+    let _ = Libraries::of(out.flags)?;
+    if tests {
+        return Result::Ok(out);
     }
-    if out.file == "" && !test && !out.dap {
-        raise "`coil " + argv[0] + "` needs a file";
+    let named = slashed(p.get("entry").unwrap_or(""));
+    out.file = if out.paths.len() > 0 {
+        out.paths[0]
+    } else {
+        named
+    };
+    if named != "" && named != out.file {
+        raise "error: pass the file as a word or with `--entry`, not both";
     }
-    if out.out == "" {
-        out.out = without_end(out.file);
+    if out.dap {
+        if out.file != "" || out.script != "" || out.batch {
+            raise "error: --dap cannot be combined with REPL flags or a positional file";
+        }
+        return Result::Ok(out);
     }
+    if out.file == "" {
+        raise "Error: [E0903] missing input file (pass a .coil file or `--entry`; see `coil --help`)";
+    }
+    if is_module(out.file) && !out.run {
+        raise "error: `" + out.file + "` is compiled already: name the `.coil` file it is from";
+    }
+    out.out = p
+        .get("output")
+        .unwrap_or(
+            if out.compile {
+                "out.ccoil"
+            } else {
+                default_name(without_end(out.file), out.emit)
+            },
+        );
     return Result::Ok(out);
 }
 
@@ -252,35 +244,4 @@ fn without_end(string file) -> string {
         to -= 5;
     }
     return string::slice_bytes(file, from, to).unwrap_or(file);
-}
-
-/// The C compiler that links programs for `arch` and `os`, and the libraries they need.
-/// `given` is what the variable CC says, or "", and `here` whether this machine is one.
-fn linker(
-    string arch,
-    string os,
-    bool here,
-    string given,
-) -> Result<(string, Vec<string>), string> {
-    let libraries: Vec<string> = if os == "windows" {
-        ["-lws2_32", "-ladvapi32"]
-    } else if os == "linux" {
-        ["-lm"]
-    } else {
-        []
-    };
-    if given != "" {
-        return Result::Ok((given, libraries));
-    }
-    if here {
-        return Result::Ok(("cc", libraries));
-    }
-    if os == "linux" {
-        return Result::Ok((arch + "-linux-gnu-gcc", libraries));
-    }
-    if os == "windows" {
-        return Result::Ok((arch + "-w64-mingw32-gcc", libraries));
-    }
-    raise "nothing here links programs for " + os + ": set CC to a C compiler for " + arch + " " +
-          os;
 }

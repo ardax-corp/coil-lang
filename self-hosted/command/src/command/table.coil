@@ -1,0 +1,745 @@
+// What `coil` takes: its commands, and the flags and words of each. A flag that is not here is
+// a mistake, so one for what this compiler cannot do stays out.
+use command::model::{Command, Flag, Word, switch, valued};
+
+/// Its version, as `--version` says it.
+const VERSION: string = "0.1.0";
+
+/// What a program may do, which is looked at while compiling.
+fn grants() -> Vec<Flag> {
+    return [
+        switch("allow-exit", "", "Allow env::exit").repeated(),
+        switch("allow-exec", "", "Allow running programs (the `process` module)").repeated(),
+        switch("allow-ffi-exec", "", "Allow C functions that start a program (system, execve, …)")
+            .repeated(),
+        switch(
+            "allow-libc",
+            "",
+            "Allow `extern \"c\"` blocks and the libraries of the system, which reach past every other grant (not part of `--allow-all`)",
+        )
+            .repeated(),
+        valued(
+            "allow-memory",
+            "",
+            "MODULE",
+            "",
+            "Allow raw memory (`mem::raw`) in every module, or with `=MODULE` in that module and those under it (repeatable; not part of `--allow-all`)",
+        )
+            .optional()
+            .repeated(),
+        switch("allow-read", "", "Allow opening files for reading and inspecting the file system")
+            .repeated(),
+        switch(
+            "allow-write",
+            "",
+            "Allow opening files for writing, creating, removing and renaming",
+        )
+            .repeated(),
+        switch("allow-net", "", "Allow connecting, listening on and binding sockets").repeated(),
+        switch(
+            "allow-env",
+            "",
+            "Allow reading and changing environment variables and the working directory",
+        )
+            .repeated(),
+        switch("allow-all", "A", "Allow everything above (not dload)").repeated(),
+        valued(
+            "allow-dload",
+            "",
+            "STEM",
+            "",
+            "Allow `extern \"STEM\"` blocks and `dload` of STEM (repeatable). A run also needs `--dload-pin` or `--dload-trusted`",
+        )
+            .repeated(),
+    ];
+}
+
+fn ffi_native() -> Flag {
+    return valued(
+        "ffi-native",
+        "",
+        "SPEC",
+        "",
+        "A library that comes with the program, which looks for it in its own folder and in `lib` there (repeatable): name=STEM,version=V,path=DIR[,package=P][,requires=a;b][,requires-hint=TEXT]",
+    )
+        .repeated();
+}
+
+/// Where the C libraries of a program are.
+fn libraries() -> Vec<Flag> {
+    return [
+        valued(
+            "link",
+            "",
+            "FILE",
+            "file",
+            "An object or a library with the C functions that the program calls (repeatable)",
+        )
+            .repeated(),
+        valued(
+            "ffi-search-path",
+            "",
+            "DIR",
+            "dir",
+            "A folder to look in for the library of an `extern` block, after that of the program (repeatable)",
+        )
+            .repeated(),
+        valued(
+            "dload-pin",
+            "",
+            "STEM=SHA256",
+            "",
+            "The file of the library STEM must have this SHA-256 (repeatable)",
+        )
+            .repeated(),
+        valued(
+            "dload-trusted",
+            "",
+            "STEM",
+            "",
+            "Take the library STEM without a look at its hash (repeatable)",
+        )
+            .repeated(),
+    ];
+}
+
+/// What code that runs while compiling may do and use.
+fn while_compiling() -> Vec<Flag> {
+    return [
+        valued(
+            "comptime-steps",
+            "",
+            "N",
+            "",
+            "Most steps (loop iterations + calls) one compile-time evaluation may run, such as a macro call (default 1000000000)",
+        ),
+        valued(
+            "comptime-mem",
+            "",
+            "MIB",
+            "",
+            "Most memory, in MiB, one compile-time evaluation may keep live (default 1024)",
+        ),
+        valued(
+            "comptime-timeout",
+            "",
+            "SECS",
+            "",
+            "Most seconds one compile-time evaluation may take, looked at when it reads, writes or connects (default 300)",
+        ),
+        valued(
+            "comptime-read",
+            "",
+            "[MODULE=]PATH",
+            "file",
+            "Let compile-time code read files under PATH; `MODULE=PATH` for code in MODULE and the modules under it only (repeatable)",
+        )
+            .repeated(),
+        valued(
+            "comptime-write",
+            "",
+            "[MODULE=]PATH",
+            "file",
+            "Let compile-time code write files under PATH (repeatable, `MODULE=` as above)",
+        )
+            .repeated(),
+        valued(
+            "comptime-env",
+            "",
+            "[MODULE=]NAME",
+            "",
+            "Let compile-time code read environment variable NAME (repeatable, `MODULE=` as above)",
+        )
+            .repeated(),
+        valued(
+            "comptime-net",
+            "",
+            "[MODULE=]HOST[:PORT]",
+            "",
+            "Let compile-time code connect to HOST (any port) or HOST:PORT over TCP (repeatable, `MODULE=` as above)",
+        )
+            .repeated(),
+        valued(
+            "comptime-cache",
+            "",
+            "DIR",
+            "dir",
+            "Keep the results of compile-time IO in DIR (default ~/.cache/coil/comptime)",
+        ),
+        switch(
+            "comptime-offline",
+            "",
+            "Use cached compile-time results only: a result that is not cached may not read the environment or connect",
+        )
+            .not_with(["comptime-refresh"]),
+        switch(
+            "comptime-refresh",
+            "",
+            "Compute cached compile-time results that used the environment or the network again, and report which changed",
+        ),
+    ];
+}
+
+/// How the program is made: what is checked when it runs, and what it can tell of itself.
+fn levels() -> Vec<Flag> {
+    return [
+        switch(
+            "release",
+            "",
+            "Build for shipping: fast code, only `requires` checked, function names and lines for backtraces (`--profile release`)",
+        )
+            .not_with(["profile", "opt-level"]),
+        valued(
+            "profile",
+            "",
+            "NAME",
+            "values:dev,release,size",
+            "Build profile: dev (fast code, every contract checked; the default but for `package`), release (the default of `package`) or size (as release)",
+        )
+            .not_with(["opt-level"]),
+        // For tests of the compiler: 0 and 1 leave the code as it is written.
+        valued(
+            "opt-level",
+            "O",
+            "LEVEL",
+            "values:none,basic,standard,aggressive,size,0,1,2,3,s,g",
+            "How much to optimize, in place of a profile",
+        )
+            .unseen(),
+        // What `-O 2` is now: for scripts that ask an older `coil` for fast code.
+        switch("opt", "", "Make faster code, which is the default").repeated().unseen(),
+        valued(
+            "contracts",
+            "",
+            "LEVEL",
+            "values:all,requires,off",
+            "Contract checks: all, requires or off (default: all in the dev profile, requires in release and size)",
+        ),
+        valued(
+            "",
+            "g",
+            "LEVEL",
+            "values:0,1,2",
+            "What a backtrace tells: 0 nothing, 1 and 2 function names and lines (default)",
+        ),
+        switch("strip-debug", "", "Leave out function names, lines and source paths: -g0")
+            .not_with(["g"]),
+    ];
+}
+
+fn cow_report() -> Flag {
+    return switch(
+        "cow-report",
+        "",
+        "Tell on stderr, when the program ends, how often a write copied an object that others share, line by line",
+    );
+}
+
+/// What every command takes that makes a program.
+fn making() -> Vec<Flag> {
+    let out: Vec<Flag> = [
+        valued(
+            "root",
+            "",
+            "DIR",
+            "dir",
+            "A folder to look for modules in, after `src` here (repeatable)",
+        )
+            .repeated(),
+        valued(
+            "package",
+            "",
+            "NAME=DIR",
+            "",
+            "A folder with the modules of the package NAME (repeatable). With any `--package`, each package has its own view of the modules: see `--dep`",
+        )
+            .repeated(),
+        valued(
+            "dep",
+            "",
+            "[FROM/]NAME[:PREFIX]",
+            "",
+            "The project (or package FROM) imports package NAME, under PREFIX when given (`use PREFIX::module`) (repeatable)",
+        )
+            .repeated(),
+        valued(
+            "define",
+            "",
+            "NAME[=VALUE]",
+            "",
+            "Define NAME for `comptime if` (repeatable): `target::defined(\"NAME\")` is true and `target::value(\"NAME\")` is VALUE (or \"\")",
+        )
+            .repeated(),
+        valued(
+            "memory",
+            "",
+            "NAME",
+            "",
+            "Memory strategy the program is compiled for: rc (reference counts and the cycle collector, default), arena (an arena per heap; only resource objects are counted), gc (a tracing collector; only resource objects are counted) or none (nothing is counted or freed; experimental), or a registered name or qualified strategy type",
+        ),
+        valued(
+            "fold-calls",
+            "",
+            "WHEN",
+            "values:on,off",
+            "Compute calls whose arguments are known while compiling (default: on)",
+        ),
+        valued("jobs", "j", "N", "", "Make code on N threads (default: one for each CPU)"),
+        valued("cache", "", "DIR", "dir", "Keep the code of functions in DIR for the next time"),
+        switch(
+            "deny-warnings",
+            "",
+            "Treat a warning in the project's own files as an error, not in those of `--package`, of `.deps` or of the compiler",
+        ),
+        switch("log-json", "", "Tell what is wrong with the program on stdout, as SARIF 2.1.0")
+            .not_with(["log-lsp"]),
+        switch(
+            "log-lsp",
+            "",
+            "Tell what is wrong with the program on stdout, a line of JSON for each: a `Diagnostic` of the Language Server Protocol",
+        ),
+        // For who works on the compiler: `coil` has both beside it.
+        valued("prelude", "", "DIR", "dir", "The text of the runtime").unseen(),
+        valued("runtime", "", "DIR", "dir", "Keep the code of the runtime in DIR").unseen(),
+    ];
+    for f in levels() {
+        out.push(f);
+    }
+    for f in grants() {
+        out.push(f);
+    }
+    for f in libraries() {
+        out.push(f);
+    }
+    for f in while_compiling() {
+        out.push(f);
+    }
+    return out;
+}
+
+/// The file that is compiled, which `--entry` can name too.
+fn entry(Command c, string help) -> Command {
+    c.words = [new Word("FILE", "file", help, false, false)];
+    c
+        .flags
+        .push(valued("entry", "", "FILE", "file", "The `.coil` file, in place of the word FILE"));
+    return c;
+}
+
+/// `making`, without what `own` has by the same name.
+fn with_making(Vec<Flag> own) -> Vec<Flag> {
+    let out: Vec<Flag> = [];
+    for f in making() {
+        let same = false;
+        for o in own {
+            same = same || o.name() == f.name();
+        }
+        if !same {
+            out.push(f);
+        }
+    }
+    for o in own {
+        out.push(o);
+    }
+    return out;
+}
+
+/// The order of tests, what they may take and what is told, as `test` and `mutate` have it.
+fn testing() -> Vec<Flag> {
+    return [
+        valued("seed", "", "N", "", "Shuffle files and cases with seed N (decimal or 0x hex)"),
+        switch("no-shuffle", "", "Run files in sorted path order and cases in source order"),
+        valued("jobs", "j", "N", "", "Run N files at once"),
+        valued(
+            "contract-runs",
+            "",
+            "N",
+            "",
+            "Calls per generated contract test (functions with `requires` / `ensures`; default 100, 0: none)",
+        ),
+    ];
+}
+
+fn test_command() -> Command {
+    let c = Command::new("test", "Compile and run every test under PATH (default: ./tests)");
+    let own = testing();
+    for f in [
+        switch("fail-fast", "", "Stop after the first failed case"),
+        valued(
+            "wall-timeout",
+            "",
+            "S",
+            "",
+            "End a case that has run for S seconds, which fails it (default 600; 0: never)",
+        ),
+        switch("show-output", "", "Also print passing cases' output (failures always show it)"),
+        switch("verbose", "v", "List every file as it finishes"),
+        switch("coverage", "", "Line coverage of project sources: lcov + summary"),
+        valued(
+            "coverage-out",
+            "",
+            "FILE",
+            "file",
+            "lcov path (default target/coverage/lcov.info; implies --coverage)",
+        ),
+        valued(
+            "coverage-per-test",
+            "",
+            "FILE",
+            "file",
+            "Also write test -> file -> lines JSON (implies --coverage)",
+        ),
+        switch("json", "", "NDJSON events on stdout (start, file, summary, error)")
+            .not_with(["log-json", "log-lsp"]),
+        switch("no-doc-tests", "", "Do not run the code examples in `///` docs"),
+        switch(
+            "doc-tests-only",
+            "",
+            "Only run the code examples in the `///` docs of every file under PATH (the files are parsed, not compiled)",
+        ),
+        valued(
+            "cell",
+            "",
+            "NAME[,NAME]",
+            "",
+            "Name this run's configuration: a file whose header lists it (`// @xfail NAME #issue`) must fail, and fails the run if it passes; `// @skip NAME <why>` keeps a file out",
+        ),
+        valued(
+            "target",
+            "",
+            "TRIPLE",
+            "",
+            "The machine to make the tests for: `host` (default), or `wasm32-wasip1` with --host",
+        ),
+        valued(
+            "host",
+            "",
+            "COMMAND",
+            "",
+            "What runs a module of WebAssembly, such as `wasmtime run`: each case gets one, whose file is its last argument",
+        ),
+    ] {
+        own.push(f);
+    }
+    c.flags = with_making(own);
+    c.words = [
+        new Word("PATH", "file", "Test files and directories (default: ./tests)", true, false),
+    ];
+    c.after = "Files under a `compile_fail/` directory must be rejected by the compiler
+with an error code their header declares (`// @expected E0209 — why`).
+
+`--seed N` shuffles files and cases (default: random; the header prints the
+seed). `--no-shuffle` keeps sorted path order and source order.
+
+Code examples in `///` docs run as doc-tests (`doc: path::item (file:line)`):
+those of the test files and of the project sources they import. A fence
+opened with ``` or ```coil is an example (```text is not); `ignore`,
+`no_run` and `should_panic` tags apply. `--no-doc-tests` skips them.";
+    return c;
+}
+
+fn mutate_command() -> Command {
+    let c = Command::new("mutate", "Mutation testing: which small source edits no test notices");
+    let own = testing();
+    for f in [
+        valued(
+            "files",
+            "",
+            "GLOB",
+            "",
+            "Only mutate sources matching GLOB (relative path; `*`, `**`, `?`; repeatable)",
+        )
+            .repeated(),
+        valued(
+            "operators",
+            "",
+            "LIST",
+            "",
+            "Comma-separated subset of boundary, negate, arith, logic, cond, bool, int",
+        ),
+        valued(
+            "timeout-factor",
+            "",
+            "N",
+            "",
+            "A case may take N x its baseline time, and 2 seconds (default 10)",
+        ),
+        valued("wall-timeout", "", "S", "", "End a mutant's run after S seconds (default 60)"),
+        valued("min-score", "", "P", "", "Exit 1 when the mutation score is below P percent"),
+        switch("json", "", "NDJSON events on stdout (plan, mutant, summary, error)")
+            .not_with(["log-json", "log-lsp"]),
+        switch("verbose", "v", "Print every mutant as it finishes, not only survivors"),
+    ] {
+        own.push(f);
+    }
+    c.flags = with_making(own);
+    c.words = [new Word("PATH", "file", "Test root (default: ./tests)", false, false)];
+    c.after = "Runs the suite once with coverage (it must pass), then each mutant against
+only the cases that cover its line. Sources under the test root are not
+mutated unless --files selects them. `// coil:no-mutate` on a line (or on /
+above a `fn` header) skips it.";
+    return c;
+}
+
+fn run_command() -> Command {
+    let c = Command::new("run", "Run a file, or what `coil compile` made of one");
+    c.flags = making();
+    // For `native/tools/compare.py`, which runs the files of the tests.
+    c.flags.push(switch("file-flags", "", "Take the flags in the header of the file").unseen());
+    c.flags.push(cow_report());
+    c.runs = true;
+    return entry(c, "The `.coil` file, which has `main`, or a `.ccoil`");
+}
+
+fn package_command() -> Command {
+    let c = Command::new("package", "Make an executable");
+    c.flags = with_making(
+        [
+            valued(
+                "output",
+                "o",
+                "PATH",
+                "file",
+                "The executable (default: the file's name without its end)",
+            ),
+            valued(
+                "target",
+                "",
+                "TRIPLE",
+                "",
+                "The machine to make it for (`coil targets` lists them), `host` (default) or a `target.toml` that describes one. lld links it with the kit of that machine, or the C compiler that CC names",
+            ),
+            valued(
+                "target-cpu",
+                "",
+                "CPU",
+                "",
+                "The processors to make it for: `baseline` (default), x86-64-v3 (Haswell and later) or Armv8.0, `native`, this one, or a CPU, a level such as `x86-64-v2` or features such as `popcnt,bmi1`: those and later ones",
+            ),
+            valued(
+                "emit",
+                "",
+                "WHAT",
+                "values:exe,obj,lib,shared",
+                "What to make: `exe` (default) an executable, or for a host in C, with a header beside it, `obj` an object, `lib` a static library, `shared` a shared library (Linux and Android) with the `extern fn`s of the program. You link the first two",
+            ),
+            ffi_native(),
+            valued(
+                "link-static",
+                "",
+                "[STEM=]PATH",
+                "file",
+                "Make a static library part of the program, for the `extern` block that names STEM (repeatable). Without `STEM=` it is the name of the file (`libsum.a` is `sum`)",
+            )
+                .repeated(),
+            valued(
+                "link-arg",
+                "",
+                "ARG",
+                "",
+                "What the linker gets behind the libraries (repeatable; such as `-lm` for what a static library needs)",
+            )
+                .repeated(),
+            valued(
+                "strip-symbols",
+                "",
+                "WHAT",
+                "values:debug,all,none",
+                "What to leave out of the executable: `debug` (default) what a debugger reads, `all` also its names, `none` nothing",
+            ),
+        ],
+    );
+    return entry(c, "The `.coil` file, which has `main`");
+}
+
+fn compile_command() -> Command {
+    let c = Command::new("compile", "Compile a file into a `.ccoil`, for `coil run` or a host");
+    c.flags = with_making(
+        [
+            valued("output", "o", "PATH", "file", "The compiled program (default: out.ccoil)"),
+            valued(
+                "target",
+                "",
+                "TRIPLE",
+                "",
+                "The machine to compile it for (`coil targets` lists them), `host` by default. It runs only there",
+            ),
+            valued(
+                "target-cpu",
+                "",
+                "CPU",
+                "",
+                "The processors to compile it for, as for `package`: `baseline` by default",
+            ),
+        ],
+    );
+    return entry(c, "The `.coil` file. Without a `main` only a host can run it");
+}
+
+fn loader_command() -> Command {
+    let c = Command::new("loader", "Write the library with which a C program loads a `.ccoil`");
+    c.flags = [
+        valued(
+            "output",
+            "o",
+            "PATH",
+            "file",
+            "The library (default: libcoil_load.a). `coil_load.h` goes beside it",
+        ),
+        valued(
+            "target",
+            "",
+            "TRIPLE",
+            "",
+            "The machine to make it for (`coil targets` lists them), `host` by default",
+        ),
+    ];
+    return c;
+}
+
+fn debug_command() -> Command {
+    let c = Command::new("debug", "Debug a program, as with gdb; --dap for an editor");
+    c.flags = with_making(
+        [
+            valued("", "x", "SCRIPT", "file", "Run commands from a script file"),
+            switch("batch", "", "Non-interactive (use -x or stdin); exit after script"),
+            switch("dap", "", "Debug Adapter Protocol over stdio"),
+        ],
+    );
+    return entry(c, "The `.coil` file (omit with `--dap`)");
+}
+
+fn dissect_command() -> Command {
+    let c = Command::new("dissect", "Compile a file and print what the compiler makes of it");
+    c.flags = with_making(
+        [
+            valued(
+                "fn",
+                "",
+                "PAT",
+                "",
+                "Only functions with PAT in their name, in any case of letters",
+            ),
+            switch("hir", "", "Also print each function as a tree with types and no sugar"),
+            switch("mir", "", "Print the MIR of each function (the default)"),
+            switch(
+                "effects",
+                "",
+                "Also print what each function does beside its result, and what it keeps of what it is given",
+            ),
+            switch("ast", "", "Also print the file as the parser reads it"),
+            switch("expand", "", "Print the file after its macros are done, and nothing else"),
+            switch("tests", "", "Take `test` blocks too, as `coil test` does"),
+        ],
+    );
+    return entry(c, "The `.coil` file");
+}
+
+fn natives_command() -> Command {
+    let dump = Command::new(
+        "dump",
+        "Print the library of each `--ffi-native`, or those that an executable comes with",
+    );
+    dump.flags = [
+        ffi_native(),
+        switch("tsv", "", "A line for each, for who downloads them, and not JSON"),
+    ];
+    dump.words = [
+        new Word("EXE", "file", "An executable of `coil package --ffi-native`", false, false),
+    ];
+    let c = Command::new("natives", "The C libraries that come with a program");
+    c.commands = [dump];
+    return c;
+}
+
+fn targets_command() -> Command {
+    let c = Command::new("targets", "The machines of `package --target`, and what links for them");
+    c.flags = [
+        switch("json", "", "As JSON, for other programs"),
+        switch("build-id", "", "Print what the `coil_build_id` of a kit has to be"),
+    ];
+    return c;
+}
+
+fn completions_command() -> Command {
+    let c = Command::new(
+        "completions",
+        "Print a shell completion script (bash, zsh, fish, powershell, elvish, nushell, clink)",
+    );
+    c.flags = [
+        valued(
+            "spec",
+            "",
+            "FILE",
+            "file",
+            "Complete the command line this spec describes (`-`: stdin) instead of coil's; see self-hosted/command/src/command/spec.coil for the format",
+        ),
+    ];
+    c.words = [
+        new Word(
+            "SHELL",
+            "values:bash,zsh,fish,powershell,elvish,nushell,clink",
+            "The shell to write the script for",
+            false,
+            true,
+        ),
+    ];
+    c.after = "Load it in the shell's start-up file, for example:
+  bash        source <(coil completions bash)
+  zsh         source <(coil completions zsh)
+  fish        coil completions fish > ~/.config/fish/completions/coil.fish
+  PowerShell  coil completions powershell | Out-String | Invoke-Expression
+  elvish      eval (coil completions elvish | slurp)
+  nushell     coil completions nushell | save -f ($nu.data-dir | path join completions coil.nu)
+  cmd         coil completions clink > %LOCALAPPDATA%\\clink\\coil.lua   (needs Clink)
+`spool setup` installs these for coil and spool.";
+    return c;
+}
+
+/// A command of another program, which reads what follows it.
+fn tool(string name, string about) -> Command {
+    let c = Command::new(name, about);
+    c.forwards = true;
+    return c;
+}
+
+/// The command line of `coil`.
+fn coil() -> Command {
+    let c = Command::new("coil", "Coil compiler and runtime");
+    c.flags = making();
+    c.flags.push(cow_report());
+    c.flags.push(switch("version", "V", "Print version"));
+    c = entry(c, "Compile this `.coil` file in memory and run it");
+    c.runs = true;
+    c.commands = [
+        run_command(),
+        test_command(),
+        mutate_command(),
+        compile_command(),
+        package_command(),
+        debug_command(),
+        dissect_command(),
+        loader_command(),
+        targets_command(),
+        natives_command(),
+        completions_command(),
+        Command::new(
+            "builtin-docs",
+            "Print the documentation of the builtins as JSON, for the tools that show it",
+        ),
+        tool("fmt", "Format `.coil` sources (runs `coil-fmt`)"),
+        tool("lsp", "Start the Coil language server over stdin/stdout (runs `coil-lsp`)"),
+        tool(
+            "doc",
+            "Generate documentation from `///` comments; `coil doc show NAME` in the terminal (runs `coil-doc`)",
+        ),
+        tool("verify", "Prove contracts with an SMT solver (runs `coil-verify`)"),
+        tool("wire", "Build the recipes of a wire.toml (runs `wire`, the build tool)"),
+    ];
+    c.after = "Program arguments follow `--`: `coil FILE -- a b` runs with `env::args()` ==
+[FILE, a, b]; coil's own flags are never visible to the program.
+What a program may do (`--allow-…`) is looked at when it is compiled. One that
+`coil package` made has no such flags: if the call is in it, it runs.
+`--allow-dload c` grants nothing: `extern \"c\"` needs `--allow-libc`.";
+    return c;
+}

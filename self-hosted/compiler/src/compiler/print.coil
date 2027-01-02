@@ -671,6 +671,10 @@ impl Printer {
                 below = [x];
                 "builtin Panic { explicit: true }"
             },
+            Kind::Fail(x) => {
+                below = [x];
+                "builtin Panic { explicit: false }"
+            },
             Kind::Blame(x) => {
                 below = [x];
                 is_blame = true;

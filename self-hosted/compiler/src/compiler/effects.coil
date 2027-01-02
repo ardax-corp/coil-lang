@@ -12,6 +12,7 @@
 // is looked at as it is written: a call of a trait's function does what the trait
 // says, or nobody knows.
 use collections::map::HashMap;
+use collections::vec::VecEq;
 use compiler::builtin::native_writes;
 use compiler::comptime::const_name;
 use compiler::comptime::is_comptime;
@@ -283,6 +284,39 @@ fn effect_mistakes(
     return out;
 }
 
+/// What the functions `own` do beside their result, by their names.
+fn effects_told(
+    Checked checked,
+    Instances made,
+    Vec<string> natives,
+    Vec<int> own,
+) -> Vec<(string, string)> {
+    let changing: Vec<bool> = [];
+    let named: HashMap<string, bool> = HashMap::new();
+    statics_of(checked, changing, named);
+    let f = new Finder(
+        made.bodies,
+        natives,
+        changing,
+        named,
+        checked.functions,
+        made,
+        [],
+        [],
+        [],
+        [],
+        false,
+        nothing(),
+    );
+    f.solve(own);
+    let out: Vec<(string, string)> = [];
+    for i in own {
+        let name = f.name_of(i);
+        out.push((name, name + ": " + f.does(i)));
+    }
+    return out;
+}
+
 /// Those of the functions `of` that do nothing but give a result.
 fn pure_among(
     Checked checked,
@@ -373,6 +407,43 @@ fn is_const(Checked checked, Signature sig) -> bool {
         BindingKind::StaticLet => false,
         default => true,
     };
+}
+
+/// What function `at` does, for a reader: `pure`, `pure apart from its parameters: calls
+/// parameter `f``, or `uses {read}: reads static `HITS``. None for one without a body.
+/// `trees`, `made` and `natives` are of `compile::look_inside`.
+fn effects_of(
+    Checked checked,
+    Vec<Option<Body>> trees,
+    Instances made,
+    Vec<string> natives,
+    int at,
+) -> Option<string> {
+    let changing: Vec<bool> = [];
+    let named: HashMap<string, bool> = HashMap::new();
+    statics_of(checked, changing, named);
+    let bodies = if checked.functions[at].type_params.len() > 0 {
+        trees
+    } else {
+        made.bodies
+    };
+    let body = bodies[at]?;
+    let f = new Finder(
+        bodies,
+        natives,
+        changing,
+        named,
+        checked.functions,
+        made,
+        [],
+        [],
+        [],
+        [],
+        false,
+        nothing(),
+    );
+    f.solve([at]);
+    return Option::Some(f.described(at, body));
 }
 
 fn nothing() -> Sum {
@@ -935,6 +1006,7 @@ impl Finder {
                 of
             },
             Kind::Panic(_) => new Cost(0, 0, -1, ""),
+            Kind::Fail(_) => new Cost(0, 0, -1, ""),
             Kind::Return(_) => new Cost(0, 0, -1, ""),
             default => unknown,
         };
@@ -999,7 +1071,7 @@ impl Finder {
         return "";
     }
 
-    fn name_of(int f) -> string {
+    pub fn name_of(int f) -> string {
         return match self.bodies[f] {
             Option::Some(b) => b.name,
             Option::None => "",
@@ -1058,9 +1130,89 @@ impl Finder {
         }
     }
 
+    /// What function `i` does, with why.
+    pub fn does(int i) -> string {
+        let bits = self.seen(i);
+        let why: Vec<string> = [];
+        for c in self.explain(i) {
+            let text = c.what + " (" + names_of(c.bits) + ")";
+            if !why.contains(text) {
+                why.push(text);
+            }
+        }
+        if let Option::Some(b) = self.bodies[i] {
+            for p in 0..b.params {
+                if has(self.sums[i].latent, p) {
+                    why.push("calls parameter `" + b.locals[p].name + "`");
+                }
+            }
+            for p in 0..b.params {
+                if has(self.sums[i].writes, p) {
+                    why.push("changes `" + b.locals[p].name + "`");
+                }
+            }
+        }
+        let head = if bits & ~MUTATE != 0 || bits != 0 && self.sums[i].writes == 0 {
+            "uses {" + names_of(bits) + "}"
+        } else if why.len() > 0 {
+            "pure apart from its parameters"
+        } else {
+            "pure"
+        };
+        return if why.len() == 0 {
+            head
+        } else {
+            head + ": " + why.join("; ")
+        };
+    }
+
     /// Whether function `i` only reads, or changes what it is given.
     pub fn is_calm(int i) -> bool {
         return self.seen(i) & ~(READ | MUTATE) == 0 && self.sums[i].latent == 0;
+    }
+
+    /// What function `i` with the body `b` does, and why.
+    pub fn described(int i, Body b) -> string {
+        let s = self.sums[i];
+        let parts: Vec<string> = [];
+        for c in self.explain(i) {
+            let own = c.bits & s.bits;
+            let text = c.what + " (" + names_of(own) + ")";
+            let known = own == 0 || c.through;
+            for p in parts {
+                known = known || p == text;
+            }
+            if !known {
+                parts.push(text);
+            }
+        }
+        for p in 0..b.params {
+            if has(s.latent, p) {
+                parts.push("calls parameter `" + b.locals[p].name + "`");
+            }
+        }
+        for x in s.open {
+            if x != 0 {
+                parts.push("calls functions of its type parameters (" + names_of(x) + ")");
+            }
+        }
+        for p in 0..b.params {
+            if has(s.writes, p) {
+                parts.push("changes `" + b.locals[p].name + "`");
+            }
+        }
+        let head = if s.bits == 0 {
+            "pure"
+        } else {
+            "uses {" + names_of(s.bits) + "}"
+        };
+        return if parts.len() == 0 {
+            head
+        } else if s.bits == 0 {
+            head + " apart from its parameters: " + parts.join("; ")
+        } else {
+            head + ": " + parts.join("; ")
+        };
     }
 
     fn breaks(int i, Effects says, string head, int start, int end) -> Option<Diagnostic> {

@@ -47,6 +47,13 @@ class Baker {
     seen: HashMap<int, bool>,
     /// The objects that are constants from before, by number.
     known: HashMap<int, int>,
+    /// The class of the value in each object of a trait.
+    pub cells: HashMap<int, string>,
+}
+
+class Baked {
+    pub body: Body,
+    pub cells: HashMap<int, string>,
 }
 
 /// The body of `maker` with the code of the value that `words` are. An object in it that
@@ -57,7 +64,7 @@ fn baked(
     Heap heap,
     int most,
     HashMap<int, int> known,
-) -> Result<Body, Left> {
+) -> Result<Baked, Left> {
     let body = maker;
     body.locals = Vec::new();
     body.lambdas = Vec::new();
@@ -65,11 +72,20 @@ fn baked(
     body.given = HashMap::new();
     body.exprs = Vec::new();
     let first = maker.exprs[maker.root];
-    let b = new Baker(heap, body.classes, body.enums, body, most, HashMap::new(), known);
+    let b = new Baker(
+        heap,
+        body.classes,
+        body.enums,
+        body,
+        most,
+        HashMap::new(),
+        known,
+        HashMap::new(),
+    );
     let root = b.slot(body.returns, words, 0, "value", first)?;
     let out = b.body;
     out.root = root;
-    return out;
+    return new Baked(out, b.cells);
 }
 
 impl Baker {
@@ -220,6 +236,7 @@ impl Baker {
             for c in def.cells {
                 let cell = self.classes[c];
                 if cell.tag == self.heap.at(w).words[0] {
+                    self.cells.insert(w & ~1, cell.name);
                     return self.instance(Ty::Class(c, cell.name, []), c, cell.name, w, path, n)?;
                 }
             }

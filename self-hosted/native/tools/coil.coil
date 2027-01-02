@@ -1,66 +1,88 @@
-// `coil` with nothing of the Rust compiler in it, as far as it goes:
+// `coil` with nothing of the Rust compiler in it. What it takes is in `command::table`, and
+// `coil --help` tells it:
 //
-//     coil package [FLAGS] --prelude DIR [--root DIR]... [--opt] [--link FILE]... FILE.coil [-o PROGRAM]
+//     coil [run] [FLAGS] FILE.coil [-- ARGS]
 //
-// makes a program with Armature and `cc`, and
+// runs a program from memory,
 //
-//     coil run [FLAGS] --prelude DIR [--root DIR]... [--opt] [--link LIBRARY]... FILE.coil [-- ARGS]
+//     coil package [FLAGS] FILE.coil [-o PROGRAM]
 //
-// runs it from memory,
+// makes one with Armature and `cc`,
 //
-//     coil debug [FLAGS] --prelude DIR [--root DIR]... [--link LIBRARY]... FILE.coil [-x SCRIPT] [--batch]
+//     coil compile [FLAGS] FILE.coil [-o PROGRAM.ccoil]
 //
-// runs it so under a debugger, with the commands of `native::repl` or with `--dap` and no
-// file for an editor, and
+// makes one that `coil run` or a host loads (`native::module`),
 //
-//     coil test [FLAGS] --prelude DIR [--root DIR]... [--opt] [PATH]...
+//     coil debug [FLAGS] FILE.coil [-x SCRIPT] [--batch]
 //
-// runs tests, with the flags of `coil test` for their order and what is told
-// (`native::suite`), and
+// runs it under a debugger, with the commands of `native::repl` or with `--dap` and no file for
+// an editor, and
 //
-//     coil mutate [FLAGS] --prelude DIR [--root DIR]... [--opt] [PATH]
+//     coil test [FLAGS] [PATH]...
+//     coil mutate [FLAGS] [PATH]
 //
-// changes the sources in one place at a time and runs the tests (`native::mutate`).
-// `--prelude` has the text of the runtime's modules (`compiler/src/prelude`). Without it that
-// is the folder `prelude` beside this program, and a folder `runtime` there, if it is one, is
-// for `--runtime`. `--link` names an object or a library for `cc`. With `--target TRIPLE`
-// `package` makes a program for another machine, which the C compiler that CC names links, or
-// else the usual one for that machine, and `--strip-symbols none` puts debug information in it.
+// run tests (`native::suite`), the second for each small change of the sources
+// (`native::mutate`). `coil completions SHELL` writes what a shell completes, and `coil fmt`,
+// `lsp`, `doc`, `verify` and `wire` are programs of their own, which it runs.
+//
+// The text of the runtime's modules (`compiler/src/prelude`) is the folder `prelude` beside this
+// program, or the one that `--prelude DIR` names. A folder `runtime` there, or that of
+// `--runtime DIR`, keeps the runtime's code, which is for this program and this prelude alone,
+// and `--cache DIR` that of the programs. With `--target TRIPLE` `package` makes a program for
+// another machine, and `--strip-symbols none` puts debug information in it.
 // `test --target wasm32-wasip1 --host "COMMAND"` runs the tests as modules of WebAssembly with
 // that command, which gets the name of the module.
-// `--runtime DIR` keeps the runtime's code in a folder, which is for this program and this
-// prelude alone, and `--cache DIR` that of the programs. `--jobs N` threads make code, one for
-// each core without it.
+use command::front::answer;
+use command::front::read;
+use command::parse::Parsed;
+use command::table::VERSION;
+use command::table::coil;
+use compiler::described::looks_beside;
+use compiler::target::this_target;
 use env::{args, exit, var};
 use io::file::write_bytes;
-use io::fs::remove_file;
+use io::fs::realpath;
 use io::sync::eprintln;
+use io::sync::print;
 use io::sync::println;
 use link::build::Builder;
+use link::link::Linked;
+use native::dissect::dissected;
+use native::docs::builtin_docs;
 use native::debugger::debug_command;
 use native::copies::COPIES_START;
 use native::copies::Copies;
 use native::driver::Package;
-use native::driver::apart;
 use native::driver::asked;
-use native::driver::linker;
 use native::driver::with_folders;
 use native::driver::with_jobs;
+use native::host::refused;
+use native::host::write_for_host;
+use native::jit::Loaded;
 use native::jit::loaded;
 use native::jit::open_libraries;
-use native::json::quoted;
+use native::kits::build_id;
+use native::kits::targets_told;
+use native::libraries::Libraries;
+use native::loader::write_loader;
+use native::linker::Linker;
 use native::machine::Machine;
+use native::natives::natives_told;
+use native::module::Module;
+use native::module::is_module;
+use native::module::packed;
 use native::mutate::mutate;
 use native::mutate::options_of;
 use native::runtimes::Runtimes;
 use native::suite::Suite;
-use native::work::do_job;
-use native::work::job_in;
-use native::work::run_case;
 use native::system::own_path;
 use native::system::page_size;
 use native::system::processors;
-use process::{ProcessError, exec};
+use native::work::do_job;
+use native::work::job_in;
+use native::work::run_case;
+use string::slice_bytes;
+use syntax::report::{Form, message_told, quoted};
 use text::{Searchable, Text};
 
 fn main() {
@@ -69,7 +91,6 @@ fn main() {
         // The first is the program itself.
         let _ = argv.remove(0);
     }
-    argv = apart(argv);
     if let Result::Err(why) = run(argv) {
         if argv.len() > 0 && (argv[0] == "test" || argv[0] == "mutate") {
             for a in argv {
@@ -80,67 +101,221 @@ fn main() {
             }
         }
         // The mistake is the program's or the caller's, so there is no trace of this one.
-        let _ = eprintln(why.trim_end());
+        if why != "" {
+            let _ = eprintln(as_error(why.trim_end()));
+        }
         exit(1);
     }
 }
 
-fn has(Vec<string> argv, string flag) -> bool {
-    for a in argv {
-        if a == flag {
-            return true;
-        }
-    }
-    return false;
+/// `why` with `error: ` before it, unless it says so itself as what is wrong in a source does.
+fn as_error(string why) -> string {
+    let said = why.starts_with("error:") ||
+               why.starts_with("Error:") ||
+               why.starts_with("Warning:");
+    return if said {
+        why
+    } else {
+        "error: " + why
+    };
 }
 
-fn run(Vec<string> argv) -> Result<unit, string> {
-    let job = job_in(argv);
-    if job.len() > 0 && job[0] == "case" {
-        exit(run_case(job)?);
+fn run(Vec<string> given) -> Result<unit, string> {
+    let job = job_in(given);
+    if job.len() > 0 {
+        exit(
+            if job[0] == "case" {
+                run_case(job)?
+            } else {
+                at_work(given, job)?
+            },
+        );
     }
-    let what = asked(argv)?;
-    if what.args.len() > 0 {
-        // Those after `--` are the program's alone.
-        for _ in 0..what.args.len() + 1 {
-            let _ = argv.pop();
-        }
+    let root = coil();
+    let own = own_path();
+    looks_beside(own);
+    let parsed = read(root, given)?;
+    if let Option::Some(status) = answer(root, parsed, own, VERSION)? {
+        exit(status);
     }
-    argv = with_folders(argv, own_path());
+    if parsed.path.len() > 0 && parsed.path[0] == "builtin-docs" {
+        let _ = println(builtin_docs(with_folders(Vec::new(), own))?);
+        return Result::Ok(());
+    }
+    if parsed.path.len() > 1 && parsed.path[0] == "natives" {
+        let path = if parsed.words.len() > 0 {
+            parsed.words[0]
+        } else {
+            ""
+        };
+        let all = (Libraries::of(parsed.flag_words(root))?).natives;
+        let _ = print(natives_told(path, all, parsed.has("tsv"))?);
+        return Result::Ok(());
+    }
+    if parsed.path.len() > 0 && parsed.path[0] == "targets" {
+        let build = build_id(Runtimes::prelude(with_folders(Vec::new(), own)));
+        let _ = print(
+            if parsed.has("build-id") {
+                build + "\n"
+            } else {
+                targets_told(build, parsed.has("json"))?
+            },
+        );
+        return Result::Ok(());
+    }
+    if parsed.path.len() > 0 && parsed.path[0] == "loader" {
+        let argv = with_folders(parsed.flag_words(root), own);
+        let to = parsed.get("output").unwrap_or("libcoil_load.a");
+        let machine = Machine::asked(argv, "baseline")?;
+        write_loader(to, machine, Runtimes::prelude(argv))?;
+        let _ = eprintln("wrote `" + to + "` for " + machine.facts.triple);
+        return Result::Ok(());
+    }
+    let what = asked(root, parsed)?;
+    let argv = with_folders(what.flags, own);
     if !what.test {
         argv = with_jobs(argv, processors());
     }
     if what.debug {
         exit(debug_command(argv, what)?);
     }
-    let machine = Machine::asked(argv)?;
-    let own = Machine::here()?;
-    let here = machine.name() == own.name();
-    let hosted = what.test && !what.mutate && machine.is_wasm() && has(argv, "--host");
-    if (what.run || what.test) && !here && !hosted {
-        raise "`coil " + argv[0] +
-              "` runs programs on this machine: `coil package --target` makes one for " +
-              machine.name();
-    }
-    let (cc, libraries) = if machine.is_wasm() {
-        ("", Vec::new())
-    } else {
-        linker(machine.facts.arch, machine.facts.os, here, var("CC").unwrap_or(""))?
+    let form = Builder::of(argv).form;
+    return match made(what, parsed, argv) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(why) => {
+            if why != "" && form != Form::Pretty && !parsed.has("json") {
+                let _ = print(message_told(form, "", why));
+                why = "";
+            }
+            Result::Err(why)
+        },
     };
+}
+
+/// Does `job` for the process of `coil test` or `coil mutate` that made `argv` of what it was
+/// asked for.
+fn at_work(Vec<string> argv, Vec<string> job) -> Result<int, string> {
+    let runtimes = Runtimes::asked(argv, Machine::asked(argv, "native")?)?;
+    runtimes.threads = 1;
+    let paths: Vec<string> = [];
+    return do_job(Suite::of(argv, paths, Libraries::of(argv)?, Builder::of(argv), runtimes)?, job);
+}
+
+/// The program of `file`, whose warnings are told. An error that is told here is "".
+fn compiled(Builder make, string file) -> Result<Linked, string> {
+    return match make.linked(file) {
+        Result::Ok(l) => {
+            if make.form != Form::Pretty {
+                let _ = print(l.warnings);
+            } else if l.warnings != "" {
+                let _ = eprintln(l.warnings.trim_end());
+            }
+            l.files = below_here(l.files);
+            Result::Ok(l)
+        },
+        Result::Err(why) => {
+            if make.form != Form::Pretty && make.is_refused() {
+                let _ = print(why);
+                why = "";
+            }
+            Result::Err(why)
+        },
+    };
+}
+
+/// `files` with the whole paths below the folder this process works in by what they are there,
+/// which is what a program that panics says. Either may go through a link.
+fn below_here(Vec<string> files) -> Vec<string> {
+    let here = realpath(".").unwrap_or("");
+    for i in 0..files.len() {
+        if files[i].starts_with("/") && here != "" {
+            let real = realpath(files[i]).unwrap_or("");
+            if real.starts_with(here + "/") {
+                files[i] = slice_bytes(real, here.len() + 1, real.len()).unwrap_or(files[i]);
+            }
+        }
+    }
+    return files;
+}
+
+/// Runs `program` with the words for it, and ends with its status. `copies` is what it copied, to
+/// tell of.
+fn run_here(Loaded program, Package what, Option<Copies> copies) -> Result<unit, string> {
+    let words: Vec<string> = [what.file];
+    for a in what.args {
+        words.push(a);
+    }
+    let well = program.run(words)?;
+    if let Option::Some(c) = copies {
+        c.tell();
+    }
+    exit(if well {
+        0
+    } else {
+        1
+    });
+}
+
+/// Makes what was asked for, and runs it if that was.
+fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
+    if what.dissect {
+        let make = Builder::of(argv);
+        match dissected(make, what.file, parsed) {
+            Result::Ok(text) => {
+                let _ = print(text);
+            },
+            Result::Err(why) => {
+                if make.form != Form::Pretty && make.is_refused() {
+                    let _ = print(why);
+                    why = "";
+                }
+                raise why;
+            },
+        }
+        return Result::Ok(());
+    }
+    if what.run && is_module(what.file) {
+        if parsed.has("cow-report") {
+            raise "error: `--cow-report` is for a `.coil` file: `" + what.file +
+                  "` is compiled already";
+        }
+        let program = (Module::read(what.file)?).loaded(Libraries::of(argv)?, this_target().triple)?;
+        return run_here(program, what, Option::None);
+    }
+    let machine = Machine::asked(
+        argv,
+        if what.run || what.test {
+            "native"
+        } else {
+            "baseline"
+        },
+    )?;
+    let from = Libraries::of(argv)?;
+    let hosted = parsed.has("host");
+    if hosted != (what.test && machine.is_wasm()) {
+        raise "`--target wasm32-wasip1` and `--host COMMAND` go together in `coil test`: the command runs the modules";
+    }
+    if (what.run || what.test) && !machine.is_here() && !hosted {
+        raise "`coil " + parsed.path[0] +
+              "` runs programs on this machine: `coil package --target` makes one for " +
+              machine.facts.triple;
+    }
     if what.test {
+        let flags = argv;
+        argv = [parsed.path[0]];
+        for a in flags {
+            argv.push(a);
+        }
         // Each file has flags of its own in its header.
         argv.push("--file-flags");
         argv.push("--cases");
         // It makes several files at a time, each in a process of its own.
         let runtimes = Runtimes::asked(argv, machine)?;
         runtimes.threads = 1;
-        let suite = Suite::of(argv, what.paths, what.linked, Builder::of(argv), runtimes)?;
-        if job.len() > 0 {
-            exit(do_job(suite, job)?);
-        }
+        let suite = Suite::of(argv, what.paths, from, Builder::of(argv), runtimes)?;
         if what.mutate {
             let how = options_of(argv)?;
-            let counting = Suite::of(argv, what.paths, what.linked, Builder::of(argv), runtimes)?;
+            let counting = Suite::of(argv, what.paths, from, Builder::of(argv), runtimes)?;
             counting.count_lines();
             counting.seconds = 0;
             let right = match mutate(suite, counting, how) {
@@ -164,68 +339,84 @@ fn run(Vec<string> argv) -> Result<unit, string> {
         });
     }
     let make = Builder::of(argv);
-    let l = make.linked(what.file)?;
+    let l = compiled(make, what.file)?;
+    if what.run && l.is_library() {
+        // Such as a file of macros, which it was enough to compile.
+        return Result::Ok(());
+    }
     let runtimes = Runtimes::asked(argv, machine)?;
     if what.run {
-        open_libraries(what.linked)?;
+        open_libraries(from.to_open(l, what.file)?)?;
+        if !parsed.has("cow-report") {
+            return run_here(
+                loaded(runtimes.image(l, make.faster, page_size())?)?,
+                what,
+                Option::None,
+            );
+        }
         let copies = Copies::new();
-        let program = loaded(
-            if what.copies {
-                runtimes.counted(l, make.faster, page_size(), copies)?
-            } else {
-                runtimes.image(l, make.faster, page_size())?
-            },
-        )?;
-        if what.copies {
-            copies.start(program.at(COPIES_START)?);
-        }
-        let given: Vec<string> = [what.file];
-        for a in what.args {
-            given.push(a);
-        }
-        let well = program.run(given)?;
-        if what.copies {
-            copies.tell();
-        }
-        exit(if well {
-            0
-        } else {
-            1
-        });
+        let program = loaded(runtimes.counted(l, make.faster, page_size(), copies)?)?;
+        copies.start(program.at(COPIES_START)?);
+        return run_here(program, what, Option::Some(copies));
     }
-    let code = runtimes.object(l, make.faster)?;
+    let t = machine.facts;
     if machine.is_wasm() {
-        // It is whole as it is.
-        if what.linked.len() > 0 {
+        if what.compile || what.emit != "exe" {
+            raise "a program for " + t.triple + " is one module, which only `coil package` makes";
+        }
+        if (from.to_link(l, t.os, t.arch)?).len() > 0 {
             raise "a module of WebAssembly with C libraries is not possible yet";
         }
         if !what.out.ends_with(".wasm") {
             what.out = what.out + ".wasm";
         }
-        return match write_bytes(what.out, code) {
-            Result::Ok(_) => Result::Ok(()),
-            Result::Err(_) => Result::Err("cannot write " + what.out),
-        };
+        // It is whole as it is.
+        if write_bytes(what.out, runtimes.object(l, make.faster)?).is_err() {
+            raise "cannot write `" + what.out + "`";
+        }
+        return Result::Ok(());
+    }
+    if what.compile {
+        let libraries = from.to_say(l)?;
+        let exports = l.exports.len();
+        let bytes = packed(runtimes.module(l, make.faster)?, machine, exports, libraries)?;
+        if write_bytes(what.out, bytes).is_err() {
+            raise "cannot write `" + what.out + "`";
+        }
+        return Result::Ok(());
+    }
+    let why = refused(what.emit, t, parsed.all("link-arg").len() > 0);
+    if why != "" {
+        raise why;
+    }
+    let for_host = what.emit != "exe";
+    if for_host {
+        // Who links it chooses what to leave out.
+        runtimes.debug = (machine.native()?).linux_abi().is_some();
+    } else if l.is_library() {
+        raise "`" + what.file +
+              "` has no `main`, which an executable starts with; `--emit lib` makes a library";
+    }
+    let more = from.to_link(l, t.os, t.arch)?;
+    let code = runtimes.object(l, make.faster)?;
+    let prelude = Runtimes::prelude(argv);
+    let linker = Linker::of(
+        t,
+        machine.is_here(),
+        var("CC").unwrap_or(""),
+        build_id(prelude),
+        parsed.get("strip-symbols").unwrap_or("debug"),
+    );
+    if for_host {
+        let how = write_for_host(what.emit, what.out, l, t, code, linker, more, prelude)?;
+        let _ = eprintln("wrote `" + what.out + "` for " + t.triple);
+        if how != "" {
+            let _ = eprintln(how);
+        }
+        return Result::Ok(());
     }
     if machine.is_windows() && !what.out.ends_with(".exe") {
         what.out = what.out + ".exe";
     }
-    let object = what.out + ".o";
-    if write_bytes(object, code).is_err() {
-        raise "cannot write " + object;
-    }
-    let line: Vec<string> = ["-o", what.out, object];
-    for x in what.linked {
-        line.push(x);
-    }
-    for x in libraries {
-        line.push(x);
-    }
-    let status = exec(cc, line);
-    let _ = remove_file(object);
-    return match status {
-        Result::Ok(0) => Result::Ok(()),
-        Result::Ok(n) => Result::Err("`" + cc + "` ended with " + n.show()),
-        Result::Err(_) => Result::Err("cannot run `" + cc + "`, which links the program"),
-    };
+    return linker.link(code, what.out, more, Option::None);
 }
