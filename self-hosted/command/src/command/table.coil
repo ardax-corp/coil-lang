@@ -546,6 +546,27 @@ fn compile_command() -> Command {
     return entry(c, "The `.coil` file. Without a `main` only a host can run it");
 }
 
+fn loader_command() -> Command {
+    let c = Command::new("loader", "Write the library with which a C program loads a `.ccoil`");
+    c.flags = [
+        valued(
+            "output",
+            "o",
+            "PATH",
+            "file",
+            "The library (default: libcoil_load.a). `coil_load.h` goes beside it",
+        ),
+        valued(
+            "target",
+            "",
+            "TRIPLE",
+            "",
+            "The machine to make it for (`coil targets` lists them), `host` by default",
+        ),
+    ];
+    return c;
+}
+
 fn debug_command() -> Command {
     let c = Command::new("debug", "Debug a program, as with gdb; --dap for an editor");
     c.flags = with_making(
@@ -667,6 +688,7 @@ fn coil() -> Command {
         package_command(),
         debug_command(),
         dissect_command(),
+        loader_command(),
         targets_command(),
         natives_command(),
         completions_command(),

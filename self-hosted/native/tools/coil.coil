@@ -58,6 +58,7 @@ use native::jit::open_libraries;
 use native::kits::build_id;
 use native::kits::targets_told;
 use native::libraries::Libraries;
+use native::loader::write_loader;
 use native::linker::Linker;
 use native::jit::page_size;
 use native::machine::Machine;
@@ -125,6 +126,14 @@ fn run(Vec<string> given) -> Result<unit, string> {
                 targets_told(build, parsed.has("json"))?
             },
         );
+        return Result::Ok(());
+    }
+    if parsed.path.len() > 0 && parsed.path[0] == "loader" {
+        let argv = with_folders(parsed.flag_words(root), own);
+        let to = parsed.get("output").unwrap_or("libcoil_load.a");
+        let machine = Machine::asked(argv, "baseline")?;
+        write_loader(to, machine, Runtimes::prelude(argv))?;
+        let _ = eprintln("wrote `" + to + "` for " + machine.facts.triple);
         return Result::Ok(());
     }
     let what = asked(root, parsed)?;

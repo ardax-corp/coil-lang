@@ -66,6 +66,31 @@ const N_EXPORTS: int = 12;
 
 const HEAD: int = 16;
 
+/// The same numbers for the loader for C.
+fn numbers() -> Vec<(string, int)> {
+    let mark = 0;
+    let text = to_bytes(MARK);
+    for k in 0..8 {
+        mark |= (text[k] as int) << 8 * k;
+    }
+    return [
+        ("MARK", mark),
+        ("FORM", FORM),
+        ("SIZE", SIZE),
+        ("CODE", CODE),
+        ("CONSTANTS", CONSTANTS),
+        ("BYTES", BYTES),
+        ("ENTRIES", N_ENTRIES),
+        ("PLACES", N_PLACES),
+        ("OUTSIDE", N_OUTSIDE),
+        ("NAMES", N_NAMES),
+        ("LIBRARIES", N_LIBRARIES),
+        ("MACHINE", N_MACHINE),
+        ("EXPORTS", N_EXPORTS),
+        ("WORDS", HEAD),
+    ];
+}
+
 /// The functions that who loads it calls, by their place in this list.
 fn entries() -> Vec<string> {
     let out: Vec<string> = ["main", "coil_runtime_new"];
