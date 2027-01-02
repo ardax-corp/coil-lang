@@ -9,6 +9,7 @@ use mir::inst::Op;
 use mir::inst::PhiArg;
 use mir::inst::Term;
 use native::frame::Frame;
+use native::names::{ALL_BYTES, VIEW_LOAD};
 
 /// A bound this far out says nothing. The sum of two within it is a 64-bit integer.
 const FAR = 2305843009213693952;
@@ -152,14 +153,38 @@ impl Ranges {
                 r.place[to] = i;
             }
         }
+        r.bound(m);
+        // What a loop leaves for its next round was not known at its head.
+        if r.rounds() {
+            r.bound(m);
+        }
+        return r;
+    }
+
+    fn bound(Frame m) {
         for b in m.order {
-            for x in f.blocks[b].insts {
+            for x in self.f.blocks[b].insts {
                 if m.number(x.dest).is_none() {
-                    r.of[x.dest] = r.made(x, b);
+                    self.of[x.dest] = self.made(x, b);
                 }
             }
         }
-        return r;
+    }
+
+    /// Whether a phi has other bounds now that all it joins has some.
+    fn rounds() -> bool {
+        for b in self.f.blocks {
+            for x in b.insts {
+                if let Op::Phi { ty: _, args } = x.op {
+                    if self.block[x.dest] >= 0 && self.merged(x.dest, args) != self.of[x.dest] {
+                        return true;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        return false;
     }
 
     fn maker(int v) -> Option<Op> {
@@ -195,6 +220,16 @@ impl Ranges {
                 rhs,
             } => {
                 return result(op, self.at(lhs, b), self.at(rhs, b));
+            },
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout,
+                args: _,
+            } => {
+                if id == VIEW_LOAD && layout == ALL_BYTES {
+                    return within(0, 255);
+                }
             },
             default => {},
         }
@@ -446,6 +481,18 @@ fn holds(BinOp op, Bounds a, Bounds b) -> bool {
     }
 }
 
+/// The bounds of what has no bit that neither `a` nor `b` has.
+fn joined(Bounds a, Bounds b) -> Bounds {
+    if a.low < 0 || b.low < 0 {
+        return anything();
+    }
+    let all = most(a.high, b.high);
+    for by in [1, 2, 4, 8, 16, 32] {
+        all |= all >> by;
+    }
+    return within(0, all);
+}
+
 /// The bounds of `op` of values with these, where it gives a result.
 fn result(BinOp op, Bounds a, Bounds b) -> Bounds {
     match op {
@@ -458,6 +505,18 @@ fn result(BinOp op, Bounds a, Bounds b) -> Bounds {
             }
             if b.low >= 0 {
                 return within(0, b.high);
+            }
+        },
+        BinOp::BitOr => {
+            return joined(a, b);
+        },
+        BinOp::Xor => {
+            return joined(a, b);
+        },
+        BinOp::Shl => {
+            if a.low >= 0 && a.roof() && b.low == b.high && b.low >= 0 && b.low < 61 &&
+               a.high <= FAR >> b.low {
+                return within(a.low << b.low, a.high << b.low);
             }
         },
         BinOp::Rem => {

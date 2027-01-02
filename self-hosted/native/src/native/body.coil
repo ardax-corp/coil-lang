@@ -70,6 +70,8 @@ use native::names::BARE;
 use native::names::{FRAME_ARRAY, FRAME_ARRAY_STORE};
 use native::names::TABLE;
 use native::names::TABLE_LOAD;
+use native::names::ALL_BYTES;
+use native::names::BYTES;
 use native::names::VIEW;
 use native::names::VIEW_LOAD;
 use native::names::VIEW_STORE;
@@ -194,7 +196,7 @@ class Way {
 /// An element whose array something looked at before (`native::views`), for all cases but
 /// the one of a word that is there: where the code for it starts and where it goes on, the
 /// value that is the array, and the index, what is known of the array and the number to
-/// store, -1 for a load.
+/// store, -1 for a load. `layout` is that of the operation.
 class Other {
     pub label: int,
     pub end: int,
@@ -204,6 +206,7 @@ class Other {
     pub len: int,
     pub value: int,
     pub bail: int,
+    pub layout: int,
 }
 
 /// The words of an element.
@@ -1820,11 +1823,11 @@ impl Maker {
             return Result::Ok(());
         }
         if id == VIEW {
-            self.look(dest, hi.unwrap_or(-1), args[0]);
+            self.look(dest, hi.unwrap_or(-1), args[0], layout == BYTES);
             return Result::Ok(());
         }
         if id == VIEW_LOAD || id == VIEW_STORE {
-            self.element(dest, args);
+            self.element(dest, args, layout);
             return Result::Ok(());
         }
         if id == TABLE && layout > 0 {
@@ -1973,8 +1976,9 @@ impl Maker {
     }
 
     /// Values `ptr` and `len` are where the elements of array `v` are and how many there are,
-    /// less than 0 for bytes, or 0 for an array of another kind.
-    fn look(int ptr, int len, int v) {
+    /// less than 0 for bytes, or 0 for an array of another kind. With `swapped` it is the
+    /// count of words that is less than 0.
+    fn look(int ptr, int len, int v, bool swapped) {
         let m = self.m;
         let c = m.c;
         let array = m.word(v);
@@ -1995,14 +1999,37 @@ impl Maker {
         m.at(next);
         c.branch(c.with(Binary::Eq, tag, KEEPS_WORDS), words, bytes);
         m.at(words);
-        c.jump(end, [c.load(array, ELEMENTS_AT), c.load(array, ELEMENTS_LEN)]);
+        let all = c.load(array, ELEMENTS_LEN);
+        let from = c.load(array, ELEMENTS_AT);
+        c.jump(
+            end,
+            [
+                from,
+                if swapped {
+                    c.op(Binary::Sub, c.int(0), all)
+                } else {
+                    all
+                },
+            ],
+        );
         m.at(bytes);
         let packed = c.label();
         let no = c.int(0);
         c.branch_with(c.with(Binary::Eq, tag, KEEPS_BYTES), packed, Vec::new(), end, [no, no]);
         m.at(packed);
         let many = c.load(array, ELEMENTS_LEN);
-        c.jump(end, [c.load(array, ELEMENTS_AT), c.op(Binary::Sub, c.int(0), many)]);
+        let first_byte = c.load(array, ELEMENTS_AT);
+        c.jump(
+            end,
+            [
+                first_byte,
+                if swapped {
+                    many
+                } else {
+                    c.op(Binary::Sub, c.int(0), many)
+                },
+            ],
+        );
         let first = c.start(end, [Width::I64, Width::I64]);
         m.block += 1;
         m.set(ptr, first);
@@ -2011,7 +2038,7 @@ impl Maker {
 
     /// Value `dest` is an element of an array something looked at: `args` are the array, the
     /// index, what is known of the array, and for a store the number.
-    fn element(int dest, Vec<int> args) {
+    fn element(int dest, Vec<int> args, int layout) {
         let m = self.m;
         let c = m.c;
         let at = m.word(args[1]);
@@ -2033,42 +2060,104 @@ impl Maker {
         let fits = c.label();
         c.branch(c.op(Binary::LtS, at, len), fits, other);
         m.at(fits);
-        let place = c.op(Binary::Add, from, c.with(Binary::Mul, at, 8));
+        if layout != 0 && value >= 0 && !self.ranges.is_below(args[4], 256, self.block_now) {
+            let small = c.label();
+            c.branch(c.with(Binary::LtU, value, 256), small, other);
+            m.at(small);
+        }
+        let place = c.op(
+            Binary::Add,
+            from,
+            if layout != 0 {
+                at
+            } else {
+                c.with(Binary::Mul, at, 8)
+            },
+        );
         self
             .others
-            .push(new Other(other, end, args[0], at, from, len, value, self.way(TRAP_HELPER)));
+            .push(
+                new Other(
+                    other,
+                    end,
+                    args[0],
+                    at,
+                    from,
+                    len,
+                    value,
+                    self.way(TRAP_HELPER),
+                    layout,
+                ),
+            );
         if let Option::Some(t) = c.trail {
             t.note(other);
         }
         if value < 0 {
-            c.jump(end, [c.load(place, 0)]);
+            c.jump(
+                end,
+                [
+                    if layout != 0 {
+                        c.load8(place, 0)
+                    } else {
+                        c.load(place, 0)
+                    },
+                ],
+            );
             self.put(dest, self.join(end));
             return;
         }
-        c.store(place, 0, value);
+        if layout != 0 {
+            c.store8(place, 0, value);
+        } else {
+            c.store(place, 0, value);
+        }
         c.jump(end, Vec::new());
         m.at(end);
         self.same(dest, args[4]);
     }
 
-    /// The long way of an element, behind all other code: a byte, or what the runtime does.
+    /// What a load with this `layout` gives of word `v`.
+    fn low_byte(int v, int layout) -> int {
+        return if layout == ALL_BYTES {
+            self.m.c.with(Binary::And, v, 255)
+        } else {
+            v
+        };
+    }
+
+    /// The long way of an element, behind all other code: a byte, a word where a byte was
+    /// thought to be, or what the runtime does.
     fn long_way(Other x) {
         let m = self.m;
         let c = m.c;
         m.at(x.label);
         c.run(COLD, Vec::new());
-        let bytes = c.label();
+        let others = c.label();
         let next = c.label();
         let slow = c.label();
         // With its sign gone, an index below 0 is not less.
-        c.branch(c.op(Binary::LtU, x.at, c.op(Binary::Sub, c.int(0), x.len)), bytes, slow);
-        m.at(bytes);
-        // The count of another kind of array is 0, and that of words is less than 0 now.
+        c.branch(c.op(Binary::LtU, x.at, c.op(Binary::Sub, c.int(0), x.len)), others, slow);
+        m.at(others);
+        // The count of another kind of array is 0, and that of the kind it was thought to be
+        // is less than 0 now.
         c.branch(c.with(Binary::LtS, x.len, 0), next, slow);
         m.at(next);
-        let place = c.op(Binary::Add, x.from, x.at);
-        if x.value < 0 {
+        let place = c.op(
+            Binary::Add,
+            x.from,
+            if x.layout != 0 {
+                c.with(Binary::Mul, x.at, 8)
+            } else {
+                x.at
+            },
+        );
+        if x.value < 0 && x.layout != 0 {
+            c.jump(x.end, [self.low_byte(c.load(place, 0), x.layout)]);
+        } else if x.value < 0 {
             c.jump(x.end, [c.load8(place, 0)]);
+        } else if x.layout != 0 {
+            c.store(place, 0, x.value);
+            c.jump(x.end, Vec::new());
         } else {
             let small = c.label();
             c.branch(c.with(Binary::LtU, x.value, 256), small, slow);
@@ -2093,7 +2182,7 @@ impl Maker {
         c.branch(c.with(Binary::Ne, c.load(0, CTX_BAIL), 0), x.bail, fine);
         m.at(fine);
         let out: Vec<int> = if x.value < 0 {
-            [r]
+            [self.low_byte(r, x.layout)]
         } else {
             []
         };

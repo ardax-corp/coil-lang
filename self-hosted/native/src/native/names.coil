@@ -105,6 +105,12 @@ const VIEW: int = 100000;
 
 const VIEW_LOAD: int = 100001;
 
+/// The `layout` of these for an array that is taken for one of bytes, and of a load of
+/// which only a byte is used.
+const BYTES: int = 1;
+
+const ALL_BYTES: int = 2;
+
 const VIEW_STORE: int = 100002;
 
 /// What `native::constants` puts in place of an array of known numbers: where its words are,
