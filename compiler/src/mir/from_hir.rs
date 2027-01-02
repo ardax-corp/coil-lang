@@ -7448,6 +7448,16 @@ impl Lower<'_> {
         if matches!(sym, "==" | "!=") && self.pair_eq_words(id, lhs, rhs).is_some() {
             return self.pair_eq(id, lhs, rhs, sym == "!=");
         }
+        // A variant without payload compares as a `match` on the other side.
+        if matches!(sym, "==" | "!=") {
+            for (side, other) in [(rhs, lhs), (lhs, rhs)] {
+                if let Some(tag) = self.bare_variant(side)
+                    && self.expr_ty(other).and_then(|t| self.word_ty(t)) == Some(MirTy::HeapRef)
+                {
+                    return self.tag_eq(other, tag, sym == "!=");
+                }
+            }
+        }
         // Another two-word operand compares boxed, as emission pushes it.
         let (Some(l), Some(r)) = (self.word_or_boxed(lhs)?, self.word_or_boxed(rhs)?) else {
             return Ok(Val::Never);
@@ -7496,6 +7506,34 @@ impl Lower<'_> {
             _ => return Err(format!("operator {sym}")),
         };
         Ok(Val::V(self.b.ins_cmp(cmp, l, r).map_err(mir)?))
+    }
+
+    /// The tag of a boxed user enum's variant without payload, made here.
+    fn bare_variant(&self, id: HirId) -> Option<u32> {
+        let HirKind::Make { kind: MakeKind::Variant { variant, tag: Some(tag), .. }, args } = &self.hir.expr(id).kind else {
+            return None;
+        };
+        let ty = self.expr_ty(id)?;
+        let boxed = args.is_empty() && self.pair_tys(id).is_none() && self.cx.niche(ty).is_none();
+        (boxed && self.cx.boxed_enum(ty, Some(variant))?.is_empty()).then_some(*tag)
+    }
+
+    /// Whether a boxed enum has the tag of a variant without payload (has
+    /// not, when `ne`). Nothing else can differ, so no object is made and
+    /// no structural equality runs.
+    fn tag_eq(&mut self, id: HirId, tag: u32, ne: bool) -> Result<Val, Refusal> {
+        let Some(v) = self.word(id)? else {
+            return Ok(Val::Never);
+        };
+        let (hit, miss) = (self.b.create_block(), self.b.create_block());
+        self.b.jump_if_match(v, tag, Vec::new(), hit, miss).map_err(mir)?;
+        let mut out = Vec::with_capacity(2);
+        for (block, same) in [(hit, true), (miss, false)] {
+            self.switch(block);
+            let same = self.b.ins_const(MirConst::Bool(same != ne)).map_err(mir)?;
+            out.push((self.cur, Val::V(same)));
+        }
+        self.join_arms(out)
     }
 
     /// Resume returns a boxed GeneratorStep, including on completion.
