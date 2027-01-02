@@ -100,6 +100,7 @@ static let TRIPLES: Vec<(string, string, string, string)> = [
     ("x86_64-apple-darwin", "x86_64", "macos", ""),
     ("aarch64-apple-darwin", "aarch64", "macos", ""),
     ("x86_64-pc-windows-gnu", "x86_64", "windows", "gnu"),
+    ("wasm32-wasip1", "wasm32", "wasi", ""),
 ];
 
 /// The machine that `--target` names among `words`, or else this one.
@@ -123,13 +124,18 @@ fn target_of(Vec<string> words) -> Result<Target, string> {
         if !known {
             raise "no target `" + words[i + 1] + "`, only host" + all;
         }
-        // All of them have words of 64 bits, the low byte first.
         t.family = if t.os == "windows" {
             "windows"
+        } else if t.arch == "wasm32" {
+            "wasm"
         } else {
             "unix"
         };
-        t.pointer_width = 64;
+        t.pointer_width = if t.arch == "wasm32" {
+            32
+        } else {
+            64
+        };
         t.endian = "little";
     }
     return Result::Ok(t);

@@ -29,6 +29,10 @@ use text::{Searchable, Text};
 
 static let SIGNAL_ON: int = host_id("signal_on");
 
+static let TASK_SPAWN: int = host_id("task_spawn");
+
+static let NEXT_FRAME: int = host_id("task_next_frame");
+
 static let SPAWN_SHARED: int = host_id("thread_spawn_shared");
 
 /// What a call of a body needs to know of it.
@@ -58,6 +62,10 @@ class Program {
     pub reach: Vec<bool>,
     /// Whether a call of it may make objects, after which a collection may be due.
     pub makes: Vec<bool>,
+    /// Where a function has to leave to wait (`native::waits`): whether calls wait besides
+    /// those that yield, and whether one of each body may.
+    pub tasks: bool,
+    pub waits: Vec<bool>,
     /// Whether something may ask a thread to stop while it runs a loop: a signal, or the
     /// end of a job that is not needed any more.
     pub stops: bool,
@@ -90,6 +98,8 @@ shared class Whole {
     pub is_drop: Vec<bool>,
     pub reach: Vec<bool>,
     pub makes: Vec<bool>,
+    pub tasks: bool,
+    pub waits: Vec<bool>,
     pub stops: bool,
     pub dropped: HashMap<int, bool>,
     /// The function that answers each host native, and whether it may come back.
@@ -157,6 +167,9 @@ impl Program {
             is_drop,
             Vec::new(),
             Vec::new(),
+            outside.machine.is_wasm() &&
+            (calls_host(l.section, TASK_SPAWN) || calls_host(l.section, NEXT_FRAME)),
+            Vec::new(),
             calls_host(l.section, SIGNAL_ON) || calls_host(l.section, SPAWN_SHARED),
             outside.machine,
             outside.calls_back,
@@ -164,18 +177,20 @@ impl Program {
             kit,
             facts.copies,
         );
-        let (reach, makes) = settled(l, Whole::seen(p));
+        let (reach, makes, waits) = settled(l, Whole::seen(p));
         p.reach = reach;
         p.makes = makes;
+        p.waits = waits;
         return p;
     }
 }
 
-/// Which functions may come back, and which may make objects.
-fn settled(Linked l, Whole w) -> (Vec<bool>, Vec<bool>) {
+/// Which functions may come back, which may make objects, and which may leave to wait.
+fn settled(Linked l, Whole w) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
     let callers: Vec<Vec<int>> = [];
     let reach: Vec<bool> = [];
     let makes: Vec<bool> = [];
+    let waits: Vec<bool> = [];
     for _ in l.section.bodies {
         callers.push(Vec::new());
     }
@@ -183,6 +198,7 @@ fn settled(Linked l, Whole w) -> (Vec<bool>, Vec<bool>) {
     for b in l.section.bodies {
         let back = false;
         let made = false;
+        let leaves = false;
         for block in b.func.blocks {
             for x in block.insts {
                 if let Op::Call {
@@ -195,14 +211,16 @@ fn settled(Linked l, Whole w) -> (Vec<bool>, Vec<bool>) {
                 } else {
                     back = back || w.reaches(x.op);
                     made = made || makes_objects(x.op);
+                    leaves = leaves || w.may_leave(x.op);
                 }
             }
         }
         reach.push(back);
         makes.push(made);
+        waits.push(leaves);
         i += 1;
     }
-    return (spread(reach, callers), spread(makes, callers));
+    return (spread(reach, callers), spread(makes, callers), spread(waits, callers));
 }
 
 impl Whole {
@@ -239,6 +257,8 @@ impl Whole {
             p.is_drop,
             p.reach,
             p.makes,
+            p.tasks,
+            p.waits,
             p.stops,
             p.dropped,
             families,
@@ -324,6 +344,46 @@ impl Whole {
         };
     }
 
+    /// Whether an operation, not a call by name, may have its function leave to wait, for
+    /// more than what goes on with a generator.
+    pub fn may_leave(Op op) -> bool {
+        return self.tasks &&
+               match op {
+            Op::CallIndirect {
+                callee: _,
+                args: _,
+                dicts: _,
+                pair: _,
+            } => true,
+            Op::ResumeCoro { handle: _, send: _ } => true,
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args: _,
+            } => self.enters(id),
+            default => yields(op),
+        };
+    }
+
+    /// Whether body `index`, `f`, has to leave where it waits.
+    pub fn leaves(int index, Func f) -> bool {
+        if !self.program.machine.is_wasm() {
+            return false;
+        }
+        if self.waits[index] {
+            return true;
+        }
+        for b in f.blocks {
+            for x in b.insts {
+                if yields(x.op) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /// The number of the place `loc` among those of the body at hand, for a report.
     pub fn site(Option<Loc> loc) -> int {
         let key = loc_key(loc);
@@ -362,6 +422,18 @@ impl Whole {
         self.entrances.insert(key, name);
         return Result::Ok(name);
     }
+}
+
+fn yields(Op op) -> bool {
+    return match op {
+        Op::Yield {
+            value: _,
+            from: _,
+            receive: _,
+            missing: _,
+        } => true,
+        default => false,
+    };
 }
 
 fn loc_key(Option<Loc> loc) -> string {

@@ -30,6 +30,7 @@ static let VALUED: Vec<string> = [
     "--seed",
     "--wall-timeout",
     "--cell",
+    "--host",
     "--contract-runs",
     "--coverage-out",
     "--coverage-per-test",

@@ -55,7 +55,7 @@ shared class Out {
 fn code_of(int threads, string folder) -> Out {
     let out = new Out("", []);
     let how = new Orders(
-        TargetSpec::parse("x86_64").ok() ?? panic "no target",
+        Option::Some(TargetSpec::parse("x86_64").ok() ?? panic "no target"),
         true,
         threads,
         folder,
