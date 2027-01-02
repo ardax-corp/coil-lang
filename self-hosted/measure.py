@@ -183,7 +183,10 @@ class Perf:
                 return {"failed": why(err)}
             runs.append((cpu, wall, memory))
         got = dict(zip(("compile_cpu_ms", "compile_ms", "compile_kib"), map(min, zip(*runs))))
-        got["run_ms"] = min(measured([tmp / "program"])[4] for _ in range(5))
+        took = []
+        while len(took) < 5 and sum(took) < 1000:
+            took.append(measured([tmp / "program"])[4])
+        got["run_ms"] = min(took)
         keep.write_text(json.dumps(got))
         return got
 
