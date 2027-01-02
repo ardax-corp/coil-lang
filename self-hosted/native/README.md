@@ -14,8 +14,12 @@ the tests.
   others in the frame. `native::ranges` finds the arithmetic that cannot overflow, and
   `native::code` is what they write the graph with.
 - `native::fast` has the short ways of what programs do most (an element, a push, a count, a
-  new object, a lookup or an insert in a map), in Coil. `native::plain` compiles a function on plain numbers, which the runtime
+  new object, a lookup or an insert in a map, also by a key with an `==` of its own), in Coil. `native::plain` compiles a function on plain numbers, which the runtime
   and the memory strategy are, and puts such a function in place where it is called.
+- `native::steps` makes a generator a function on the stack of whoever resumes it: what lives past
+  a `yield` is in the record of the generator. `native::fresh` finds the objects a function made
+  itself, whose words it stores and counts without a check. `native::singles` keeps a `float32`
+  as 32 bits where nothing needs it as 64.
 - `native::values` makes the code that a function value carries, so that a call which gives all
   arguments enters it without the runtime.
 - `native::constants` puts arrays of known numbers that nothing writes to among the data of the
@@ -265,5 +269,6 @@ What is missing:
 
 - C libraries, debug information and threads for WebAssembly.
 - Debug information for Windows and macOS, and types of classes and enums in it.
-- A generator always has a stack of its own.
+- A generator has a stack of its own where debug information is made, where a debugger stops it,
+  and where more than 1012 words of it live past a `yield`.
 - `#[memory(MarkSweep)]` does not collect in one test of pressure (`tests/mem/marksweep_collect.coil`).

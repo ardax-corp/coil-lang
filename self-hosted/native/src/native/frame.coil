@@ -42,6 +42,9 @@ use prelude::num::{wrapping_add, wrapping_mul, wrapping_sub};
 /// Where a value is that has no place in memory yet, but gets one.
 const IN_MEMORY: int = -2;
 
+/// From here on a place is a word of the record of a generator (`native::steps`).
+const IN_RECORD: int = 1 << 20;
+
 const LEAST: int = 1 << 63;
 
 static let WRAPPING_ADD: int = host_id("num_wrapping_add");
@@ -96,8 +99,10 @@ shared class Frame {
     /// The way a branch on a value goes where the code says it: 1, 0, or -1.
     known: Vec<int>,
     /// Where a value is on the stack, in words, -1 for one that is not; and the
-    /// address of the first, some bytes after `stack`.
+    /// address of the first, some bytes after `stack`. Those from `IN_RECORD` are in the
+    /// record of a generator, whose words are at `record`.
     homes: Vec<int>,
+    record: int,
     stack: int,
     shift: int,
     /// The block each value on the stack was last read or made in.
@@ -180,6 +185,7 @@ impl Frame {
             worded,
             known,
             filled(n, -1),
+            -1,
             -1,
             0,
             filled(n, -1),
@@ -327,7 +333,7 @@ impl Frame {
         }
         let all: Vec<int> = [];
         for v in 0..n {
-            if from[v] >= 0 && to[v] > from[v] + 1 && !self.fixed[v] {
+            if from[v] >= 0 && to[v] > from[v] + 1 && !self.fixed[v] && self.homes[v] < 0 {
                 all.push(v);
             }
         }
@@ -403,6 +409,45 @@ impl Frame {
         self.shift = shift;
     }
 
+    /// Each value with a word in `places` is in that one of the record at `record` from now
+    /// on. Goes before `spread`.
+    pub fn keep(int record, Vec<int> places) {
+        self.record = record;
+        for v in 0..places.len() {
+            if places[v] >= 0 && !self.fixed[v] {
+                self.homes[v] = IN_RECORD + places[v];
+            }
+        }
+    }
+
+    /// Whether the record holds value `v`, a parameter, as it came in.
+    pub fn stays(int v) -> bool {
+        return self.homes[v] >= IN_RECORD && !self.singles[v] && self.f.ty(v) != Ty::Bool;
+    }
+
+    /// Writes `id` to place `home`.
+    fn write_home(int home, int id) {
+        if home >= IN_RECORD {
+            self.c.store(self.record, 8 * (home - IN_RECORD), id);
+        } else {
+            self.c.store(self.stack, self.shift + 8 * home, id);
+        }
+    }
+
+    /// Value `v` from its place.
+    fn read_home(int v) -> int {
+        let home = self.homes[v];
+        return self
+            .c
+            .push(
+                if home >= IN_RECORD {
+                    Node::LoadAt(self.width(v), self.record, 8 * (home - IN_RECORD))
+                } else {
+                    Node::LoadAt(self.width(v), self.stack, self.shift + 8 * home)
+                },
+            );
+    }
+
     /// Goes on in another block of a function with values in memory: what is in registers
     /// does not get there, so that a long block does not need too many.
     pub fn cut() {
@@ -464,7 +509,7 @@ impl Frame {
         self.ids[v] = id;
         self.conds[v] = -1;
         if self.homes[v] >= 0 {
-            self.c.store(self.stack, self.shift + 8 * self.homes[v], id);
+            self.write_home(self.homes[v], id);
             self.seen[v] = self.block;
         }
     }
@@ -509,9 +554,7 @@ impl Frame {
     /// The number of `v`, which is no number the code says, in the width of its own.
     fn fetch(int v) -> int {
         if !self.near(v) {
-            self.ids[v] = self
-                .c
-                .push(Node::LoadAt(self.width(v), self.stack, self.shift + 8 * self.homes[v]));
+            self.ids[v] = self.read_home(v);
             self.seen[v] = self.block;
             self.conds[v] = -1;
         }
@@ -657,7 +700,7 @@ impl Frame {
             return self.c.int(self.ints[v]);
         }
         let id = if self.homes[v] >= 0 {
-            self.c.push(Node::LoadAt(self.width(v), self.stack, self.shift + 8 * self.homes[v]))
+            self.read_home(v)
         } else {
             self.ids[v]
         };
@@ -697,7 +740,7 @@ impl Frame {
             }
         }
         for (home, id) in put {
-            self.c.store(self.stack, self.shift + 8 * home, id);
+            self.write_home(home, id);
         }
         return out;
     }

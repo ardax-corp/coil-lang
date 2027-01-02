@@ -1,0 +1,163 @@
+// Objects a function makes and fills itself: of 1 to 9 words, with words that are objects,
+// with a word stored twice, and given away before they are full (#3912).
+use string::format;
+use tests::assert;
+
+class One {
+    pub a: int,
+}
+
+class Six {
+    pub a: int,
+    pub name: string,
+    pub c: float,
+    pub kept: Vec<int>,
+    pub e: bool,
+    pub one: One,
+}
+
+class Nine {
+    pub a: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: int,
+    pub f: string,
+    pub g: int,
+    pub h: int,
+    pub i: One,
+}
+
+class Twice {
+    pub first: string,
+    pub second: Vec<int>,
+    pub sum: int,
+}
+
+enum Shape {
+    Dot(int),
+    Line(One, One),
+    Box(int, string, float, One),
+}
+
+shared class Seen {
+    pub n: int,
+}
+
+class Dropped {
+    pub seen: Seen,
+    pub a: int,
+    pub b: int,
+    pub c: int,
+    pub d: int,
+    pub e: string,
+}
+
+impl Dropped {
+    fn drop() {
+        self.seen.n += self.e.len();
+    }
+}
+
+#[inline(never)]
+fn six(int i) -> Six {
+    return new Six(i, format("n%i", i), i as float / 2.0, [i, i * 2], i % 2 == 0, new One(-i));
+}
+
+#[inline(never)]
+fn twice(string s, int n) -> Twice {
+    let t = new Twice(s, [n], n);
+    t.first = s + "!";
+    t.second = [n, n + 1];
+    t.sum = t.second[0] + t.second[1];
+    return t;
+}
+
+#[inline(never)]
+fn nine(int i) -> Nine {
+    return new Nine(i, i + 1, i + 2, i + 3, i + 4, format("%i", i), i + 6, i + 7, new One(i));
+}
+
+#[inline(never)]
+fn shape(int i) -> Shape {
+    return match i % 3 {
+        0 => Shape::Dot(i),
+        1 => Shape::Line(new One(i), new One(i + 1)),
+        default => Shape::Box(i, format("b%i", i), i as float, new One(i * 2)),
+    };
+}
+
+test("six words, in a list whose elements are replaced") {
+    let kept: Vec<Six> = [];
+    for i in 0..16 {
+        kept.push(six(i));
+    }
+    for i in 0..500 {
+        kept[i % 16] = six(i);
+        let x = kept[(i + 5) % 16];
+        assert!(x.name == format("n%i", x.a) && x.kept[1] == x.a * 2 && x.one.a == -x.a);
+        assert!(x.c == x.a as float / 2.0 && x.e == (x.a % 2 == 0));
+    }
+}
+
+test("a copy of one is apart from it") {
+    let a = six(4);
+    let b = a;
+    b.a = 9;
+    b.one.a = 7;
+    b.kept.push(1);
+    b.name = "other";
+    assert!(a.a == 4 && a.one.a == -4 && a.kept.len() == 2 && a.name == "n4");
+    assert!(b.a == 9 && b.one.a == 7 && b.kept.len() == 3 && b.name == "other");
+}
+
+test("nine words") {
+    let sum = 0;
+    for i in 0..300 {
+        let x = nine(i);
+        assert!(x.f == format("%i", i) && x.i.a == i);
+        sum += x.a + x.b + x.c + x.d + x.e + x.g + x.h;
+    }
+    assert!(sum == 7 * 300 * 299 / 2 + 300 * 23);
+}
+
+test("a word stored twice") {
+    let all: Vec<Twice> = [];
+    for i in 0..100 {
+        all.push(twice(format("t%i", i), i));
+    }
+    for i in 0..100 {
+        assert!(all[i].first == format("t%i!", i));
+        assert!(all[i].second.len() == 2 && all[i].sum == 2 * i + 1);
+    }
+}
+
+test("variants") {
+    let dots = 0;
+    let lines = 0;
+    let boxes = 0;
+    for i in 0..300 {
+        match shape(i) {
+            Shape::Dot(n) => {
+                dots += n;
+            },
+            Shape::Line(a, b) => {
+                lines += b.a - a.a;
+            },
+            Shape::Box(n, s, f, one) => {
+                assert!(s == format("b%i", n) && f == n as float && one.a == 2 * n);
+                boxes += 1;
+            },
+        }
+    }
+    assert!(dots == 14850 && lines == 100 && boxes == 100);
+}
+
+test("with a drop") {
+    let seen = new Seen(0);
+    for i in 0..50 {
+        let d = new Dropped(seen, i, i, i, i, "four");
+        assert!(d.a + d.d == 2 * i);
+    }
+    assert!(seen.n == 200);
+}

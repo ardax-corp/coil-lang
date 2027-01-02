@@ -32,6 +32,8 @@ use native::layout::CTX_TRACE;
 use native::names::FAMILY_OF;
 use native::names::TEXTS;
 use native::names::TRAPS;
+use native::steps::is_generator;
+use native::steps::record_units;
 use string::{format, slice_bytes, to_bytes};
 use text::{Joined, Searchable, Text};
 
@@ -291,7 +293,7 @@ class Entry {
     pub ret_words: int,
     /// Whether it may switch tasks. Nothing reads it.
     pub suspends: bool,
-    /// 0, or 1 for a generator with a stack of its own.
+    /// 0, or for a generator `native::steps::record_units`.
     pub generator: int,
     pub cleanup: bool,
     /// One more than the number of the body that gives its two words, or 0.
@@ -351,6 +353,15 @@ fn entry_of_body(Linked l, int i, HashMap<int, int> places) -> Entry {
     );
 }
 
+impl Facts {
+    /// Body `i` is a generator without a stack, whose record has `words` past the
+    /// parameters. The runtime calls `code`.
+    pub fn steps(int i, int words, string code) {
+        self.entries[i].generator = record_units(words);
+        self.entries[i].code = code;
+    }
+}
+
 /// `entry_of_body` of each.
 fn entries_of(Linked l) -> Vec<Entry> {
     let places = label_places(l.section);
@@ -397,22 +408,6 @@ fn params_read(Func f) -> int {
         n -= 1;
     }
     return n;
-}
-
-fn is_generator(Func f) -> bool {
-    for b in f.blocks {
-        for x in b.insts {
-            if let Op::Yield {
-                value: _,
-                from: _,
-                receive: _,
-                missing: _,
-            } = x.op {
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 /// Whether some function calls native `id`.

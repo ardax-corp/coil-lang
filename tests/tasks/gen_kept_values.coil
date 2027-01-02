@@ -1,0 +1,167 @@
+// A generator that several handles wait in at once, each in the middle: every kind of value
+// it needs later is there when it goes on, at whichever `yield` it waits.
+use tests::assert;
+
+gen fn many(bool up, float32 scale, float shift, int a) -> coroutine<float, unit, int> {
+    let small: float32 = scale * (0.5 as float32);
+    let big = shift / 4.0;
+    let less = a < 10;
+    let text = a.show();
+    yield small as float;
+    yield big;
+    if up {
+        small = small + scale;
+        yield small as float;
+    } else {
+        small = small - scale;
+        yield small as float;
+        yield -big;
+    }
+    let sum = 0.0;
+    for i in 0..3 {
+        sum = sum + big * (i as float);
+        yield sum;
+        small = small * (2.0 as float32);
+    }
+    yield small as float;
+    yield if less == up {
+        1.0
+    } else {
+        2.0
+    };
+    yield text.len() as float;
+    return a;
+}
+
+fn read_all(Vec<coroutine<float, unit, int>> hs) -> Vec<Vec<float>> {
+    let out: Vec<Vec<float>> = [];
+    for _ in hs {
+        out.push(Vec::new());
+    }
+    let open = hs.len();
+    while open > 0 {
+        open = 0;
+        for i in 0..hs.len() {
+            if done(hs[i]) {
+                continue;
+            }
+            match resume hs[i] {
+                GeneratorStep::Yielded(x) => {
+                    out[i].push(x);
+                    open += 1;
+                },
+                GeneratorStep::Returned(n) => out[i].push(n as float),
+            }
+        }
+    }
+    return out;
+}
+
+test("values of each kind are kept over yields in branches and loops") {
+    let hs: Vec<coroutine<float, unit, int>> = [
+        many(true, 3.0 as float32, 8.0, 5),
+        many(false, 0.1 as float32, 2.0, 1234),
+    ];
+    let got = read_all(hs);
+    let first: Vec<float> = [1.5, 2.0, 4.5, 0.0, 2.0, 6.0, 36.0, 1.0, 1.0, 5.0];
+    assert!(got[0] == first);
+    let tenth: float32 = 0.1;
+    let small: float32 = tenth * (0.5 as float32);
+    let less: float32 = small - tenth;
+    let last: float32 = less * (8.0 as float32);
+    let second: Vec<float> = [
+        small as float,
+        0.5,
+        less as float,
+        -0.5,
+        0.0,
+        0.5,
+        1.5,
+        last as float,
+        1.0,
+        4.0,
+        1234.0,
+    ];
+    assert!(got[1] == second);
+}
+
+class Loud {
+    pub id: int,
+    log: Log,
+}
+
+shared class Log {
+    pub said: Vec<int>,
+}
+
+impl Loud {
+    fn drop() {
+        self.log.said.push(self.id);
+    }
+}
+
+gen fn holds(Log log, int n) -> coroutine<int, int, int> {
+    let sum = 0;
+    for i in 0..n {
+        let x = new Loud(i, log);
+        defer use (log, i) {
+            log.said.push(100 + i);
+        }
+        let got = yield x.id;
+        sum += got.unwrap_or(1000);
+    }
+    return sum;
+}
+
+fn start(Log log, int steps) -> int {
+    let hs = [holds(log, 3)];
+    let last = -1;
+    for i in 0..steps {
+        let step = if i == 0 {
+            resume hs[0]
+        } else {
+            resume hs[0] with 7
+        };
+        match step {
+            GeneratorStep::Yielded(x) => {
+                last = x;
+            },
+            GeneratorStep::Returned(x) => {
+                last = x;
+            },
+        }
+    }
+    return last;
+}
+
+test("one that is dropped in the middle lets go of what it holds") {
+    let log = new Log([]);
+    assert!(start(log, 2) == 1);
+    assert!(log.said.len() == 4);
+    assert!(log.said[0] == 100 && log.said[1] == 0);
+    let all = new Log([]);
+    assert!(start(all, 4) == 21);
+    assert!(all.said.len() == 6);
+}
+
+gen fn passes(coroutine<int, int, int> of, int more) -> coroutine<int, int, int> {
+    let got = yield from of;
+    let next = yield got + more;
+    return next.unwrap_or(-1);
+}
+
+test("what is sent goes through two generators that both wait") {
+    let log = new Log([]);
+    let h = [passes(passes(holds(log, 2), 10), 100)];
+    assert!((resume h[0]).expect_yield() == 0);
+    assert!((resume h[0] with 3).expect_yield() == 1);
+    assert!((resume h[0] with 4).expect_yield() == 17);
+    assert!((resume h[0] with 5).expect_yield() == 105);
+    match resume h[0] {
+        GeneratorStep::Yielded(_) => panic "another word",
+        GeneratorStep::Returned(x) => {
+            assert!(x == -1);
+        },
+    }
+    assert!(done(h[0]));
+}

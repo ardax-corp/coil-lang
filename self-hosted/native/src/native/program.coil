@@ -309,6 +309,9 @@ fn put_program(
     needs.put(m)?;
     constants.put(m)?;
     facts.sites = needs.sites;
+    for (i, words) in needs.steps {
+        facts.steps(i, words, body_name(i));
+    }
     if let Option::Some(c) = copies {
         c.of(l, needs.sites);
     }
@@ -517,7 +520,9 @@ fn put_told(
         }
         crew.add_marked(symbol, f.name, g, rows)?;
     }
-    crew.add(entry_symbol(i), f.name, entry_graph(w, i)?)?;
+    if w.record < 0 {
+        crew.add(entry_symbol(i), f.name, entry_graph(w, i)?)?;
+    }
     let of = w.needs();
     for k in 0..w.graphs.len() {
         let (symbol, g) = w.graphs[k];

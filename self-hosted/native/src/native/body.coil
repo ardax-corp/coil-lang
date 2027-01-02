@@ -32,6 +32,10 @@ use native::code::Code;
 use native::copies::count_copy;
 use native::copies::count_name;
 use native::frame::Frame;
+use native::frame::constants;
+use native::fresh::BEHIND;
+use native::fresh::Fresh;
+use native::fresh::INSIDE;
 use native::homes::Due;
 use native::homes::Held;
 use native::layout::CTX_RESUME;
@@ -42,11 +46,15 @@ use native::layout::CTX_GC_DUE;
 use native::layout::CTX_GEN_HOMES;
 use native::layout::CTX_GEN_MASK;
 use native::layout::CTX_RET_HI;
+use native::layout::CTX_RT;
 use native::layout::CTX_STACK_LIMIT;
 use native::layout::CTX_STATICS;
 use native::layout::CTX_STRING_CACHE;
 use native::layout::CTX_TRAP;
 use native::layout::CTX_YIELD_MORE;
+use native::layout::RT_UNITS;
+use native::layout::SLOTS;
+use native::layout::UNITS;
 use native::loops::loop_graph;
 use native::loops::scan_graph;
 use native::plain::Arg;
@@ -66,6 +74,22 @@ use native::stops::AT_OPERATION;
 use native::stops::HOOK;
 use native::stops::LEAVES;
 use native::stops::NOT_SET;
+use native::steps::CODE as STEP_CODE;
+use native::steps::DONE;
+use native::steps::HOMES;
+use native::steps::IS_DONE;
+use native::steps::MASK;
+use native::steps::MISSING;
+use native::steps::PHASE;
+use native::steps::RECORD;
+use native::steps::RUNNING;
+use native::steps::SEND;
+use native::steps::Steps;
+use native::steps::SUSPENDED;
+use native::steps::WAITS_AT;
+use native::steps::WORDS as RECORD_WORDS;
+use native::steps::is_generator;
+use native::steps::steps_of;
 use native::whole::Whole;
 use native::whole::result_width;
 use native::whole::body_name;
@@ -95,7 +119,7 @@ use native::waits::DROP;
 use native::waits::HOW;
 use native::waits::KEPT;
 use native::waits::LEAVING;
-use native::waits::RECORD;
+use native::waits::RECORD as KEEPS;
 use native::waits::Waits;
 use native::whole::waits_with_release;
 use opt::shape::holds;
@@ -127,6 +151,9 @@ const NO_SITE: int = 0xffffffff;
 /// What a frame without counted words says it has, as a generator waits.
 const EMPTY_FRAME: int = 8;
 
+/// The words of the record of a generator without a stack: its second parameter.
+const WORDS_OF: int = 1;
+
 /// A shape comes with the words of an element.
 const SHAPED: int = 0x100;
 
@@ -152,6 +179,8 @@ const MOST: int = 9223372036854775807;
 
 /// In an object: the byte of its kind is first.
 const FLAGS: int = 1;
+
+const COUNT: int = 4;
 
 const PINNED: int = 16;
 
@@ -191,17 +220,12 @@ const MAP_FIND: int = 218;
 
 const MAP_UPSERT: int = 219;
 
-/// The most words an object has inside.
-const INSIDE: int = 4;
-
 /// The module of `native::fast`, as symbols name it.
 const OWN: string = "coil_rt::";
 
 const ENUM_TAG: int = 8;
 
 const STORAGE: int = 16;
-
-const SLOTS: int = 24;
 
 static let CORO_CLOSE: int = host_id("coro_close");
 
@@ -267,8 +291,20 @@ fn body_code(Whole w, int index, Func f, bool pad) -> Result<(Code, Width), stri
     if f.refusal.is_some() {
         raise f.name + ": the compiler gives it no native code";
     }
+    let steps: Option<Steps> = Option::None;
+    if !pad && is_generator(f) {
+        w.record = -1;
+        // The runtime goes on with each generator of a module of WebAssembly in one way, that of
+        // `native::waits`.
+        if w.trail.is_none() && !w.program.machine.is_wasm() {
+            steps = steps_of(f, constants(f).has);
+        }
+        if let Option::Some(s) = steps {
+            w.record = s.words;
+        }
+    }
     let widths: Vec<Width> = [Width::I64];
-    if pad {
+    if pad || steps.is_some() {
         widths.push(Width::I64);
     } else {
         for p in f.params {
@@ -288,12 +324,21 @@ fn body_code(Whole w, int index, Func f, bool pad) -> Result<(Code, Width), stri
     let c = Code::new(widths);
     c.trail = w.trail;
     let m = Frame::new(f, c);
+    let width = if steps.is_some() {
+        Width::I64
+    } else {
+        result_width(f)
+    };
     let b = new Maker(
         m,
         w,
         index,
         pad,
+        width,
+        steps,
+        [],
         -1,
+        0,
         -1,
         -1,
         -1,
@@ -315,11 +360,13 @@ fn body_code(Whole w, int index, Func f, bool pad) -> Result<(Code, Width), stri
         HashMap::new(),
         0,
         -1,
+        -1,
         Option::None,
         [],
+        Fresh::of(f),
     );
     b.write()?;
-    return Result::Ok((c, result_width(f)));
+    return Result::Ok((c, width));
 }
 
 shared class Maker {
@@ -327,8 +374,15 @@ shared class Maker {
     w: Whole,
     index: int,
     pad: bool,
-    /// The address of the words a panic finds, -1 for none.
+    /// How it gives its result.
+    width: Width,
+    /// How it keeps what it needs later, for a generator without a stack, and where each
+    /// `yield` so far goes on.
+    steps: Option<Steps>,
+    turns: Vec<int>,
+    /// The words a panic finds are so many bytes after this address, -1 for none.
     homes: int,
+    homes_off: int,
     /// Where from `base` the words for a call are, how many there are, and where the record
     /// is that says where the function is; -1 for none.
     room: int,
@@ -362,14 +416,17 @@ shared class Maker {
     /// How many elements of 32 bits the array has of each view for floats, by the value that
     /// says how many of 64.
     small: HashMap<int, int>,
-    /// The block it is at.
+    /// The block it is at, and the generator that the operation before this one resumed.
     block_now: int,
+    resumed: int,
     /// The address of the record that a debugger has of the frame (`native::stops`), or -1.
     note: int,
     /// Where it has to leave to wait: its calls that may, and for each the label of the way
     /// back and that of the call.
     waits: Option<Waits>,
     backs: Vec<(int, int)>,
+    /// The objects it makes itself.
+    fresh: Fresh,
 }
 
 impl Caller for Maker {
@@ -412,11 +469,18 @@ impl Maker {
         let c = m.c;
         let f = m.f;
         self.has = self.rooms();
-        let own = if self.pad {
+        let own = if self.pad || self.steps.is_some() {
             0
         } else {
             f.homes.len()
         };
+        if let Option::Some(s) = self.steps {
+            m.keep(WORDS_OF, s.places);
+            if f.homes.len() > 0 {
+                self.homes = WORDS_OF;
+                self.homes_off = 8 * f.params.len();
+            }
+        }
         let at = 8 * own;
         if self.has > 0 {
             self.room = at;
@@ -458,7 +522,7 @@ impl Maker {
         }
         self.clear_locals();
         self.begin_stops();
-        self.start();
+        let waits = self.start();
         let heads = m.heads();
         for b in m.order {
             m.enter(b);
@@ -473,6 +537,11 @@ impl Maker {
                 t.back_to(x.label);
             }
             self.long_way(x);
+        }
+        if let Option::Some(w) = waits {
+            let (at, label) = w;
+            c.at(label);
+            self.turn(at, 1, self.turns.len() + 1);
         }
         for x in self.ways {
             if !c.wanted[x.label] {
@@ -497,7 +566,7 @@ impl Maker {
         let _ = c.call("coil_native_unwind", [0, first, first + 1]);
         if f.cleanup.is_some() && self.homes >= 0 {
             let pad = c.push(Node::Address(pad_name(self.index)));
-            let _ = c.call("coil_native_defer", [0, pad, self.homes, c.int(f.homes.len())]);
+            let _ = c.call("coil_native_defer", [0, pad, self.own_homes(), c.int(f.homes.len())]);
         }
         self.give(c.int(0), c.int(0));
         return Result::Ok(());
@@ -569,7 +638,7 @@ impl Maker {
         let c = self.m.c;
         self.done();
         c.ret(
-            match result_width(self.m.f) {
+            match self.width {
                 Width::I64Pair => c.push(Node::Words(lo, hi)),
                 Width::F64 => c.float(lo),
                 default => lo,
@@ -717,13 +786,80 @@ impl Maker {
         return first;
     }
 
-    /// The first block: where things are, and whether there is stack left.
-    fn start() {
+    /// The address of the homes.
+    fn own_homes() -> int {
+        return if self.homes_off == 0 {
+            self.homes
+        } else {
+            self.m.c.with(Binary::Add, self.homes, self.homes_off)
+        };
+    }
+
+    /// Goes on behind that one of the `yield`s from `low` to before `high` with number `at`.
+    fn turn(int at, int low, int high) {
+        let c = self.m.c;
+        if high - low <= 1 {
+            if high > low {
+                c.jump(self.turns[low - 1], Vec::new());
+            } else {
+                c.stop();
+            }
+            return;
+        }
+        let middle = (low + high) / 2;
+        let first = c.label();
+        let second = c.label();
+        c.branch(c.with(Binary::LtU, at, middle), first, second);
+        self.m.at(first);
+        self.turn(at, low, middle);
+        self.m.at(second);
+        self.turn(at, middle, high);
+    }
+
+    /// What the record of a generator without a stack holds as it starts: its parameters,
+    /// and zeros.
+    fn begin_steps() {
         let m = self.m;
         let c = m.c;
         let f = m.f;
+        for i in 0..f.params.len() {
+            let p = f.params[i];
+            if m.stays(p) {
+                continue;
+            }
+            let word = c.load(WORDS_OF, 8 * i);
+            if f.ty(p) == Ty::Bool {
+                word = c.word(c.with(Binary::Eq, c.with(Binary::And, word, 0xff), 1));
+            }
+            m.set_word(p, word);
+        }
+        if let Option::Some(bits) = counted_homes(f) {
+            if self.homes >= 0 || bits == 0 {
+                let at = if self.homes >= 0 {
+                    self.own_homes()
+                } else {
+                    c.int(EMPTY_FRAME)
+                };
+                c.store(WORDS_OF, HOMES, at);
+                c.store(WORDS_OF, MASK, c.int(bits));
+            }
+        }
+    }
+
+    /// The first block: where things are, and whether there is stack left. For a generator
+    /// without a stack, gives the number of the `yield` it waits at, and the label of what
+    /// goes on there.
+    fn start() -> Option<(int, int)> {
+        let m = self.m;
+        let c = m.c;
+        let f = m.f;
+        let waits: Option<(int, int)> = Option::None;
         if self.pad {
             self.homes = 1;
+        } else if self.steps.is_some() {
+            let at = c.load(WORDS_OF, WAITS_AT);
+            c.store(WORDS_OF, WAITS_AT, c.int(0));
+            waits = Option::Some((at, c.label()));
         } else {
             if f.homes.len() > 0 {
                 for h in 0..f.homes.len() {
@@ -748,6 +884,13 @@ impl Maker {
         };
         let low = c.op(Binary::LtU, here, c.load(0, CTX_STACK_LIMIT));
         self.stop_if(low, TRAP_STACK);
+        if let Option::Some(w) = waits {
+            let (at, label) = w;
+            let first = c.label();
+            c.branch(c.with(Binary::Ne, at, 0), label, first);
+            m.at(first);
+            self.begin_steps();
+        }
         self.site = -1;
         self.collects = !self.pad && self.w.makes[self.index];
         if self.collects {
@@ -757,6 +900,7 @@ impl Maker {
         if let Option::Some(t) = c.trail {
             t.opened();
         }
+        return waits;
     }
 
     /// Starts to note where the code comes from, if that is wanted. The locals get words of
@@ -1011,6 +1155,7 @@ impl Maker {
 
     fn block(int b) -> Result<unit, string> {
         self.block_now = b;
+        self.resumed = -1;
         let m = self.m;
         let f = m.f;
         // The look at what a release left due waits until the counts are right.
@@ -1126,7 +1271,7 @@ impl Maker {
                     c.store(self.more, 8 * k, m.word(v));
                     k += 1;
                 }
-                if result_width(m.f) == Width::F64 {
+                if self.width == Width::F64 {
                     let r = m.float(lo.unwrap_or(-1));
                     self.done();
                     c.ret(r);
@@ -1413,6 +1558,13 @@ impl Maker {
     // What the operations do.
 
     fn op(Inst x) -> Result<unit, string> {
+        match x.op {
+            Op::ResumeWord { index: _ } => {},
+            Op::DoneCoro { handle: _ } => {},
+            default => {
+                self.resumed = -1;
+            },
+        }
         let m = self.m;
         let c = m.c;
         let f = m.f;
@@ -1440,6 +1592,14 @@ impl Maker {
             Op::ClearWord { value: _ } => m.fix(x.dest, 0),
             Op::GcBarrier { object } => self.put(x.dest, m.word(object)),
             Op::RcInc { src, guard } => {
+                // The first owner of an object that is counted.
+                if self.fresh.first[x.dest] &&
+                   self.w.around.born >> 32 == 0 &&
+                   !holds(f.sets.region_allocs, src) {
+                    c.store32(m.word(src), COUNT, c.int(1));
+                    m.fix(x.dest, 0);
+                    return Result::Ok(());
+                }
                 return self.count(x.dest, src, guard, 0);
             },
             Op::RcDec { src, guard } => {
@@ -1538,7 +1698,7 @@ impl Maker {
                         self.held[home] = new Held(x.is, x.is);
                     }
                 }
-                self.put(x.dest, c.load(self.homes, 8 * home));
+                self.put(x.dest, c.load(self.homes, self.homes_off + 8 * home));
             },
             Op::HomeStore { home, value } => {
                 let write = true;
@@ -1550,7 +1710,7 @@ impl Maker {
                     }
                 }
                 if write {
-                    c.store(self.homes, 8 * home, m.word(value));
+                    c.store(self.homes, self.homes_off + 8 * home, m.word(value));
                 }
                 m.fix(x.dest, 0);
             },
@@ -1656,18 +1816,24 @@ impl Maker {
             Op::CowPin { src } => self.pin(x.dest, src),
             Op::CowUnpin { src, saved } => self.unpin(x.dest, src, saved),
             Op::ResumeCoro { handle, send } => {
-                let given: Vec<int> = [m.word(handle), c.int(0), c.int(0)];
-                if let Option::Some(v) = send {
-                    given = [m.word(handle), m.word(v), c.int(1)];
-                }
-                let n = self.may_wait(self.w.tasks);
-                let before = self.say();
-                let r = self.run("coil_native_resume", given);
-                self.unsay(before);
-                self.put(x.dest, self.waited(n, r, How::Resumes, -1));
+                let r = if let Option::Some(v) = send {
+                    self.resume(m.word(handle), m.word(v), c.int(1))
+                } else {
+                    self.resume(m.word(handle), c.int(0), c.int(0))
+                };
+                self.put(x.dest, r);
+                self.resumed = handle;
+                return Result::Ok(());
             },
             Op::DoneCoro { handle } => {
-                self.put(x.dest, self.run("coil_native_coro_done", [m.word(handle)]));
+                self.put(
+                    x.dest,
+                    if handle == self.resumed {
+                        self.is_done(handle)
+                    } else {
+                        self.run("coil_native_coro_done", [m.word(handle)])
+                    },
+                );
             },
             Op::Yield { value, from, receive, missing } => {
                 if from {
@@ -1675,7 +1841,7 @@ impl Maker {
                     return Result::Ok(());
                 }
                 let r = self.gives(m.word(value));
-                let none = c.load(0, CTX_RET_HI);
+                let none = self.unsent();
                 self.leave();
                 self.put(x.dest, r);
                 if let Option::Some(v) = missing {
@@ -1810,7 +1976,21 @@ impl Maker {
                 owned,
             } => {
                 let given: Vec<Arg> = [self.arg(object), Arg::Is(index), self.arg(value)];
-                if self.numeric(value, scalar) {
+                let words = self.fresh.words[object];
+                let plain = self.numeric(value, scalar);
+                if words > 0 && (plain || self.fresh.first[x.dest]) {
+                    let m = self.m;
+                    m.c.store(m.word(object), words + 8 * index, m.word(value));
+                    let moved = owned == Option::Some(value);
+                    if !plain && !moved {
+                        self.count_word(value, 0)?;
+                    } else if !plain {
+                        let _ = splice(m.c, "fast_moved", [self.arg(value)], self.w.around, -1)?;
+                    }
+                    if plain || !moved {
+                        self.release(owned);
+                    }
+                } else if self.numeric(value, scalar) {
                     let _ = self.fast("fast_field_number", given)?;
                     self.release(owned);
                 } else if self.counted(value) {
@@ -1871,6 +2051,10 @@ impl Maker {
     /// Word `slot` of the object that value `v` is, with `far` one that has its words elsewhere.
     fn slot_of(int v, int slot, bool far) -> Result<int, string> {
         let c = self.m.c;
+        let words = self.fresh.words[v];
+        if words > 0 {
+            return Result::Ok(c.load(self.m.word(v), words + 8 * slot));
+        }
         let name = if far {
             "fast_far_slot"
         } else {
@@ -2255,6 +2439,28 @@ impl Maker {
             self.put(v, c.load(0, CTX_RET_HI));
         }
         return Result::Ok(());
+    }
+
+    /// Value `dest` is the variant with tag `tag` of an enum that has no words there: one for
+    /// all, which the runtime makes when it is first asked for.
+    fn unit(int dest, int tag) {
+        let m = self.m;
+        let c = m.c;
+        let end = c.label();
+        let make = c.label();
+        let known = tag >= 0 && tag < UNITS;
+        if known {
+            let o = c.load(c.load(0, CTX_RT), RT_UNITS + tag * 8);
+            c.branch_with(c.with(Binary::Ne, o, 0), end, [o], make, Vec::new());
+            m.at(make);
+        }
+        let made = c.call(OWN + "fast_unit", [0, c.int(tag)]);
+        if !known {
+            self.put(dest, made);
+            return;
+        }
+        c.jump(end, [made]);
+        self.put(dest, self.join(end));
     }
 
     /// Values `ptr` and `len` are where the elements of array `v` are and how many there are,
@@ -2876,10 +3082,6 @@ impl Maker {
     ) -> Result<bool, string> {
         let m = self.m;
         let c = m.c;
-        let free = match slot {
-            Option::Some(v) => m.word(v),
-            Option::None => c.int(0),
-        };
         let region = slot.is_none() && holds(m.f.sets.region_allocs, dest);
         let (what, id, n, packed) = match kind {
             AllocKind::Object(type_id, fields) => {
@@ -2903,28 +3105,33 @@ impl Maker {
                 return Result::Ok(false);
             },
         };
+        if n > INSIDE && what == KIND_INSTANCE && n <= BEHIND && slot.is_none() && !region {
+            let o = c.call(OWN + "fast_wide", [0, c.int(id), c.int(n | packed << 32)]);
+            self.put(dest, o);
+            return Result::Ok(true);
+        }
         if n > INSIDE || n == 0 && (what == KIND_INSTANCE || slot.is_some()) {
             return Result::Ok(false);
         }
         if n == 0 {
-            self.put(dest, c.call(OWN + "fast_unit", [0, c.int(id)]));
+            self.unit(dest, id);
             return Result::Ok(true);
         }
-        let words = [c.int(what), c.int(id), c.int(n), c.int(packed)];
-        let given: Vec<int> = if region {
-            [0]
-        } else {
-            [0, free]
+        // How the object keeps its words: inside, how many and what.
+        let keeps = c.int(n << 8 | packed << 32);
+        let o = match slot {
+            Option::Some(v) => c.call(
+                OWN + "fast_object",
+                [0, m.word(v), c.int(what), c.int(id), keeps],
+            ),
+            Option::None => if region {
+                c.call(OWN + "fast_region_object", [0, c.int(what), c.int(id), keeps])
+            } else if what == KIND_ENUM {
+                c.call(OWN + "fast_variant", [0, c.int(id), keeps])
+            } else {
+                c.call(OWN + "fast_instance", [0, c.int(id), keeps])
+            },
         };
-        for w in words {
-            given.push(w);
-        }
-        let name = if region {
-            "fast_region_object"
-        } else {
-            "fast_object"
-        };
-        let o = c.call(OWN + name, given);
         self.put(dest, o);
         if what != KIND_ENUM {
             return Result::Ok(true);
@@ -3028,6 +3235,15 @@ impl Maker {
     /// Gives `word` to who resumes this generator, and waits. Gives what it is sent.
     fn gives(int word) -> int {
         let c = self.m.c;
+        if self.steps.is_some() {
+            let next = c.label();
+            self.turns.push(next);
+            c.store(WORDS_OF, WAITS_AT, c.int(self.turns.len()));
+            self.done();
+            c.ret(word);
+            self.m.at(next);
+            return c.load(WORDS_OF, SEND);
+        }
         let mask = counted_homes(self.m.f);
         let n = self.may_wait(true);
         let homes = self.homes;
@@ -3035,7 +3251,7 @@ impl Maker {
         if n >= 0 && homes >= 0 && self.block_at < 0 && mask.is_some() {
             // The memory of the function is gone as it waits: the record has what the
             // runtime may look at.
-            record = c.call(RECORD, [c.push(Node::Const(Width::I64, n))]);
+            record = c.call(KEEPS, [c.push(Node::Const(Width::I64, n))]);
             homes = c.with(Binary::Add, record, KEPT);
             for h in 0..self.m.f.homes.len() {
                 c.store(homes, 8 * h, c.load(self.homes, 8 * h));
@@ -3061,6 +3277,73 @@ impl Maker {
         return self.waited(n, r, How::Yields, record);
     }
 
+    /// Whether the last resume sent nothing, a word.
+    fn unsent() -> int {
+        return if self.steps.is_some() {
+            self.m.c.load(WORDS_OF, MISSING)
+        } else {
+            self.m.c.load(0, CTX_RET_HI)
+        };
+    }
+
+    /// Runs generator `o` up to its next `yield` or its end, and gives the word that gives.
+    /// It gets word `sent` where `has` is 1. One without a stack that waits at a `yield` is
+    /// called from here, which a module of WebAssembly has none of; what else `o` may be the
+    /// runtime knows.
+    fn resume(int o, int sent, int has) -> int {
+        let m = self.m;
+        let c = m.c;
+        if self.w.program.machine.is_wasm() {
+            let n = self.may_wait(self.w.tasks);
+            let before = self.say();
+            let r = self.run("coil_native_resume", [o, sent, has]);
+            self.unsay(before);
+            return self.waited(n, r, How::Resumes, -1);
+        }
+        let some = c.label();
+        let waits = c.label();
+        let here = c.label();
+        let far = c.label();
+        let on = c.label();
+        let over = c.label();
+        let end = c.label();
+        let before = self.say();
+        c.branch(c.with(Binary::Ne, o, 0), some, far);
+        m.at(some);
+        c.branch(c.with(Binary::Eq, c.load32(o, PHASE), SUSPENDED), waits, far);
+        m.at(waits);
+        let record = c.load(o, RECORD);
+        let code = c.load(record, STEP_CODE);
+        c.branch(c.with(Binary::Ne, code, 0), here, far);
+        m.at(here);
+        c.store32(o, PHASE, c.int(RUNNING));
+        let words = c.with(Binary::Add, record, RECORD_WORDS);
+        c.store(words, SEND, sent);
+        c.store(words, MISSING, c.with(Binary::Xor, has, 1));
+        let r = c.push(Node::Call(code, [0, words], Width::I64));
+        c.branch(c.with(Binary::Ne, c.load(words, WAITS_AT), 0), on, over);
+        m.at(on);
+        c.store32(o, PHASE, c.int(SUSPENDED));
+        c.jump(end, [r]);
+        // Its record goes with the object.
+        m.at(over);
+        c.store32(o, PHASE, c.int(DONE));
+        c.store8(o, IS_DONE, c.int(1));
+        c.jump(end, [r]);
+        m.at(far);
+        c.jump(end, [self.run("coil_native_resume", [o, sent, has])]);
+        let given = c.start(end, [Width::I64]);
+        m.block += 1;
+        self.unsay(before);
+        self.leave();
+        return given;
+    }
+
+    /// Whether generator `v`, which ran just now, is at its end; a word.
+    fn is_done(int v) -> int {
+        return self.m.c.load8(self.m.word(v), IS_DONE);
+    }
+
     /// Yields what generator `from` yields, and sends it what this one is sent.
     fn yield_from(int dest, int from, bool receive) {
         let m = self.m;
@@ -3072,16 +3355,11 @@ impl Maker {
         c.jump(again, [zero, zero]);
         let send = c.start(again, [Width::I64, Width::I64]);
         m.block += 1;
-        let n = self.may_wait(self.w.tasks);
-        let before = self.say();
-        let given = self.run("coil_native_resume", [m.word(from), send, send + 1]);
-        self.unsay(before);
-        let r = self.waited(n, given, How::Resumes, -1);
-        let over = self.run("coil_native_coro_done", [m.word(from)]);
-        c.branch(c.with(Binary::Ne, over, 0), done, more);
+        let r = self.resume(m.word(from), send, send + 1);
+        c.branch(c.with(Binary::Ne, self.is_done(from), 0), done, more);
         m.at(more);
         let sent = self.gives(r);
-        let has = c.with(Binary::Xor, c.load(0, CTX_RET_HI), 1);
+        let has = c.with(Binary::Xor, self.unsent(), 1);
         self.close(from);
         self.leave();
         c.jump(again, [sent, has]);

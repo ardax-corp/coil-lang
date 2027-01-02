@@ -32,6 +32,7 @@ static let LONG_WAYS: Vec<string> = [
     "coil_rt::fast_index_float",
     "coil_rt::fast_store_number",
     "coil_rt::fast_store_float",
+    "coil_rt::fast_unit",
     "coil_native_call_value",
     "coil_native_lane_index",
     "coil_native_lane_index_wide",

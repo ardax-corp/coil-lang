@@ -1,0 +1,240 @@
+// Generators without a stack of their own. Only the frame of the generator itself is ever
+// left in the middle, and always at a `yield`, so what it needs of it later are the values
+// that live past that `yield`. Its record keeps them (`FIBER_*` in `rt.coil`), and its code
+// is a function `code(ctx, words) -> word` on the stack of whoever resumes it, where `words`
+// are those of the record: its parameters, its homes, then one for each value some `yield`
+// keeps. A value that lives past a `yield` is always there, so a `yield` moves nothing: it
+// says which one it is and returns, and the code starts by going to the one that waits.
+//
+// A body that a debugger knows of keeps a stack of its own: it looks for the locals there.
+use mir::func::Func;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::defines;
+use mir::inst::reads;
+
+/// What the table of functions says of a generator with a stack of its own. More than that
+/// says how large the record of another is, in units of some words past the parameters.
+const OWN_STACK: int = 1;
+
+const UNIT: int = 4;
+
+/// The most words of a record past the parameters: the table has a byte for them.
+const MOST_WORDS: int = (255 - OWN_STACK - 1) * UNIT;
+
+/// Before the words of a record: what a resume sends and whether it sent none, the homes
+/// of the frame and which of them are counted, and the number of the `yield` it waits at, 0
+/// while it runs and once it is done.
+const SEND: int = -40;
+
+const MISSING: int = -32;
+
+const HOMES: int = -24;
+
+const MASK: int = -16;
+
+const WAITS_AT: int = -8;
+
+/// The state of a generator, and what its record has of it.
+const PHASE: int = 12;
+
+const RECORD: int = 16;
+
+const IS_DONE: int = 72;
+
+const SUSPENDED: int = 1;
+
+const RUNNING: int = 2;
+
+const DONE: int = 3;
+
+const CODE: int = 56;
+
+const WORDS: int = 112;
+
+/// The record of a generator.
+class Steps {
+    /// The word each value is in that lives past some `yield`, -1 for any other. A parameter
+    /// stays in the word it came in.
+    pub places: Vec<int>,
+    /// How many words it has past the parameters.
+    pub words: int,
+}
+
+/// Whether `f` is the body of a generator.
+fn is_generator(Func f) -> bool {
+    for b in f.blocks {
+        for x in b.insts {
+            if let Op::Yield {
+                value: _,
+                from: _,
+                receive: _,
+                missing: _,
+            } = x.op {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// How the code of `f`, a generator, keeps what it needs in its record, or nothing where it
+/// gets a stack. `fixed` says which values are numbers, which are made again.
+fn steps_of(Func f, Vec<bool> fixed) -> Option<Steps> {
+    if f.flags.debug_keep || f.ret_hi.is_some() || f.ret_more.len() > 0 {
+        return Option::None;
+    }
+    let live = past_yields(f);
+    let places: Vec<int> = [];
+    for _ in f.types {
+        places.push(-1);
+    }
+    for i in 0..f.params.len() {
+        places[f.params[i]] = if live[f.params[i]] {
+            i
+        } else {
+            -1
+        };
+    }
+    let next = f.params.len() + f.homes.len();
+    for v in 0..places.len() {
+        if live[v] && places[v] < 0 && !fixed[v] {
+            places[v] = next;
+            next += 1;
+        }
+    }
+    let words = next - f.params.len();
+    return if words <= MOST_WORDS {
+        Option::Some(new Steps(places, words))
+    } else {
+        Option::None
+    };
+}
+
+/// What the table of functions says of a generator whose record has so many words past the
+/// parameters, -1 for one with a stack.
+fn record_units(int words) -> int {
+    return if words < 0 {
+        OWN_STACK
+    } else {
+        OWN_STACK + 1 + (words + UNIT - 1) / UNIT
+    };
+}
+
+/// Whether each value of `f` lives past some `yield`. The generator that a `yield from`
+/// passes on lives while it waits.
+fn past_yields(Func f) -> Vec<bool> {
+    let out: Vec<bool> = [];
+    for _ in f.types {
+        out.push(false);
+    }
+    // Those that live as each block starts, and as it ends for the `Phi`s of the next ones.
+    let starts: Vec<Vec<bool>> = [];
+    let ends: Vec<Vec<int>> = [];
+    for _ in f.blocks {
+        starts.push(out);
+        ends.push(Vec::new());
+    }
+    for b in f.blocks {
+        for x in b.insts {
+            if let Op::Phi { ty: _, args } = x.op {
+                for a in args {
+                    ends[a.block].push(a.value);
+                }
+            }
+        }
+    }
+    let changed = true;
+    while changed {
+        changed = false;
+        for k in 0..f.blocks.len() {
+            let b = f.blocks.len() - 1 - k;
+            let live = out_of(f, b, starts, ends);
+            for x in backwards(f.blocks[b].insts) {
+                step(live, x);
+            }
+            for v in 0..live.len() {
+                if live[v] && !starts[b][v] {
+                    starts[b][v] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        let live = out_of(f, b, starts, ends);
+        for x in backwards(f.blocks[b].insts) {
+            if let Op::Yield {
+                value,
+                from,
+                receive: _,
+                missing: _,
+            } = x.op {
+                for v in defines(x) {
+                    live[v] = false;
+                }
+                if from {
+                    live[value] = true;
+                }
+                for v in 0..live.len() {
+                    out[v] = out[v] || live[v];
+                }
+            }
+            step(live, x);
+        }
+    }
+    return out;
+}
+
+/// What lives as block `b` ends.
+fn out_of(Func f, int b, Vec<Vec<bool>> starts, Vec<Vec<int>> ends) -> Vec<bool> {
+    let live: Vec<bool> = [];
+    for _ in f.types {
+        live.push(false);
+    }
+    for next in f.blocks[b].targets() {
+        for v in 0..live.len() {
+            live[v] = live[v] || starts[next][v];
+        }
+    }
+    for v in ends[b] {
+        live[v] = true;
+    }
+    if let Term::JumpIfMatch {
+        scrutinee: _,
+        tag: _,
+        payloads,
+        taken: _,
+        not_taken: _,
+    } = f.blocks[b].end() {
+        for v in payloads {
+            live[v] = false;
+        }
+    }
+    for v in f.blocks[b].end().uses() {
+        live[v] = true;
+    }
+    return live;
+}
+
+/// What lives before `x`, given what lives after it.
+fn step(Vec<bool> live, Inst x) {
+    for v in defines(x) {
+        live[v] = false;
+    }
+    if let Op::Phi { ty: _, args: _ } = x.op {
+        return;
+    }
+    for v in reads(x.op) {
+        live[v] = true;
+    }
+}
+
+fn backwards(Vec<Inst> insts) -> Vec<Inst> {
+    let out: Vec<Inst> = Vec::with_capacity(insts.len());
+    for k in 0..insts.len() {
+        out.push(insts[insts.len() - 1 - k]);
+    }
+    return out;
+}

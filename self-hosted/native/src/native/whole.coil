@@ -89,6 +89,8 @@ class Needs {
     pub ways: Vec<int>,
     pub callbacks: Vec<Callback>,
     pub open: Vec<int>,
+    /// As `Whole` has it.
+    pub record: int,
 }
 
 /// A program as one thread sees it that makes the code of its functions.
@@ -122,6 +124,9 @@ shared class Whole {
     pub trail: Option<Trail>,
     /// The places those functions are for.
     pub origins: Vec<Option<Loc>>,
+    /// For a generator, how many words its record has past the parameters, -1 for one with
+    /// a stack; -2 for any other.
+    pub record: int,
     /// Those of them that are the code of a function value, by what it is made of.
     entrances: HashMap<string, string>,
 }
@@ -274,6 +279,7 @@ impl Whole {
             [],
             Option::None,
             [],
+            -2,
             HashMap::new(),
         );
     }
@@ -287,13 +293,14 @@ impl Whole {
         self.sites = Vec::new();
         self.graphs = Vec::new();
         self.origins = Vec::new();
+        self.record = -2;
         self.entrances = HashMap::new();
     }
 
     /// What that one needs.
     pub fn needs() -> Needs {
         let o = self.outside;
-        return new Needs(self.lanes_of, self.sites, o.ways, o.callbacks, o.open);
+        return new Needs(self.lanes_of, self.sites, o.ways, o.callbacks, o.open, self.record);
     }
 
     /// The number of the body with entry `label`, -1 for none.
