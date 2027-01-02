@@ -128,9 +128,12 @@ local that became a number is missing.
 | a string | `text->is` says where its bytes are: `text->as.Inside.text` up to 30, else `text->as.Elsewhere.text` |
 
 `native::described` says it to Armature. `../check.py debugger` looks at such values, and at
-the locals of an optimized program, with the debugger of the system. GNU ld 2.42 makes a `.pdb` in
-which Wine's debugger finds no fields and no locals in registers; that of lld (`CC=clang` with
-`-fuse-ld=lld`) has them.
+the locals of an optimized program, with the debugger of the system. On Windows that takes lld,
+from `--link -fuse-ld=lld`: the `.pdb` that GNU ld 2.42 makes is damaged (the file
+names of its modules are not aligned), and Microsoft's debuggers do not open it.
+
+`cdb` takes `hello!hello.coil:12` for a place. It refuses a line whose code is in two places, as
+that of a loop often is, also in C: stop at the one before and step.
 
 ## `coil debug`
 
