@@ -1,6 +1,7 @@
 // A program as an editor asks for it: checked even where some of it cannot be read.
 use compiler::compile::examine;
 use compiler::compile::look_inside;
+use compiler::effects::effects_of;
 use compiler::expand::no_macros;
 use compiler::target::this_target;
 use compiler::types::ty_text;
@@ -78,4 +79,50 @@ test("a program without mistakes has what is in its functions") {
             assert!(false);
         },
     }
+}
+
+test("what a function does is said in a line") {
+    let source = "static let HITS: int = 0;
+fn bump(int x) -> int {
+    HITS = HITS + 1;
+    return x;
+}
+fn twice(int x, int -> int f) -> int {
+    return f(f(x));
+}
+fn add2(int x) -> int {
+    return twice(x, fn (int y) => y + 1);
+}
+fn two<T>(T x, T -> int f) -> int {
+    return f(x) + f(x);
+}
+shared class Log { pub n: int }
+fn count(Log l) {
+    l.n += 1;
+}
+";
+    let x = examine(source, file, no_macros(this_target()), true);
+    let c = match x.checked {
+        Option::Some(c) => c,
+        Option::None => panic "not checked",
+    };
+    let inside = match look_inside(c, x.modules, x.found, []) {
+        Option::Some(i) => i,
+        Option::None => panic "a mistake",
+    };
+    let out: Vec<string> = [];
+    for i in 0..c.functions.len() {
+        if c.functions[i].module == 0 {
+            if let Option::Some(text) = effects_of(c, inside.trees, inside.made, inside.natives, i) {
+                out.push(c.functions[i].name + " " + text);
+            }
+        }
+    }
+    let all = out.join("\n");
+    assert!(all.contains("bump uses {read, mutate}: "));
+    assert!(all.contains("static `HITS`"));
+    assert!(all.contains("\ntwice pure apart from its parameters: calls parameter `f`\n"));
+    assert!(all.contains("\nadd2 pure\n"));
+    assert!(all.contains("\ntwo pure apart from its parameters: calls parameter `f`\n"));
+    assert!(all.contains("\ncount "));
 }
