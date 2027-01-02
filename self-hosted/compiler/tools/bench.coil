@@ -32,7 +32,7 @@ fn main() {
             let start = mono_nanos();
             let loader = read(source, none, this_target());
             loader.cycles();
-            let parsed = new Modules(loader.modules, loader.next_id, this_target().may);
+            let parsed = new Modules(loader.modules, loader.next_id, this_target().may, 8);
             let after = mono_nanos();
             best[0] = least(best[0], after - start);
             let checked = check(parsed);

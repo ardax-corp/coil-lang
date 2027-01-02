@@ -134,6 +134,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         } else {
             macros.target.may
         },
+        macros.target.pointer_width / 8,
     );
     let found = mistakes(program.modules);
     if any_error(found) {
