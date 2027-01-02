@@ -74,7 +74,7 @@ fn entrance(Whole w, int label, int shape, int mask, int held) -> Option<Entranc
        filled > params ||
        filled > held ||
        f.generator ||
-       f.more ||
+       f.more > 0 ||
        is_packed(f.params.len()) {
         return Option::None;
     }
@@ -138,6 +138,9 @@ fn entrance_graph(Whole w, Entrance e) -> Result<Graph, string> {
         };
         args.push(as_param(c, ty, word));
         k += 1;
+    }
+    for _ in 0..f.spare {
+        args.push(c.int(0));
     }
     let r = c.push(Node::Direct(body_name(e.body), args, f.width));
     if f.width == Width::F64 {

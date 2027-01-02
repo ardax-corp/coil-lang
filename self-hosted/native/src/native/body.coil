@@ -1,5 +1,6 @@
 // The code of a function of the program: each operation of MIR by what the runtime has
 // for it, with a way out where the operation may end in a panic.
+use armature::graph::Exit;
 use armature::graph::Graph;
 use armature::ir::Binary;
 use armature::ir::Conversion;
@@ -94,6 +95,7 @@ use native::whole::Whole;
 use native::whole::result_width;
 use native::whole::body_name;
 use native::whole::counted_homes;
+use native::whole::ends_with;
 use native::whole::is_packed;
 use native::whole::makes_objects;
 use native::whole::may_release;
@@ -305,28 +307,9 @@ fn body_code(Whole w, int index, Func f, bool pad) -> Result<(Code, Width), stri
             w.record = s.words;
         }
     }
-    let widths: Vec<Width> = [Width::I64];
-    if pad || steps.is_some() {
-        widths.push(Width::I64);
-    } else if is_packed(f.params.len()) {
-        widths.push(Width::I64);
-        if f.ret_more.len() > 0 {
-            widths.push(Width::I64);
-        }
-    } else {
-        for p in f.params {
-            widths
-                .push(
-                    if f.ty(p) == Ty::F64 {
-                        Width::F64
-                    } else {
-                        Width::I64
-                    },
-                );
-        }
-        if f.ret_more.len() > 0 {
-            widths.push(Width::I64);
-        }
+    let widths: Vec<Width> = [Width::I64, Width::I64];
+    if !pad && steps.is_none() {
+        widths = w.callee(index).prototype().params;
     }
     let c = Code::new(widths);
     c.trail = w.trail;
@@ -1219,11 +1202,15 @@ impl Maker {
             if let Op::Phi { ty: _, args: _ } = x.op {} else {
                 self.ask(b, many - 1);
             }
-            if many == f.blocks[b].insts.len() && self.ends_with(b, x) {
-                return Result::Ok(());
-            }
             if is_one_of(handed, x.dest) {
                 continue;
+            }
+            if many == f.blocks[b].insts.len() && self.takes_frame(b) {
+                if self.polls {
+                    self.poll(false);
+                }
+                self.hand_over(x.op);
+                return Result::Ok(());
             }
             if !m.plain(x) {
                 if self.w.program.copies {
@@ -2864,44 +2851,52 @@ impl Maker {
         return given;
     }
 
-    /// Whether `x`, the last of block `b`, is a call that ends the function: one among those
-    /// that call each other so, which would take more of the host's stack than there is.
-    /// Elsewhere that stack has room for them. Nobody reads the frame any more, so it tells
-    /// of no panic below it.
-    fn ends_with(int b, Inst x) -> bool {
-        let f = self.m.f;
-        if !self.w.program.machine.is_wasm() ||
-           self.pad ||
-           f.homes.len() > 0 ||
-           self.block_at >= 0 ||
+    /// Whether the last operation of block `b` is a call that takes the place of this function.
+    fn takes_frame(int b) -> bool {
+        if self.pad ||
+           self.steps.is_some() ||
+           self.waits.is_some() ||
            self.note >= 0 ||
-           self.waits.is_some() {
+           self.block_at >= 0 {
             return false;
         }
-        if let Op::Call { hi, more, target, args } = x.op {
-            if let Term::Return { lo, hi: high, more: rest } = f.blocks[b].end() {
-                let to = self.w.of(target);
-                let callee = self.w.callee(to);
-                if lo != Option::Some(x.dest) ||
-                   hi != high ||
-                   more.len() > 0 ||
-                   rest.len() > 0 ||
-                   !holds(f.tail_targets, target) ||
-                   self.w.is_drop[to] ||
-                   callee.more ||
-                   callee.width != result_width(f) {
-                    return false;
-                }
-                let all: Vec<int> = [0];
-                for v in self.given(to, args) {
-                    all.push(v);
-                }
-                let c = self.m.c;
-                c.ret(c.push(Node::Direct(body_name(to), all, callee.width)));
-                return true;
-            }
+        if let Option::Some(label) = ends_with(self.m.f, b) {
+            let to = self.w.of(label);
+            let spec = self.w.program.machine.spec;
+            return !self.w.is_drop[to] &&
+                   !is_generator(self.m.f) &&
+                   self.w.callee(self.index).may_end_with(self.w.callee(to), spec);
         }
         return false;
+    }
+
+    /// Adds to the arguments `all` of a call of `to` the ones it does not read.
+    fn spare(Vec<int> all, int to) {
+        for _ in 0..self.w.callee(to).spare {
+            all.push(self.m.c.int(0));
+        }
+    }
+
+    /// Ends the function with call `op` in its place.
+    fn hand_over(Op op) {
+        if let Op::Call {
+            hi: _,
+            more,
+            target,
+            args,
+        } = op {
+            let to = self.w.of(target);
+            let all: Vec<int> = [0];
+            for v in self.given(to, args) {
+                all.push(v);
+            }
+            if more.len() > 0 {
+                all.push(self.more);
+            }
+            self.spare(all, to);
+            let c = self.m.c;
+            c.end(Exit::Tail(c.push(Node::Direct(body_name(to), all, self.width))));
+        }
     }
 
     /// The same on the words `given`.
@@ -2921,9 +2916,10 @@ impl Maker {
                 all.push(v);
             }
         }
-        if f.more {
+        if f.more > 0 {
             all.push(self.spot(self.room));
         }
+        self.spare(all, to);
         let far = self.w.reach[to];
         let before = if far {
             self.say()
@@ -3693,7 +3689,7 @@ impl Maker {
 fn entry_graph(Whole w, int index) -> Result<Graph, string> {
     let f = w.callee(index);
     let c = Code::new([Width::I64, Width::I64]);
-    if f.more {
+    if f.more > 0 {
         // Only a call that names it gets all its words.
         let _ = c.call("coil_native_unwind", [0, c.int(TRAP_HELPER), c.int(NO_SITE)]);
         c.ret(c.int(0));
@@ -3709,6 +3705,9 @@ fn entry_graph(Whole w, int index) -> Result<Graph, string> {
         let word = c.load(1, 8 * k);
         args.push(as_param(c, ty, word));
         k += 1;
+    }
+    for _ in 0..f.spare {
+        args.push(c.int(0));
     }
     let width = f.width;
     let r = c.push(Node::Direct(body_name(index), args, width));

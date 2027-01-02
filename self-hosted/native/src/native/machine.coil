@@ -154,13 +154,19 @@ impl Machine {
     /// Whether it has the instructions and the registers for `k`, which else becomes a
     /// long sequence on words.
     pub fn packs(Kernel k) -> bool {
-        let packing = match self.isa() {
-            Result::Ok(Isa::X86_64) => if self.is_windows() {
+        let isa = match self.isa() {
+            Result::Ok(isa) => isa,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        let packing = match isa {
+            Isa::X86_64 => if self.is_windows() {
                 Packing::Custom(win_inline)
             } else {
                 Packing::Sse2
             },
-            Result::Ok(Isa::Aarch64) => Packing::Neon,
+            Isa::Aarch64 => Packing::Neon,
             default => Packing::Scalar,
         };
         return !fallback(k, packing, false);

@@ -60,6 +60,15 @@ fn is_long(Block b) -> bool {
     return false;
 }
 
+/// Whether the function has its result with `exit`.
+fn gives(Exit exit) -> bool {
+    return match exit {
+        Exit::Return(_) => true,
+        Exit::Tail(_) => true,
+        default => false,
+    };
+}
+
 fn targets(Block b) -> Vec<int> {
     return match b.exit {
         Exit::Jump(e) => [e.target],
@@ -82,7 +91,7 @@ fn surely_next(Graph g, Vec<Vec<int>> before) -> Vec<int> {
     }
     let list: Vec<int> = [];
     for i in 0..n {
-        if let Exit::Return(_) = g.blocks[i].exit {
+        if gives(g.blocks[i].exit) {
             if !is_long(g.blocks[i]) {
                 next[i] = n;
                 list.push(i);
