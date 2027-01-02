@@ -10,6 +10,7 @@ use compiler::externs::tagged;
 use compiler::grants::anything;
 use compiler::target::this_target;
 use env::var;
+use target;
 use io::file::{read_text, write_bytes};
 use link::exports::exported;
 use link::link::Linked;
@@ -34,7 +35,7 @@ use native::code::said;
 use native::stubs::put_stubs;
 use process::exec;
 use tests::assert;
-use text::Searchable;
+use text::{Searchable, Text};
 
 const INT: int = 0;
 
@@ -312,7 +313,8 @@ fn object() -> Result<Vec<byte>, string> {
 }
 
 test("what C gets and gives") {
-    let at = "/tmp/coil_native_calls";
+    // The shell of Windows has another `/tmp`.
+    let at = of_env("TEMP", "/tmp").replace_all("\\", "/") + "/coil_native_calls";
     let made = match object() {
         Result::Ok(bytes) => bytes,
         Result::Err(why) => {
@@ -320,8 +322,17 @@ test("what C gets and gives") {
         },
     };
     assert!(write_bytes(at + ".o", made).is_ok());
-    let run = of_env("CC", "cc") + " -O1 -o " + at + " " + at + ".o tests/calls.c > " + at +
-              ".txt 2>&1 && " + of_env("COIL_CALLS_RUN", "") + " " + at + " > " + at + ".txt 2>&1";
+    let run = of_env(
+        "CC",
+        if target::os() == "windows" {
+            "gcc"
+        } else {
+            "cc"
+        },
+    ) + " -O1 -o " + at + " " + at + ".o tests/calls.c > " + at + ".txt 2>&1 && " + of_env(
+        "COIL_CALLS_RUN",
+        "",
+    ) + " " + at + " > " + at + ".txt 2>&1";
     let code = exec("sh", ["-c", run]).unwrap_or(-1);
     assert!(code == 0, read_text(at + ".txt").unwrap_or("no text"));
 }

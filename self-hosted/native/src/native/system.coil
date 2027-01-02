@@ -1,0 +1,409 @@
+// What this process asks of the system it runs on: memory for the code it makes, the
+// functions of libraries, and a few facts. The systems differ in the numbers they take.
+use compiler::outside::slashed;
+use env::var;
+use io::fs::{read_link, realpath};
+use mem::raw::{load32, load8, store64, store8};
+use string::{from_bytes, to_bytes};
+use target;
+use text::{Searchable, Text};
+
+extern "c" {
+    fn malloc(int n) -> int;
+}
+
+comptime if target::os() == "windows" {
+    extern "c" {
+        fn VirtualAlloc(int at, int n, int32 how, int32 access) -> int;
+        fn VirtualProtect(int at, int n, int32 access, int before) -> int32;
+        fn FlushInstructionCache(int process, int at, int n) -> int32;
+        fn GetCurrentProcess() -> int;
+        fn GetCurrentProcessId() -> int32;
+        fn GetSystemInfo(int to);
+        fn GetModuleHandleW(int name) -> int;
+        fn GetModuleFileNameW(int module, int to, int32 room) -> int32;
+        fn LoadLibraryW(int name) -> int;
+        fn GetProcAddress(int module, int name) -> int;
+        fn CreateFileMappingW(int file, int rights, int32 access, int32 high, int32 low, int name) -> int;
+        fn MapViewOfFile(int mapping, int32 access, int32 high, int32 low, int n) -> int;
+        fn MultiByteToWideChar(int32 page, int32 how, int from, int32 n, int to, int32 room) -> int32;
+        fn WideCharToMultiByte(
+            int32 page,
+            int32 how,
+            int from,
+            int32 n,
+            int to,
+            int32 room,
+            int other,
+            int used,
+        ) -> int32;
+    }
+
+    const UTF8: int = 65001;
+
+    /// What `VirtualAlloc` does, and who may do what with its pages.
+    const COMMIT: int = 0x1000;
+
+    const RESERVE: int = 0x2000;
+
+    const TO_READ: int = 2;
+
+    const TO_USE: int = 4;
+
+    const TO_RUN: int = 0x20;
+
+    const GUARD: int = 0x100;
+
+    /// `FILE_MAP_WRITE`.
+    const MAP_TO_USE: int = 2;
+
+    /// The libraries that were opened, the last one first.
+    static let OPENED: Vec<int> = [];
+
+    fn page_size() -> int {
+        return about_computer(4);
+    }
+
+    fn processors() -> int {
+        return about_computer(32);
+    }
+
+    fn about_computer(int at) -> int {
+        let to = zeros_for_c(64);
+        GetSystemInfo(to);
+        return load32(to + at);
+    }
+
+    /// `n` bytes of zeros in whole pages, or 0.
+    fn pages(int n) -> int {
+        return VirtualAlloc(0, n, RESERVE | COMMIT, TO_USE);
+    }
+
+    /// The same that all processes have together which name it so, or 0.
+    fn shared_pages(string name, int n) -> int {
+        let mapping = CreateFileMappingW(-1, 0, TO_USE, n >> 32, n & 0xffffffff, wide_for_c(name));
+        return if mapping == 0 {
+            0
+        } else {
+            MapViewOfFile(mapping, MAP_TO_USE, 0, 0, n)
+        };
+    }
+
+    /// A name that no other process that runs now makes.
+    fn own_name(int n) -> string {
+        return "coil-" + GetCurrentProcessId().show() + "-" + n.show();
+    }
+
+    /// Lets the code in the first `code` bytes at `base` run, and what follows it up to
+    /// `end` only be read. Gives whether the system allows that.
+    fn publish(int base, int code, int end) -> bool {
+        let before = zeros_for_c(8);
+        return VirtualProtect(base, end, TO_READ, before) != 0 &&
+               FlushInstructionCache(GetCurrentProcess(), base, code) != 0 &&
+               VirtualProtect(base, code, TO_RUN, before) != 0;
+    }
+
+    /// The end of `n` bytes of memory for a stack, or 0. The system gives its pages one by
+    /// one, when the guard page below those in use is touched, and has to know where it is:
+    /// its two top words say that to `coil_rt_fiber_start` (`stack_new` in `rt.coil`).
+    fn stack(int n) -> int {
+        let at = VirtualAlloc(0, n, RESERVE, TO_USE);
+        if at == 0 {
+            return 0;
+        }
+        let top = at + n;
+        let used = top - 65536;
+        if VirtualAlloc(used, 65536, COMMIT, TO_USE) == 0 ||
+           VirtualAlloc(used - 4096, 4096, COMMIT, TO_USE | GUARD) == 0 {
+            return 0;
+        }
+        store64(top - 16, at);
+        store64(top - 8, used);
+        return top;
+    }
+
+    /// Opens a library for `function`, and gives whether it is there.
+    fn open_library(string name) -> bool {
+        let module = LoadLibraryW(wide_for_c(name));
+        if module != 0 {
+            OPENED.insert(0, module);
+        }
+        return module != 0;
+    }
+
+    /// Where the C function `name` is, or 0.
+    fn function(string name) -> int {
+        let text = text_for_c(name);
+        for module in OPENED {
+            let at = GetProcAddress(module, text);
+            if at != 0 {
+                return at;
+            }
+        }
+        for library in [own_c(), "kernel32", "ws2_32", "advapi32", "ucrtbase", "msvcrt"] {
+            let module = LoadLibraryW(wide_for_c(library));
+            if module == 0 {
+                continue;
+            }
+            let at = GetProcAddress(module, text);
+            if at == 0 && name == "atexit" {
+                at = GetProcAddress(module, text_for_c("_crt_atexit"));
+            }
+            if at != 0 {
+                return at;
+            }
+        }
+        return 0;
+    }
+
+    /// The C library that this program is linked with: memory of one is not for the other.
+    fn own_c() -> string {
+        let base = GetModuleHandleW(0);
+        // The table of imports, as the header of the file tells where it is. An entry has 20
+        // bytes, and at 12 the place of the library's name.
+        let header = base + load32(base + 60);
+        let at = base + load32(header + 24 + 120);
+        while load32(at + 12) != 0 {
+            if text_of_c(base + load32(at + 12)).to_lower() == "msvcrt.dll" {
+                return "msvcrt";
+            }
+            at += 20;
+        }
+        return "ucrtbase";
+    }
+
+    /// The path of the program that runs here, or "".
+    fn own_path() -> string {
+        let room = 32768;
+        let to = zeros_for_c(2 * room);
+        let n = GetModuleFileNameW(0, to, room) as int;
+        return if n == 0 || n == room {
+            ""
+        } else {
+            slashed(text_of_wide(to))
+        };
+    }
+
+    /// `text` in UTF-16 with a 0 behind it. It stays until the process ends.
+    fn wide_for_c(string text) -> int {
+        let from = text_for_c(text);
+        let n = MultiByteToWideChar(UTF8, 0, from, -1, 0, 0) as int;
+        let to = zeros_for_c(2 * n + 2);
+        let _ = MultiByteToWideChar(UTF8, 0, from, -1, to, n);
+        return to;
+    }
+
+    fn text_of_wide(int from) -> string {
+        let n = WideCharToMultiByte(UTF8, 0, from, -1, 0, 0, 0, 0) as int;
+        let to = zeros_for_c(n + 1);
+        let _ = WideCharToMultiByte(UTF8, 0, from, -1, to, n, 0, 0);
+        return text_of_c(to);
+    }
+} else {
+    /// What `mmap` and `mprotect` take.
+    const READ: int = 1;
+
+    const WRITE: int = 2;
+
+    const RUN: int = 4;
+
+    extern "c" {
+        fn mmap(int at, int n, int32 access, int32 flags, int32 file, int from) -> int;
+        fn mprotect(int at, int n, int32 access) -> int32;
+        fn sysconf(int32 name) -> int;
+        fn dlopen(int name, int32 how) -> int;
+        fn dlsym(int library, int name) -> int;
+    }
+
+    comptime if target::os() == "macos" {
+        extern "c" {
+            fn sys_icache_invalidate(int at, int n);
+            fn _NSGetExecutablePath(int to, int room) -> int32;
+        }
+
+        /// `MAP_PRIVATE | MAP_ANON`, and `MAP_SHARED` in place of the first.
+        const PRIVATE: int = 0x1002;
+
+        const SHARED: int = 0x1001;
+
+        const PAGE_SIZE: int = 29;
+
+        const PROCESSORS: int = 58;
+
+        /// `RTLD_NOW | RTLD_GLOBAL`, and `RTLD_DEFAULT`.
+        const OPEN_FOR_ALL: int = 0xa;
+
+        const ALL_OF_THEM: int = -2;
+
+        /// `O_WRONLY | O_CREAT | O_TRUNC`.
+        const TO_WRITE: int = 0x601;
+    } else {
+        // The same on Linux for every processor.
+        const PRIVATE: int = 0x22;
+
+        const SHARED: int = 0x21;
+
+        const PAGE_SIZE: int = 30;
+
+        const PROCESSORS: int = 84;
+
+        const OPEN_FOR_ALL: int = 0x102;
+
+        const ALL_OF_THEM: int = 0;
+
+        const TO_WRITE: int = 0x241;
+    }
+
+    fn page_size() -> int {
+        return sysconf(PAGE_SIZE);
+    }
+
+    /// How many threads this computer runs at a time.
+    fn processors() -> int {
+        return sysconf(PROCESSORS);
+    }
+
+    /// `n` bytes of zeros in whole pages, or 0.
+    fn pages(int n) -> int {
+        return mapped(n, PRIVATE);
+    }
+
+    /// The same that this process shares with its copies. They need no name for it.
+    fn shared_pages(string name, int n) -> int {
+        return mapped(n, SHARED);
+    }
+
+    fn own_name(int n) -> string {
+        return "";
+    }
+
+    fn mapped(int n, int flags) -> int {
+        let at = mmap(0, n, READ | WRITE, flags, -1, 0);
+        return if at == -1 {
+            0
+        } else {
+            at
+        };
+    }
+
+    /// Lets the code in the first `code` bytes at `base` run, and what follows it up to `end`
+    /// only be read. Nothing can write there any more. Gives whether the system allows that.
+    ///
+    /// The cores of ARM and RISC-V do not see by themselves that memory has other code now. macOS
+    /// has a function for that, and for Linux the image has one (`stubs::SYNC`), which `loaded`
+    /// calls next. Its own page is new, and there Linux does the same when it lets it run.
+    fn publish(int base, int code, int end) -> bool {
+        if mprotect(base, end, READ) != 0 {
+            return false;
+        }
+        comptime if target::os() == "macos" {
+            sys_icache_invalidate(base, code);
+        }
+        return mprotect(base, code, READ | RUN) == 0;
+    }
+
+    /// The end of `n` bytes of memory for a stack, or 0.
+    fn stack(int n) -> int {
+        let at = pages(n);
+        return if at == 0 {
+            0
+        } else {
+            at + n
+        };
+    }
+
+    /// Opens a library for `function`, and gives whether it is there.
+    fn open_library(string name) -> bool {
+        return dlopen(text_for_c(name), OPEN_FOR_ALL) != 0;
+    }
+
+    /// Where the C function `name` is, or 0.
+    fn function(string name) -> int {
+        comptime if target::os() == "linux" {
+            // `atexit` is in what `cc` puts in a program, not in the library. `on_exit` is, and
+            // calls the function with two arguments more than it reads.
+            if name == "atexit" {
+                name = "on_exit";
+            }
+        }
+        return dlsym(ALL_OF_THEM, text_for_c(name));
+    }
+
+    /// The path of the program that runs here, or "".
+    fn own_path() -> string {
+        comptime if target::os() == "macos" {
+            let room = 4096;
+            let at = zeros_for_c(room);
+            let size = zeros_for_c(8);
+            store64(size, room);
+            if _NSGetExecutablePath(at, size) != 0 {
+                return "";
+            }
+            // It is the one that was called, which may be a link.
+            return realpath(text_of_c(at)).unwrap_or("");
+        } else {
+            return read_link("/proc/self/exe").unwrap_or("");
+        }
+    }
+}
+
+/// The folder for files that go again.
+fn scratch() -> string {
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        let given = var(name).unwrap_or("");
+        if given != "" {
+            return slashed(given);
+        }
+    }
+    return "/tmp";
+}
+
+/// Bytes for C, with a 0 behind them. They stay until the process ends.
+fn text_for_c(string text) -> int {
+    let bytes = to_bytes(text);
+    let at = malloc(bytes.len() + 1);
+    for i in 0..bytes.len() {
+        store8(at + i, bytes[i] as int);
+    }
+    store8(at + bytes.len(), 0);
+    return at;
+}
+
+/// The bytes at `at` up to a 0.
+fn text_of_c(int at) -> string {
+    let out: Vec<byte> = [];
+    while load8(at + out.len()) != 0 {
+        out.push(load8(at + out.len()) as byte);
+    }
+    return from_bytes(out).unwrap_or("");
+}
+
+/// What `main` of a program in this process gets for the count `n` of its arguments. On
+/// Windows it takes those of the process's command line with a count that is not negative
+/// (`init` in `rt.coil`).
+fn count_for_main(int n) -> int {
+    return if target::os() == "windows" {
+        -1 - n
+    } else {
+        n
+    };
+}
+
+/// The texts as C has the arguments of `main`.
+fn words_for_c(Vec<string> argv) -> int {
+    let words = malloc(8 * (argv.len() + 1));
+    for i in 0..argv.len() {
+        store64(words + 8 * i, text_for_c(argv[i]));
+    }
+    store64(words + 8 * argv.len(), 0);
+    return words;
+}
+
+/// Zeros, which stay until the process ends.
+fn zeros_for_c(int n) -> int {
+    let at = malloc(n);
+    for i in 0..n {
+        store8(at + i, 0);
+    }
+    return at;
+}

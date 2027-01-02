@@ -1,0 +1,61 @@
+// A test of a case reads the payloads of that case only where the object is of it. An
+// object of a shorter case may be the last in the memory the program has so far, which is
+// what each of these is for a moment; on Windows a read behind it stops the program.
+use tests::assert;
+
+enum Shape {
+    Point(int),
+    Text(string),
+    Path { a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int },
+}
+
+fn is_path(Shape s) -> bool {
+    return match s {
+        Shape::Path {
+            a: _,
+            b: _,
+            c: _,
+            d: _,
+            e: _,
+            f: _,
+            g: _,
+            h: _,
+        } => true,
+        default => false,
+    };
+}
+
+fn size(Shape s) -> int {
+    return match s {
+        Shape::Path {
+            a,
+            b: _,
+            c: _,
+            d: _,
+            e: _,
+            f: _,
+            g: _,
+            h,
+        } => a + h,
+        Shape::Text(t) => t.len(),
+        Shape::Point(_) => 1,
+    };
+}
+
+test("a short case is not read past its end") {
+    let all: Vec<Shape> = [];
+    let paths = 0;
+    let sum = 0;
+    for i in 0..20000 {
+        // Each is the last one for a moment.
+        let s = Shape::Point(i);
+        if is_path(s) {
+            paths += 1;
+        }
+        sum += size(s);
+        all.push(s);
+    }
+    let long = Shape::Path { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };
+    assert!(is_path(long) && paths == 0);
+    assert!(sum + size(long) == 20009 && all.len() == 20000);
+}

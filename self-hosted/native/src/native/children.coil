@@ -1,89 +1,395 @@
-// Copies of this process that do one thing each and end. What a copy does to its memory, or
-// a crash, stays in it.
-use mem::raw::{load32, store32, store64};
-use native::jit::text_for_c;
+// Other processes that do one thing each and end. What one does to its memory, or a crash,
+// stays in it. They are copies of this one where the system makes such, and on Windows this
+// program started once more.
+use clock::mono_nanos;
+use mem::raw::{load32, load64, store32, store64};
+use native::order::hex;
+use native::system::own_path;
+use native::system::text_for_c;
+use native::system::zeros_for_c;
+use string::{format, from_bytes, to_bytes};
+use target;
 
-extern "c" {
-    fn fork() -> int32;
-    fn waitpid(int32 id, int status, int32 how) -> int32;
-    fn exit(int32 code);
-    fn setitimer(int32 which, int times, int before) -> int32;
-    fn open(int path, int32 how, int32 rights) -> int32;
-    fn dup2(int32 file, int32 to) -> int32;
-    fn close(int32 file) -> int32;
-    fn malloc(int n) -> int;
+/// What another process does.
+class Work {
+    /// A copy does this, and ends with what it gives.
+    pub here: fn() -> int,
+    /// The arguments with which this program does the same.
+    pub words: fn() -> Result<Vec<string>, string>,
 }
 
-/// `O_WRONLY | O_CREAT | O_TRUNC`, the same on Linux for every processor.
-const TO_WRITE: int = 0x241;
-
-const RIGHTS: int = 0x180;
-
-const TIME_IS_UP: int = 14;
-
-/// `ITIMER_REAL`.
-const REAL_TIME: int = 0;
-
-/// How a copy ended: with a status, or by a signal.
+/// How one ended: with a status, or by a fault, which has the number of a signal or on
+/// Windows of an exception.
 class Ended {
     pub id: int,
     pub status: int,
     pub signal: int,
-}
-
-impl Ended {
     /// Whether the time it had was over.
-    pub fn late() -> bool {
-        return self.signal == TIME_IS_UP;
-    }
+    pub late: bool,
 }
 
-fn onto(int file, int to) {
-    if file >= 0 {
-        let _ = dup2(file, to);
-        let _ = close(file);
-    }
-}
+const SPACE: int = 32;
 
-/// Has the system end this process after so many milliseconds.
-fn end_after(int millis) {
-    // Not again after the first time, which is given in seconds and microseconds.
-    let times = malloc(32);
-    store64(times, 0);
-    store64(times + 8, 0);
-    store64(times + 16, millis / 1000);
-    store64(times + 24, millis % 1000 * 1000);
-    let _ = setitimer(REAL_TIME, times, 0);
-}
+const TAB: int = 9;
 
-/// Starts a copy that runs `body` and ends with what it gives, and gives its number. It
-/// reads nothing, and what it prints goes to the files `out` and `err`. After `millis`
-/// milliseconds, if not 0, it is ended.
-fn started(string out, string err, int millis, () -> int body) -> Result<int, string> {
-    let id = fork() as int;
-    if id < 0 {
-        raise "the system starts no more processes";
-    }
-    if id == 0 {
-        onto(open(text_for_c("/dev/null"), 0, 0) as int, 0);
-        onto(open(text_for_c(out), TO_WRITE, RIGHTS) as int, 1);
-        onto(open(text_for_c(err), TO_WRITE, RIGHTS) as int, 2);
-        if millis > 0 {
-            end_after(millis);
+const QUOTE: int = 34;
+
+const SLASH: int = 92;
+
+/// The arguments `words` as one line, which the program it is for takes apart again: one with
+/// spaces is between quotes, where a `\\` before a quote counts only itself.
+fn line_of(Vec<string> words) -> string {
+    let out: Vec<byte> = [];
+    for w in words {
+        if out.len() > 0 {
+            out.push(SPACE as byte);
         }
-        exit(body());
+        let bytes = to_bytes(w);
+        let plain = bytes.len() > 0;
+        for b in bytes {
+            plain = plain && b as int != SPACE && b as int != TAB && b as int != QUOTE;
+        }
+        if plain {
+            for b in bytes {
+                out.push(b);
+            }
+            continue;
+        }
+        out.push(QUOTE as byte);
+        let slashes = 0;
+        for b in bytes {
+            if b as int == QUOTE {
+                // Each of those before it twice, and one more for the quote.
+                put_slashes(out, slashes + 1);
+            }
+            slashes = if b as int == SLASH {
+                slashes + 1
+            } else {
+                0
+            };
+            out.push(b);
+        }
+        put_slashes(out, slashes);
+        out.push(QUOTE as byte);
     }
-    return Result::Ok(id);
+    return from_bytes(out).unwrap_or("");
 }
 
-/// Waits for the copy `id`, or for any with -1.
-fn ended(int id) -> Result<Ended, string> {
-    let word = malloc(8);
-    store32(word, 0);
-    let who = waitpid(id, word, 0) as int;
-    if who < 0 {
-        raise "a process is gone";
+fn put_slashes(Vec<byte> out, int n) {
+    for _ in 0..n {
+        out.push(SLASH as byte);
     }
-    let how = load32(word);
-    return Result::Ok(new Ended(who, how >> 8 & 255, how & 127));
+}
+
+comptime if target::os() == "windows" {
+    use native::system::wide_for_c;
+
+    extern "c" {
+        fn CreateFileW(
+            int name,
+            int32 access,
+            int32 share,
+            int rights,
+            int32 how,
+            int32 flags,
+            int like,
+        ) -> int;
+        fn CreateProcessW(
+            int program,
+            int line,
+            int rights,
+            int thread_rights,
+            int32 inherit,
+            int32 how,
+            int env,
+            int folder,
+            int start,
+            int out,
+        ) -> int32;
+        fn CreateJobObjectW(int rights, int name) -> int;
+        fn SetInformationJobObject(int job, int32 what, int from, int32 n) -> int32;
+        fn AssignProcessToJobObject(int job, int process) -> int32;
+        fn ResumeThread(int thread) -> int32;
+        fn WaitForMultipleObjects(int32 n, int handles, int32 all, int32 millis) -> int32;
+        fn TerminateProcess(int process, int32 status) -> int32;
+        fn GetExitCodeProcess(int process, int to) -> int32;
+        fn CloseHandle(int handle) -> int32;
+    }
+
+    /// As many as the system waits for at a time.
+    const MOST: int = 64;
+
+    const TO_READ: int = 0x80000000;
+
+    const TO_WRITE: int = 0x40000000;
+
+    /// Others may read, write and delete it.
+    const FOR_ALL: int = 7;
+
+    const NEW_FILE: int = 2;
+
+    const OLD_FILE: int = 3;
+
+    /// `CREATE_SUSPENDED`.
+    const NOT_YET: int = 4;
+
+    /// `JobObjectExtendedLimitInformation`, its bytes, where its flags are, and
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    const LIMITS: int = 9;
+
+    const LIMITS_BYTES: int = 144;
+
+    const LIMITS_FLAGS: int = 16;
+
+    const END_TOGETHER: int = 0x2000;
+
+    /// `WAIT_TIMEOUT`, and no limit.
+    const NONE_YET: int = 258;
+
+    const FOR_EVER: int = -1;
+
+    /// A process that was started and is not known to have ended.
+    class Child {
+        pub handle: int,
+        /// When to end it, by `mono_nanos`, or 0.
+        pub until: int,
+    }
+
+    static let CHILDREN: Vec<Child> = [];
+
+    /// The group of all processes that this one starts. The system ends them when this one is
+    /// gone.
+    static let GROUP: int = 0;
+
+    /// What the system says of one that ended by itself on a fault.
+    fn fault_of(int signal) -> string {
+        return "exception " + hex(signal);
+    }
+
+    /// The file at `path` for a process that is started: to write it anew, or to read.
+    fn file_for(string path, bool anew) -> int {
+        // `SECURITY_ATTRIBUTES`, which say that the process gets it.
+        let rights = zeros_for_c(24);
+        store32(rights, 24);
+        store32(rights + 16, 1);
+        return CreateFileW(
+            wide_for_c(path),
+            if anew {
+                TO_WRITE
+            } else {
+                TO_READ
+            },
+            FOR_ALL,
+            rights,
+            if anew {
+                NEW_FILE
+            } else {
+                OLD_FILE
+            },
+            0,
+            0,
+        );
+    }
+
+    fn group() -> int {
+        if GROUP == 0 {
+            GROUP = CreateJobObjectW(0, 0);
+            let limits = zeros_for_c(LIMITS_BYTES);
+            store32(limits + LIMITS_FLAGS, END_TOGETHER);
+            let _ = SetInformationJobObject(GROUP, LIMITS, limits, LIMITS_BYTES);
+        }
+        return GROUP;
+    }
+
+    /// Starts this program once more to do `work`, and gives its number. It reads nothing,
+    /// and what it prints goes to the files `out` and `err`. After `millis` milliseconds, if
+    /// not 0, it is ended.
+    fn started(string out, string err, int millis, Work work) -> Result<int, string> {
+        let words: Vec<string> = [own_path()];
+        for w in work.words()? {
+            words.push(w);
+        }
+        let files = [file_for("NUL", false), file_for(out, true), file_for(err, true)];
+        // `STARTUPINFOW`, which says that it has these files.
+        let start = zeros_for_c(104);
+        store32(start, 104);
+        store32(start + 60, 0x100);
+        for k in 0..3 {
+            store64(start + 80 + 8 * k, files[k]);
+        }
+        let made = zeros_for_c(24);
+        let ok = CreateProcessW(
+            wide_for_c(words[0]),
+            wide_for_c(line_of(words)),
+            0,
+            0,
+            1,
+            NOT_YET,
+            0,
+            0,
+            start,
+            made,
+        ) != 0;
+        for f in files {
+            let _ = CloseHandle(f);
+        }
+        if !ok {
+            raise "the system starts no more processes";
+        }
+        let handle = load64(made);
+        let _ = AssignProcessToJobObject(group(), handle);
+        let _ = ResumeThread(load64(made + 8));
+        let _ = CloseHandle(load64(made + 8));
+        CHILDREN
+            .push(
+                new Child(
+                    handle,
+                    if millis > 0 {
+                        mono_nanos() + 1000000 * millis
+                    } else {
+                        0
+                    },
+                ),
+            );
+        return Result::Ok(handle);
+    }
+
+    /// Waits for the process `id`, or for any with -1.
+    fn ended(int id) -> Result<Ended, string> {
+        let handles = zeros_for_c(8 * MOST);
+        while true {
+            let theirs: Vec<int> = [];
+            let first = 0;
+            for k in 0..CHILDREN.len() {
+                let c = CHILDREN[k];
+                if (id == -1 || id == c.handle) && theirs.len() < MOST {
+                    store64(handles + 8 * theirs.len(), c.handle);
+                    theirs.push(k);
+                    if c.until != 0 && (first == 0 || c.until < first) {
+                        first = c.until;
+                    }
+                }
+            }
+            if theirs.len() == 0 {
+                raise "a process is gone";
+            }
+            let left = FOR_EVER;
+            if first != 0 {
+                left = (first - mono_nanos()) / 1000000 + 1;
+                if left < 0 {
+                    left = 0;
+                }
+            }
+            let which = WaitForMultipleObjects(theirs.len(), handles, 0, left) as int;
+            if which >= 0 && which < theirs.len() {
+                return Result::Ok(taken(theirs[which], false));
+            }
+            if which != NONE_YET {
+                raise "a process is gone";
+            }
+            for k in theirs {
+                let c = CHILDREN[k];
+                if c.until != 0 && c.until <= mono_nanos() {
+                    // It may have ended just now.
+                    let late = TerminateProcess(c.handle, 1) != 0;
+                    store64(handles, c.handle);
+                    let _ = WaitForMultipleObjects(1, handles, 0, FOR_EVER);
+                    return Result::Ok(taken(k, late));
+                }
+            }
+        }
+        panic "no end";
+    }
+
+    /// Process `k` of `CHILDREN`, which has ended.
+    fn taken(int k, bool late) -> Ended {
+        let c = CHILDREN[k];
+        let _ = CHILDREN.remove(k);
+        let word = zeros_for_c(8);
+        let _ = GetExitCodeProcess(c.handle, word);
+        let _ = CloseHandle(c.handle);
+        let how = load32(word);
+        // That of a fault is a number with the highest bits set.
+        return if !late && how >= 0xc0000000 {
+            new Ended(c.handle, 0, how, false)
+        } else {
+            new Ended(c.handle, how, 0, late)
+        };
+    }
+} else {
+    use native::system::TO_WRITE;
+
+    extern "c" {
+        fn fork() -> int32;
+        fn waitpid(int32 id, int status, int32 how) -> int32;
+        fn exit(int32 code);
+        fn setitimer(int32 which, int times, int before) -> int32;
+        fn open(int path, int32 how, ...) -> int32;
+        fn dup2(int32 file, int32 to) -> int32;
+        fn close(int32 file) -> int32;
+        fn malloc(int n) -> int;
+    }
+
+    const RIGHTS: int = 0x180;
+
+    const TIME_IS_UP: int = 14;
+
+    /// `ITIMER_REAL`.
+    const REAL_TIME: int = 0;
+
+    /// What the system says of one that ended by itself on a fault.
+    fn fault_of(int signal) -> string {
+        return format("signal %i", signal);
+    }
+
+    fn onto(int file, int to) {
+        if file >= 0 {
+            let _ = dup2(file, to);
+            let _ = close(file);
+        }
+    }
+
+    /// Has the system end this process after so many milliseconds.
+    fn end_after(int millis) {
+        // Not again after the first time, which is given in seconds and microseconds.
+        let times = malloc(32);
+        store64(times, 0);
+        store64(times + 8, 0);
+        store64(times + 16, millis / 1000);
+        store64(times + 24, millis % 1000 * 1000);
+        let _ = setitimer(REAL_TIME, times, 0);
+    }
+
+    /// Starts a copy that does `work` and ends with what that gives, and gives its number. It
+    /// reads nothing, and what it prints goes to the files `out` and `err`. After `millis`
+    /// milliseconds, if not 0, it is ended.
+    fn started(string out, string err, int millis, Work work) -> Result<int, string> {
+        let id = fork() as int;
+        if id < 0 {
+            raise "the system starts no more processes";
+        }
+        if id == 0 {
+            onto(open(text_for_c("/dev/null"), 0, 0) as int, 0);
+            onto(open(text_for_c(out), TO_WRITE, RIGHTS) as int, 1);
+            onto(open(text_for_c(err), TO_WRITE, RIGHTS) as int, 2);
+            if millis > 0 {
+                end_after(millis);
+            }
+            exit(work.here());
+        }
+        return Result::Ok(id);
+    }
+
+    /// Waits for the copy `id`, or for any with -1.
+    fn ended(int id) -> Result<Ended, string> {
+        let word = malloc(8);
+        store32(word, 0);
+        let who = waitpid(id, word, 0) as int;
+        if who < 0 {
+            raise "a process is gone";
+        }
+        let how = load32(word);
+        let signal = how & 127;
+        return Result::Ok(new Ended(who, how >> 8 & 255, signal, signal == TIME_IS_UP));
+    }
 }

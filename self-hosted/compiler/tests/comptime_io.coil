@@ -49,7 +49,8 @@ fn main() { let _ = DONE; }
 test("files are changed where that is allowed") {
     let read: Vec<string> = ["--comptime-read", "/tmp"];
     let both: Vec<string> = ["--comptime-read", "/tmp", "--comptime-write", "/tmp"];
-    assert!(errors(FILES, both) == "");
+    let wrong = errors(FILES, both);
+    assert!(wrong == "", wrong);
     assert!(
         errors(FILES, read)
             .contains(

@@ -37,17 +37,19 @@ the tests.
   the place in the source of each operation while `native::code` writes a graph, `native::places`
   carries the places through the passes, which know nothing of them, and `native::marked` makes
   the machine code and says where each place starts in it.
-- `native::jit` puts an image in memory and runs it, on x86-64 Linux. It needs no code but the C
-  library's, and no compiler or linker on the machine that runs it.
+- `native::jit` puts an image in memory and runs it. It needs no code but the C library's, and no
+  compiler or linker on the machine that runs it. `native::system` is what differs between the
+  systems there: pages, threads' stacks, libraries.
 - `native::stops` lets a debugger stop a program: what the program calls before each operation, and
   the record each frame has of where it is and what its locals are. `native::watch` runs such a
   program in this process up to the next place to stop, `native::look` writes values as text,
   `native::session` has the breakpoints and what can be asked. `native::debugger` is the command
   `coil debug`, `native::repl` what somebody types to it, and `native::dap` what an editor says.
-- `native::suite` is `coil test`, `native::children` the copies of the process it works in,
+- `native::suite` is `coil test`, `native::children` the processes it works in,
   `native::headers` what the first lines of a file ask for, `native::order` the order of the
   tests. `native::contracts` writes tests of the contracts, `native::examples` finds the examples
-  in docs.
+  in docs. On Windows, which has no copies of a process, `native::work` tells a new one what to do
+  and `native::carried` is a compiled program in a file, for it to take up.
 - `native::coverage` adds up which lines the tests ran, from the probes that `link::probes` puts
   in a program and that count in memory all copies of the process share (`native::counters`).
 - `native::mutate` is `coil mutate`, and `native::sites` finds what it changes in a source.
@@ -133,7 +135,9 @@ the number of its old address, as it does there.
 `-j` (files at a time, each on one thread), `--wall-timeout`, `--cell`, `--contract-runs`, `--no-doc-tests`, `--doc-tests-only`,
 `--fail-fast`, `--show-output` and `--json`, whose output and order are the same for the same seed.
 The process makes the runtime once. A copy of it (`fork`) compiles each file, and a copy of that
-runs each test, so a crash ends one test and nothing is compiled or read twice.
+runs each test, so a crash ends one test and nothing is compiled or read twice. On Windows `coil`
+is started anew for each instead: one for a file leaves the program in a file for those that run
+its tests, and the runtime comes from the folder `runtime`.
 
 `--coverage` says which lines of the project (the files below the current folder, but for
 `.deps/`) the tests ran, and writes `target/coverage/lcov.info`; `--coverage-out FILE` writes
@@ -168,6 +172,10 @@ It does not have `// @spills`, and contract tests of a function that an attribut
 | `riscv64gc-unknown-linux-gnu` | as on x86-64, under qemu: every fourth program |
 | `x86_64-apple-darwin`, `aarch64-apple-darwin` | links with lld; no program was run yet |
 
+`coil run`, `test`, `mutate` and `debug` are for the machine that `coil` itself is made for.
+`../across.py` makes it here for another one, which then only links it, and CI runs the packages'
+tests and the corpus so on ARM Linux, Windows and macOS.
+
 `tools/cross.py --target TRIPLE` makes the corpus for a target with a link kit
 (`docs/internals/cross-targets.md`) or a C compiler, runs it with qemu or wine, and compares it
 with the same programs for this machine. `tests/host/process_unix.coil` and
@@ -176,7 +184,6 @@ no such program.
 
 What is missing:
 
-- `coil run`, `test`, `mutate` and `debug` on other machines than x86-64 Linux.
 - Debug information for Windows and macOS, and types of classes and enums in it.
 - A generator always has a stack of its own.
 - `#[memory(MarkSweep)]` does not collect in one test of pressure (`tests/mem/marksweep_collect.coil`).

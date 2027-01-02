@@ -1,29 +1,33 @@
 // The memory in which a program counts what it runs (`native::counters`). A process shares it
-// with its copies, so a test that crashes still counted what it ran.
+// with its copies, or with the others that it starts, so a test that crashes still counted
+// what it ran.
 use mem::raw::{load64, store64};
-
-/// What `mmap` takes on Linux: `PROT_READ | PROT_WRITE`, `MAP_SHARED | MAP_ANONYMOUS`.
-const TO_USE: int = 3;
-
-const SHARED: int = 0x21;
-
-extern "c" {
-    fn mmap(int at, int n, int32 access, int32 flags, int32 file, int from) -> int;
-}
+use native::system::{own_name, shared_pages};
 
 /// Counts for the probes of one program.
 shared class Counters {
     pub at: int,
-    many: int,
+    pub many: int,
+    /// What another process calls them (`system::own_name`).
+    pub name: string,
 }
+
+/// How many there were.
+static let MADE: int = 0;
 
 impl Counters {
     pub static fn new(int many) -> Result<Counters, string> {
-        let at = mmap(0, 8 * many + 8, TO_USE, SHARED, -1, 0);
-        if at <= 0 {
+        MADE += 1;
+        return Counters::named(own_name(MADE), many);
+    }
+
+    /// Those that the process which made them calls `name`.
+    pub static fn named(string name, int many) -> Result<Counters, string> {
+        let at = shared_pages(name, 8 * many + 8);
+        if at == 0 {
             raise "no memory for the counts of a program";
         }
-        return Result::Ok(new Counters(at, many));
+        return Result::Ok(new Counters(at, many, name));
     }
 
     /// The counts so far, which start at 0 again.
