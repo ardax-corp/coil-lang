@@ -67,6 +67,7 @@ use native::whole::pad_name;
 use native::constants::table_symbol;
 use native::cold::COLD;
 use native::names::BARE;
+use native::names::{FRAME_ARRAY, FRAME_ARRAY_STORE};
 use native::names::TABLE;
 use native::names::TABLE_LOAD;
 use native::names::VIEW;
@@ -1842,7 +1843,15 @@ impl Maker {
             self.put(dest, c.push(Node::Address(self.w.lanes(words))));
             return Result::Ok(());
         }
-        if id == TABLE_LOAD {
+        if id == FRAME_ARRAY {
+            let at = c.push(Node::StackSlot(8 * args.len()));
+            for k in 0..args.len() {
+                c.store(at, 8 * k, m.word(args[k]));
+            }
+            self.put(dest, at);
+            return Result::Ok(());
+        }
+        if id == TABLE_LOAD || id == FRAME_ARRAY_STORE {
             let at = m.word(args[1]);
             if !self.ranges.is_below(args[1], layout, self.block_now) {
                 let fits = c.label();
@@ -1850,7 +1859,13 @@ impl Maker {
                 m.at(fits);
             }
             let place = c.op(Binary::Add, m.word(args[0]), c.with(Binary::Mul, at, 8));
-            self.put(dest, c.load(place, 0));
+            if id == FRAME_ARRAY_STORE {
+                let word = m.word(args[2]);
+                c.store(place, 0, word);
+                self.put(dest, word);
+            } else {
+                self.put(dest, c.load(place, 0));
+            }
             return Result::Ok(());
         }
         if id == BUFFER_GET {

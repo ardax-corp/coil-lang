@@ -3,6 +3,9 @@
 // There are two kinds of such tables: an array that a function makes and keeps to itself, and
 // one that a static holds from the start of the program to its end. A function is looked at as
 // `opt` left it, so a table may be of a function that was put in place here.
+//
+// A small array of other numbers, or one that is written to, that stays in its function is in
+// the frame.
 use collections::map::HashMap;
 use mir::func::Body;
 use mir::func::Func;
@@ -14,7 +17,7 @@ use mir::inst::Op;
 use mir::inst::Ty;
 use mir::inst::add_reads;
 use mir::inst::reads;
-use native::names::{TABLE, TABLE_LOAD};
+use native::names::{FRAME_ARRAY, FRAME_ARRAY_STORE, TABLE, TABLE_LOAD};
 use native::out::Module;
 use native::tables::Data;
 use opt::effects::OBJECT_WORDS;
@@ -24,6 +27,9 @@ use opt::effects::World;
 const NUMBER: int = 1;
 
 const BYTE: int = 3;
+
+/// The most words that the arrays of a function have in its frame.
+const MOST: int = 64;
 
 /// The tables of a program.
 shared class Constants {
@@ -42,6 +48,9 @@ class Found {
     pub names: HashMap<int, int>,
     /// The words that a frame keeps of one for the clean-up.
     pub words: HashMap<int, int>,
+    /// Those that are in the frame, and those that have a second name.
+    pub own: HashMap<int, bool>,
+    pub shared: HashMap<int, bool>,
 }
 
 impl Constants {
@@ -126,7 +135,14 @@ impl Constants {
 
     /// The arrays of `f` that may be tables; `statics` for only those in a static.
     fn found(Func f, bool statics) -> Found {
-        let out = new Found(HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+        let out = new Found(
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
         let made: Vec<Inst> = [];
         for b in f.blocks {
             for x in b.insts {
@@ -150,8 +166,11 @@ impl Constants {
                     for v in elems {
                         known = known && numbers.contains(v);
                     }
-                    if known {
+                    if known || elems.len() <= MOST {
                         out.sizes.insert(x.dest, elems.len());
+                    }
+                    if !known && elems.len() <= MOST {
+                        out.own.insert(x.dest, true);
                     }
                 }
             }
@@ -161,9 +180,12 @@ impl Constants {
         }
         for b in f.blocks {
             for x in b.insts {
-                if let Op::Cow { src, unique, field: _ } = x.op {
-                    if !unique && out.size(src) > 0 {
+                if let Op::Cow { src, unique, field } = x.op {
+                    if out.size(src) > 0 && field.is_none() {
                         out.names.insert(x.dest, out.table(src));
+                        if !unique {
+                            out.shared.insert(out.table(src), true);
+                        }
                     }
                 } else if let Op::Cast { kind: CastKind::Word, to: _, src } = x.op {
                     if out.size(src) > 0 {
@@ -183,6 +205,24 @@ impl Constants {
         }
         for b in f.blocks {
             for x in b.insts {
+                // One that is written to is no constant, and has to be the only one then.
+                if let Op::StoreIndex {
+                    array,
+                    index: _,
+                    value: _,
+                    scalar,
+                    unchecked: _,
+                    owned,
+                } = x.op {
+                    let t = found.table(array);
+                    if found.shared.contains(t) || !scalar || owned.is_some() ||
+                       found.slot_of.contains(t) ||
+                       found.size(t) > MOST {
+                        found.drop_(t);
+                    } else {
+                        found.own.insert(t, true);
+                    }
+                }
                 for v in others(x.op, found) {
                     found.drop_(v);
                 }
@@ -191,6 +231,13 @@ impl Constants {
                 for v in t.uses() {
                     found.drop_(v);
                 }
+            }
+        }
+        let room = MOST;
+        for v in found.own.keys() {
+            room -= found.size(v);
+            if room < 0 {
+                found.drop_(v);
             }
         }
         if found.sizes.len() == 0 {
@@ -220,7 +267,15 @@ impl Constants {
         let none: Option<Op> = Option::None;
         return match x.op {
             Op::Alloc { kind: _, elems, kinds: _ } => if found.size(x.dest) > 0 {
-                native(TABLE, 0, elems)
+                native(
+                    if found.own.contains(x.dest) {
+                        FRAME_ARRAY
+                    } else {
+                        TABLE
+                    },
+                    0,
+                    elems,
+                )
             } else {
                 none
             },
@@ -232,6 +287,18 @@ impl Constants {
             },
             Op::Index { array, index, unchecked: _ } => if found.size(array) > 0 {
                 native(TABLE_LOAD, found.size(array), [found.table(array), index])
+            } else {
+                none
+            },
+            Op::StoreIndex {
+                array,
+                index,
+                value,
+                scalar: _,
+                unchecked: _,
+                owned: _,
+            } => if found.size(array) > 0 {
+                native(FRAME_ARRAY_STORE, found.size(array), [found.table(array), index, value])
             } else {
                 none
             },
@@ -321,9 +388,24 @@ fn others(Op op, Found found) -> Vec<int> {
             }
             ();
         },
-        Op::Cow { src, unique, field: _ } => {
-            if unique {
+        Op::Cow { src, unique, field } => {
+            if field.is_some() || unique && found.slot_of.contains(found.table(src)) {
                 out.push(src);
+            }
+            ();
+        },
+        Op::StoreIndex {
+            array,
+            index,
+            value,
+            scalar: _,
+            unchecked: _,
+            owned: _,
+        } => {
+            out.push(index);
+            out.push(value);
+            if found.slot_of.contains(found.table(array)) {
+                out.push(array);
             }
             ();
         },

@@ -19,7 +19,8 @@ the tests.
 - `native::values` makes the code that a function value carries, so that a call which gives all
   arguments enters it without the runtime.
 - `native::constants` puts arrays of known numbers that nothing writes to among the data of the
-  program, and `native::buffers` reads and writes the cells of a `SharedBuffer` in place.
+  program, and small arrays of numbers that no one else sees in the frame. `native::buffers` reads
+  and writes the cells of a `SharedBuffer` in place.
 - `native::hooks` has the functions of the program's memory strategy.
 - `native::loops` and `native::vectors` make loops on vectors and searches in bytes.
 - `native::views` has a loop look at its arrays once, before it: where their elements are and

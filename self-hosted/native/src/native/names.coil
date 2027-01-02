@@ -113,6 +113,11 @@ const TABLE: int = 100003;
 
 const TABLE_LOAD: int = 100004;
 
+/// A small array of numbers in the frame, and a write to one of its elements.
+const FRAME_ARRAY: int = 100005;
+
+const FRAME_ARRAY_STORE: int = 100006;
+
 /// Nothing, the context, or the context and how the result is laid out.
 const BARE: int = 0;
 
