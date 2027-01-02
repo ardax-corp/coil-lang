@@ -21,9 +21,16 @@ fn stop() -> Code { panic \"no code today\"; }
 macro over(Expr e) -> Code { let n = 0; while true { n += 1; } return lit(\"\"); }
 ";
 
+const OTHER: string = "
+fn twice(int n) -> int { return n * 2; }
+const FOUR: int = twice(2);
+";
+
 fn module(string path) -> Option<string> {
     return if path == "kit" {
         Option::Some(KIT)
+    } else if path == "other" {
+        Option::Some(OTHER)
     } else {
         Option::None
     };
@@ -93,6 +100,14 @@ test("the branch for the machine is kept") {
         ) == 1,
     );
     assert!(value("use target; fn f() -> int { return target::value(\"LEVEL\").len(); }") == 1);
+}
+
+test("the constants of a module that imports another one are in the program") {
+    assert!(
+        value(
+            "use other::{FOUR, twice}; const SIX = twice(FOUR - 1); const A = twice(SIX); fn f() -> int { return A + FOUR; }",
+        ) == 16,
+    );
 }
 
 test("values of constants are in the program") {
