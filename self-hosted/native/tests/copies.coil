@@ -1,18 +1,20 @@
 // What `coil run --cow-report` tells: how often a write copied an object, line by line.
 use clock::wall_nanos;
 use io::file::read_text;
+use io::file::write_bytes;
 use io::fs::remove_file;
 use link::build::Builder;
+use native::children::Work;
 use native::children::ended;
 use native::children::started;
 use native::copies::COPIES_START;
 use native::copies::Copies;
 use native::copies::report;
 use native::jit::loaded;
-use native::jit::page_size;
 use native::machine::Machine;
 use native::runtimes::Runtimes;
-use string::format;
+use native::system::page_size;
+use string::{format, to_bytes};
 use tests::assert;
 use text::Searchable;
 
@@ -114,19 +116,23 @@ test("lines with as many copies come by name") {
 }
 
 test("a program that ends the process tells it too") {
-    let file = format("/tmp/coil-copies-%i", wall_nanos());
-    let id = started(
-        "/dev/null",
-        file,
-        0,
+    let base = format("/tmp/coil-copies-%i", wall_nanos());
+    let file = base + "-prog.coil";
+    let _ = write_bytes(file, to_bytes(LEAVES))?;
+    // Windows has no copies of a process, so there the command that runs this test does it.
+    let work = new Work(
         fn () => match told(LEAVES, []) {
             default => 0,
         },
-    )?;
+        fn () use (file) => Result::Ok(["run", "-A", "--cow-report", file]),
+    );
+    let id = started(base + ".out", base + ".err", 0, work)?;
     let end = ended(id)?;
-    let text = read_text(file)?;
-    let _ = remove_file(file);
+    let text = read_text(base + ".err")?;
+    for x in [file, base + ".out", base + ".err"] {
+        let _ = remove_file(x);
+    }
     assert!(end.status == 3, "another status");
     assert!(text.starts_with("cow-report: 5 copies for "), text);
-    assert!(text.ends_with("   5  prog.coil:7\n"), text);
+    assert!(text.ends_with("prog.coil:7\n"), text);
 }

@@ -23,7 +23,8 @@ use native::calls::Caller;
 use native::calls::extern_call;
 use native::calls::ffi_op;
 use native::code::Code;
-use native::copies::{count_copy, count_name};
+use native::copies::count_copy;
+use native::copies::count_name;
 use native::frame::Frame;
 use native::homes::Due;
 use native::homes::Held;
@@ -851,7 +852,12 @@ impl Maker {
             Op::Cow { src, unique, field: Option::None } => {
                 self.op(x)?;
                 if unique {
-                    count_copy(c, self.numbered(self.here()), self.m.word(src), self.m.word(x.dest));
+                    count_copy(
+                        c,
+                        self.numbered(self.here()),
+                        self.m.word(src),
+                        self.m.word(x.dest),
+                    );
                 } else {
                     count_name(c);
                 }
