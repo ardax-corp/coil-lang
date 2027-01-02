@@ -28,18 +28,26 @@ class Ended {
     pub late: bool,
 }
 
+const SPACE: int = 32;
+
+const TAB: int = 9;
+
+const QUOTE: int = 34;
+
+const SLASH: int = 92;
+
 /// The arguments `words` as one line, which the program it is for takes apart again: one with
 /// spaces is between quotes, where a `\\` before a quote counts only itself.
 fn line_of(Vec<string> words) -> string {
     let out: Vec<byte> = [];
     for w in words {
         if out.len() > 0 {
-            out.push(SPACE);
+            out.push(SPACE as byte);
         }
         let bytes = to_bytes(w);
         let plain = bytes.len() > 0;
         for b in bytes {
-            plain = plain && b != SPACE && b != TAB && b != QUOTE;
+            plain = plain && b as int != SPACE && b as int != TAB && b as int != QUOTE;
         }
         if plain {
             for b in bytes {
@@ -47,14 +55,14 @@ fn line_of(Vec<string> words) -> string {
             }
             continue;
         }
-        out.push(QUOTE);
+        out.push(QUOTE as byte);
         let slashes = 0;
         for b in bytes {
-            if b == QUOTE {
+            if b as int == QUOTE {
                 // Each of those before it twice, and one more for the quote.
                 put_slashes(out, slashes + 1);
             }
-            slashes = if b == SLASH {
+            slashes = if b as int == SLASH {
                 slashes + 1
             } else {
                 0
@@ -62,22 +70,14 @@ fn line_of(Vec<string> words) -> string {
             out.push(b);
         }
         put_slashes(out, slashes);
-        out.push(QUOTE);
+        out.push(QUOTE as byte);
     }
     return from_bytes(out).unwrap_or("");
 }
 
-const SPACE: byte = 32;
-
-const TAB: byte = 9;
-
-const QUOTE: byte = 34;
-
-const SLASH: byte = 92;
-
 fn put_slashes(Vec<byte> out, int n) {
     for _ in 0..n {
-        out.push(SLASH);
+        out.push(SLASH as byte);
     }
 }
 

@@ -633,7 +633,8 @@ impl Suite {
     /// or `main` with -1.
     pub fn case(Loaded program, string file, string name, int n, string at, int millis) -> Case {
         let libraries = self.libraries;
-        let words = fn () use (program, libraries, file, n, at) {
+        let at_work = AT_WORK;
+        let words = fn () use (program, libraries, file, n, at, at_work) {
             if program.file == "" {
                 let plan = program.plan ?? panic "a program without an image";
                 write_program(at + ".image", plan, libraries)?;
@@ -645,7 +646,7 @@ impl Suite {
             };
             let job: Vec<string> = [
                 "test",
-                AT_WORK,
+                at_work,
                 "case",
                 program.file,
                 n.show(),
