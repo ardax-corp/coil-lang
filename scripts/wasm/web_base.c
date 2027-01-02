@@ -46,7 +46,8 @@ void EXPORT(coil_web_exit)(int code) {
   exit(code);
 }
 
-int main(int argc, char **argv) {
+// A program that is linked with this as an object has its own.
+__attribute__((weak)) int main(int argc, char **argv) {
   coil_web_args(argc, argv);
   return 0;
 }
@@ -76,6 +77,11 @@ int EXPORT(coil_web_wait)(volatile void *at, uint32_t was, int64_t ns) {
 }
 
 int EXPORT(coil_web_notify)(volatile void *at, int n) { return emscripten_futex_wake(at, n); }
+
+// Where the stack of the page's thread ends, from the linker.
+extern char __stack_low;
+
+void *EXPORT(coil_web_stack_low)(void) { return &__stack_low; }
 #endif
 
 // The first byte past what was ever taken: from there memory is zero.

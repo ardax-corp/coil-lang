@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<style>
+body { margin: 0; background: #111; color: #ddd; font: 14px ui-monospace, monospace; }
+canvas { display: block; margin: 0 auto; background: #000; }
+canvas:not([width]) { display: none; }
+#output { white-space: pre-wrap; padding: 8px 12px; margin: 0; }
+</style>
+</head>
+<body>
+<canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+<pre id="output"></pre>
+<script>
+var output = document.getElementById("output");
+function show(line) { output.textContent += line + "\n"; }
+// The page asks the program to leave `main`'s frames to it, and runs one each time the browser draws.
+var Module = {
+  canvas: document.getElementById("canvas"),
+  print: show,
+  printErr: show,
+  preRun: [function () { Module._coil_wasm_drive_frames(); }],
+  postRun: [function () {
+    function frame() {
+      if (Module._coil_wasm_frame() > 0) requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  }],
+};
+if ({{threads}} && !self.crossOriginIsolated) {
+  show("This program runs threads, which share memory: serve this page with the headers\n" +
+    "  Cross-Origin-Opener-Policy: same-origin\n" +
+    "  Cross-Origin-Embedder-Policy: require-corp\n" +
+    "(the browser gives shared memory only to a cross-origin isolated page).");
+}
+</script>
+<script async src="{{script}}"></script>
+</body>
+</html>
