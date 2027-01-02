@@ -11,8 +11,6 @@ use mem::raw::{load64, load8, store64, store8};
 use native::jit::Loaded;
 use native::jit::call_at;
 use native::jit::stack_of;
-use native::jit::words_for_c;
-use native::jit::zeros_for_c;
 use native::layout::CTX_TRAP;
 use native::plain::symbol_of;
 use native::stops::AT_OPERATION;
@@ -39,8 +37,12 @@ use native::stops::SHARED;
 use native::stops::Stops;
 use native::stops::TASK;
 use native::stops::TASKS;
+use native::stops::TOP;
 use native::stops::UNTIL;
 use native::stops::WORDS;
+use native::system::count_for_main;
+use native::system::words_for_c;
+use native::system::zeros_for_c;
 
 /// The bytes of the stack that the program starts on.
 const STACK: int = 67108864;
@@ -198,7 +200,7 @@ impl Watch {
         // No stack has this number.
         store64(self.shares + TASK, -1);
         store64(self.shares + PILE, self.pile(0).at);
-        store64(self.shares + COUNT, argv.len());
+        store64(self.shares + COUNT, count_for_main(argv.len()));
         store64(self.shares + WORDS, words_for_c(argv));
         store64(self.shares + BREAKS, self.breaks);
         return self.go(stack_of(STACK)?);
@@ -221,7 +223,8 @@ impl Watch {
                 default => FLOOR,
             };
             store64(self.shares + UNTIL, until);
-            let _ = call_at(code, self.shares, top);
+            store64(self.shares + TOP, top);
+            let _ = call_at(code, self.shares, self.shares);
             top = 0;
             if load64(self.shares + ENDED) == 1 {
                 return Result::Ok(

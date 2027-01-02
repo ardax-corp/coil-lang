@@ -59,6 +59,8 @@ class Target {
     /// The folder with the compiler's modules that are files, `--prelude`. Without one
     /// (`""`) a program cannot use them.
     pub prelude: string,
+    /// Whether calls with known arguments are computed (`compiler::fold`).
+    pub folds: bool,
 }
 
 /// So many end in a few seconds.
@@ -82,6 +84,7 @@ fn this_target() -> Target {
         false,
         false,
         "",
+        false,
     );
 }
 
@@ -162,6 +165,7 @@ impl Target {
         self.may.take(words);
         for w in words {
             self.ends = self.ends || w == "--coverage";
+            self.folds = self.folds || w == "--opt";
         }
         for i in 0..words.len() - 1 {
             if words[i] == "--define" {
@@ -170,6 +174,8 @@ impl Target {
                 self.prelude = words[i + 1];
             } else if words[i] == "--strip-symbols" {
                 self.marks = words[i + 1] == "none";
+            } else if words[i] == "--fold-calls" {
+                self.folds = self.folds && words[i + 1] != "off";
             } else if words[i] == "--comptime-steps" {
                 self.steps = parse_int(words[i + 1]).unwrap_or(STEPS);
             } else if words[i] == "--comptime-mem" {

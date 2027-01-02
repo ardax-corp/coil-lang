@@ -1,6 +1,8 @@
 // @flags --allow-read --allow-write
 use collections::map::HashMap;
 use collections::sort;
+use compiler::outside::real_path;
+use io::IoError;
 use io::fs::create_dir_all;
 use io::fs::remove_dir_all;
 use io::file::write_bytes;
@@ -15,19 +17,20 @@ use string::{format, to_bytes};
 use tests::assert;
 
 /// A project of its own with the files that a program has.
-fn project(string folder) -> Project {
+fn project(string folder) -> Result<Project, IoError> {
     for name in ["src", "tests", ".deps/other"] {
         let _ = create_dir_all(folder + "/" + name);
     }
     for name in ["src/b.coil", "src/a.coil", "tests/a.coil", ".deps/other/c.coil"] {
         let _ = write_bytes(folder + "/" + name, to_bytes("\n"));
     }
-    return Project::at(folder);
+    // macOS has a link at `/tmp`, and Windows puts a drive before it.
+    return Result::Ok(Project::at(real_path(folder)?));
 }
 
 test("the lines of two programs are those of one project") {
     let folder = "/tmp/coil-coverage-test";
-    let c = Coverage::new(project(folder));
+    let c = Coverage::new(project(folder)?);
     let first = new Ran(
         [folder + "/src/b.coil", folder + "/.deps/other/c.coil", folder + "/src/a.coil"],
         [new Hit(0, 3, 0), new Hit(0, 2, 0), new Hit(1, 9, 0), new Hit(2, 1, 0)],

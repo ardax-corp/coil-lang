@@ -324,6 +324,13 @@ constants may do nothing. `compiler::escape` checks `#[fresh]` and `#[noescape]`
 type compare (`key_index::eq_mode`) and whether a value is one word, is a number here once the type is known.
 The methods of `Option` and `Result` are Coil in `compiler::builtin`, as in the Rust compiler's prelude.
 
+With `--opt`, and without `--fold-calls off`, `compiler::fold` computes each call whose arguments are known, of a
+function without effects, and puts the result in its place. The program is optimized after that, so what follows from
+it goes too. `compiler::run` computes it, in a million steps at most for one call and twenty million for a program; a
+call that takes more stays, and a note (E0138) says that `comptime` would compute it. A call also stays if it panics,
+gives an object other than a string, runs a `drop`, or hashes a string, as a hash is another one in each run. Where
+lines are counted (`--coverage`) no call is computed.
+
 A construct the checker does not know refuses its function (`Checker.refuse`),
 and errors found in a refused function are dropped: they may come from what it
 did not understand.

@@ -1,0 +1,54 @@
+// What a process does that `coil test` or `coil mutate` started (`native::children`), where it
+// is no copy of the one that did: the arguments behind `--at-work` say it.
+use conv::parse_int;
+use native::carried::read_program;
+use native::counts::Counters;
+use native::jit::open_libraries;
+use native::mutate::Changed;
+use native::mutate::work_on;
+use native::suite::AT_WORK;
+use native::suite::Suite;
+
+/// Takes what such a process does out of the arguments `argv` of the command. Without a job
+/// it is none.
+fn job_in(Vec<string> argv) -> Vec<string> {
+    let job: Vec<string> = [];
+    if argv.len() == 0 || argv[0] != "test" && argv[0] != "mutate" {
+        return job;
+    }
+    let i = 0;
+    while i < argv.len() && argv[i] != AT_WORK {
+        i += 1;
+    }
+    while i < argv.len() {
+        job.push(argv.remove(i).unwrap_or(""));
+    }
+    if job.len() > 0 {
+        let _ = job.remove(0);
+    }
+    return job;
+}
+
+/// Runs one test, as `Suite::case` asks for it, and gives its status.
+fn run_case(Vec<string> job) -> Result<int, string> {
+    let program = read_program(job[1])?;
+    if job[4] != "" {
+        program.count_in(Counters::named(job[4], parse_int(job[5]).unwrap_or(0))?)?;
+    }
+    let n = parse_int(job[2]).unwrap_or(-1);
+    if n >= 0 {
+        program.choose(n)?;
+    }
+    return Result::Ok(1 - (program.run([job[3]])? as int));
+}
+
+/// Compiles and runs a file, or tries a change.
+fn do_job(Suite suite, Vec<string> job) -> Result<int, string> {
+    suite.take(job)?;
+    open_libraries(suite.libraries)?;
+    suite.make.prepare()?;
+    if job[0] == "file" {
+        return Result::Ok(suite.work_on(job[1], job[2]));
+    }
+    return Result::Ok(work_on(suite, Changed::read(job[1] + ".change"), job[1]));
+}

@@ -1,20 +1,31 @@
 # The compiler written in Coil (`self-hosted/`), without a Rust compiler: the
 # `edge` toolkit makes it, it makes itself, and the result runs the tests of
 # its packages and the corpus. What it made can be downloaded from the run.
+# It also makes itself for ARM Linux, Windows and macOS, where the same tests
+# run. macOS only with the label `ci:macos` or when this is started by hand
+# with `macos`, as in ci-extended.yml.
 name: Self-hosted
 
 on:
   pull_request:
     branches: ['feature/**']
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - 'self-hosted/**'
       - 'compiler/src/prelude/**'
       - 'tests/**'
       - '.github/workflows/self-hosted.yml'
   workflow_dispatch:
+    inputs:
+      macos:
+        description: "Test on macOS too"
+        type: boolean
+        default: false
 
+# Another label than `ci:macos` starts a run of its own group, which skips
+# everything and leaves the one that is running alone.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'ci:macos') && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -23,6 +34,7 @@ permissions:
 jobs:
   bootstrap:
     name: self-hosted bootstrap
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:macos'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -54,3 +66,63 @@ jobs:
           name: coil-self-hosted-x86_64-linux
       - run: mkdir -p target && tar -C target -xzf self-hosted.tar.gz
       - run: self-hosted/check.py ${{ matrix.what }}
+
+  across:
+    name: self-hosted for other machines
+    needs: bootstrap
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: coil-self-hosted-x86_64-linux
+      - run: mkdir -p target && tar -C target -xzf self-hosted.tar.gz
+      - name: Make it for each
+        run: |
+          for target in aarch64-unknown-linux-gnu x86_64-pc-windows-gnu aarch64-apple-darwin x86_64-apple-darwin; do
+            self-hosted/across.py make "$target"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coil-self-hosted-across
+          path: target/across
+          retention-days: 7
+
+  elsewhere:
+    name: self-hosted tests (${{ matrix.target }})
+    needs: across
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - { target: x86_64-pc-windows-gnu, runner: windows-latest }
+    steps: &elsewhere
+      # The sources as they are, also on Windows.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: coil-self-hosted-across
+          path: target/across
+      - run: python3 self-hosted/across.py link ${{ matrix.target }}
+      - run: python3 self-hosted/check.py corpus
+      - run: python3 self-hosted/check.py packages
+        if: ${{ !cancelled() }}
+
+  macos:
+    name: self-hosted tests (${{ matrix.target }})
+    if: inputs.macos || contains(github.event.pull_request.labels.*.name, 'ci:macos')
+    needs: across
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel }
+    steps: *elsewhere

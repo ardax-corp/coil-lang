@@ -1,22 +1,133 @@
 // The files that this process reads and writes by their numbers: what an editor says, and
 // what a program that runs here prints.
-use mem::raw::{load8, store8};
-use native::jit::{text_for_c, zeros_for_c};
+use clock::wall_nanos;
+use mem::raw::{load32, load64, load8, store8};
+use native::system::{scratch, text_for_c, zeros_for_c};
+use string::format;
+use target;
 
-extern "c" {
-    fn mkstemp(int path) -> int32;
-    fn unlink(int path) -> int32;
-    fn dup(int32 file) -> int32;
-    fn dup2(int32 file, int32 to) -> int32;
-    fn pread(int32 file, int to, int n, int from) -> int;
-    fn read(int32 file, int to, int n) -> int;
-    fn write(int32 file, int from, int n) -> int;
+comptime if target::os() == "windows" {
+    use native::system::wide_for_c;
+
+    extern "c" {
+        fn GetStdHandle(int32 which) -> int;
+        fn SetStdHandle(int32 which, int handle) -> int32;
+        fn GetCurrentProcess() -> int;
+        fn DuplicateHandle(
+            int from,
+            int handle,
+            int to,
+            int out,
+            int32 access,
+            int32 inherit,
+            int32 how,
+        ) -> int32;
+        fn CreateFileW(
+            int name,
+            int32 access,
+            int32 share,
+            int rights,
+            int32 how,
+            int32 flags,
+            int like,
+        ) -> int;
+        fn ReadFile(int file, int to, int32 n, int got, int overlapped) -> int32;
+        fn WriteFile(int file, int from, int32 n, int put, int overlapped) -> int32;
+        fn _open_osfhandle(int handle, int32 how) -> int32;
+        fn _dup2(int32 file, int32 to) -> int32;
+    }
+
+    /// `_O_BINARY`.
+    const AS_IT_IS: int = 0x8000;
+
+    /// `FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_TEMPORARY`.
+    const GOES_AGAIN: int = 0x4000100;
+
+    /// What the system calls file `number` of a process.
+    fn system_file(int number) -> int {
+        return GetStdHandle(-10 - number);
+    }
+
+    fn read_some(int file, int to, int n) -> int {
+        let got = zeros_for_c(8);
+        return if ReadFile(file, to, n, got, 0) == 0 {
+            0
+        } else {
+            load32(got)
+        };
+    }
+
+    fn write_some(int file, int from, int n) -> int {
+        let put = zeros_for_c(8);
+        return if WriteFile(file, from, n, put, 0) == 0 {
+            0
+        } else {
+            load32(put)
+        };
+    }
+
+    /// Has what goes to file `number` go to a new one that is gone with this process. Gives
+    /// where to read that, which is at its beginning, and where things went before.
+    fn turned(int number) -> Result<(int, int), string> {
+        let before = zeros_for_c(8);
+        let own = GetCurrentProcess();
+        let _ = DuplicateHandle(own, system_file(number), own, before, 0, 0, 2);
+        let path = wide_for_c(format("%s/coil-debug-%i-%i", scratch(), number, wall_nanos()));
+        // Others may read, write and delete it. It is made new, then there.
+        let to = CreateFileW(path, 0x40000000, 7, 0, 2, GOES_AGAIN, 0);
+        let from = CreateFileW(path, 0x80000000, 7, 0, 3, 0, 0);
+        if to == -1 || from == -1 {
+            raise "no file in " + scratch() + " for what the program prints";
+        }
+        // For the C library, and for who asks the system.
+        let _ = _dup2(_open_osfhandle(to, AS_IT_IS), number);
+        let _ = SetStdHandle(-10 - number, to);
+        return Result::Ok((from, load64(before)));
+    }
+} else {
+    extern "c" {
+        fn mkstemp(int path) -> int32;
+        fn unlink(int path) -> int32;
+        fn open(int path, int32 how, ...) -> int32;
+        fn dup(int32 file) -> int32;
+        fn dup2(int32 file, int32 to) -> int32;
+        fn read(int32 file, int to, int n) -> int;
+        fn write(int32 file, int from, int n) -> int;
+    }
+
+    fn system_file(int number) -> int {
+        return number;
+    }
+
+    fn read_some(int file, int to, int n) -> int {
+        return read(file, to, n);
+    }
+
+    fn write_some(int file, int from, int n) -> int {
+        return write(file, from, n);
+    }
+
+    /// Has what goes to file `number` go to a new one without a name. Gives where to read
+    /// that, which is at its beginning, and where things went before.
+    fn turned(int number) -> Result<(int, int), string> {
+        let path = text_for_c(scratch() + "/coil-debug-XXXXXX");
+        let to = mkstemp(path) as int;
+        // Opened once more, it is read from a place of its own.
+        let from = open(path, 0) as int;
+        if to < 0 || from < 0 {
+            raise "no file in " + scratch() + " for what the program prints";
+        }
+        let _ = unlink(path);
+        let before = dup(number) as int;
+        let _ = dup2(to, number);
+        return Result::Ok((from, before));
+    }
 }
 
 /// So many bytes at a time.
 const PART: int = 4096;
 
-/// File `file` of this process, by its number.
+/// A file of this process, as the system calls it.
 shared class Wire {
     file: int,
     /// Where a part lies on its way.
@@ -24,7 +135,12 @@ shared class Wire {
 }
 
 impl Wire {
-    pub static fn of(int file) -> Wire {
+    /// File `number`: 0 is what it reads, and 1 and 2 what it prints.
+    pub static fn of(int number) -> Wire {
+        return Wire::at(system_file(number));
+    }
+
+    pub static fn at(int file) -> Wire {
         return new Wire(file, zeros_for_c(PART));
     }
 
@@ -33,7 +149,7 @@ impl Wire {
         let out: Vec<byte> = [];
         while out.len() < n {
             let left = n - out.len();
-            let got = read(
+            let got = read_some(
                 self.file,
                 self.room,
                 if left < PART {
@@ -61,7 +177,7 @@ impl Wire {
                 store8(self.room + n, bytes[at + n] as int);
                 n += 1;
             }
-            let put = write(self.file, self.room, n);
+            let put = write_some(self.file, self.room, n);
             if put <= 0 {
                 return false;
             }
@@ -71,40 +187,30 @@ impl Wire {
     }
 }
 
-/// What goes to file `number` of this process, 1 or 2, kept in a file without a name.
+/// What goes to file `number` of this process, 1 or 2, kept in a file.
 shared class Capture {
-    kept: int,
-    at: int,
-    room: int,
+    kept: Wire,
     /// Where it went before.
     pub before: Wire,
 }
 
 impl Capture {
     pub static fn of(int number) -> Result<Capture, string> {
-        let path = text_for_c("/tmp/coil-debug-XXXXXX");
-        let kept = mkstemp(path) as int;
-        if kept < 0 {
-            raise "no file in /tmp for what the program prints";
-        }
-        let _ = unlink(path);
-        let before = Wire::of(dup(number) as int);
-        let _ = dup2(kept, number);
-        return Result::Ok(new Capture(kept, 0, zeros_for_c(PART), before));
+        let (kept, before) = turned(number)?;
+        return Result::Ok(new Capture(Wire::at(kept), Wire::at(before)));
     }
 
     /// What was written since the last time.
     pub fn take() -> Vec<byte> {
         let out: Vec<byte> = [];
         while true {
-            let got = pread(self.kept, self.room, PART, self.at);
-            if got <= 0 {
+            let more = self.kept.read(PART);
+            if more.len() == 0 {
                 return out;
             }
-            for k in 0..got {
-                out.push(load8(self.room + k) as byte);
+            for b in more {
+                out.push(b);
             }
-            self.at += got;
         }
     }
 }
