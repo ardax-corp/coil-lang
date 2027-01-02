@@ -1144,6 +1144,9 @@ fn told_name(string name, HashMap<string, bool> there) -> string {
 
 /// The name in the source of a function made for some types (`common::source_fn_name`).
 fn source_name(string name) -> string {
+    if name.ends_with("$mono") {
+        return slice_bytes(name, 0, name.len() - 5).unwrap_or(name);
+    }
     return name.split("$mono$")[0].split("$inst$")[0];
 }
 

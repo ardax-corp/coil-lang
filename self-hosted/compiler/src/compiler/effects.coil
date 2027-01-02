@@ -894,6 +894,7 @@ impl Finder {
                 of
             },
             Kind::Panic(_) => new Cost(0, 0, -1, ""),
+            Kind::Fail(_) => new Cost(0, 0, -1, ""),
             Kind::Return(_) => new Cost(0, 0, -1, ""),
             default => unknown,
         };

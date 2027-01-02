@@ -1685,18 +1685,8 @@ impl Lower {
                 self.stop();
                 Val::Never
             },
-            Kind::Panic(x) => {
-                match self.operand(x) {
-                    Option::Some(v) => {
-                        let from = self.ssa.func.types.len();
-                        self.ssa.emit(Ty::Bool, Op::Panic { msg: v, explicit: true });
-                        self.located(at, from);
-                        self.stop();
-                    },
-                    Option::None => {},
-                }
-                Val::Never
-            },
+            Kind::Panic(x) => self.panics(at, x, true),
+            Kind::Fail(x) => self.panics(at, x, false),
             Kind::Bin(op, a, b) => self.bin(at, op, a, b),
             Kind::And(a, b) => self.logic(true, a, b),
             Kind::Or(a, b) => self.logic(false, a, b),
@@ -3584,6 +3574,18 @@ impl Lower {
             }
         }
         return v;
+    }
+
+    /// The end at expression `at` with the text `x`, which the program is `explicit` about or
+    /// not.
+    fn panics(int at, int x, bool explicit) -> Val {
+        if let Option::Some(v) = self.operand(x) {
+            let from = self.ssa.func.types.len();
+            self.ssa.emit(Ty::Bool, Op::Panic { msg: v, explicit: explicit });
+            self.located(at, from);
+            self.stop();
+        }
+        return Val::Never;
     }
 
     /// What an operation of the runtime on C functions gives, whose errors are panics.

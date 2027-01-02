@@ -888,7 +888,7 @@ impl Mono {
         let first = add(b, n, Ty::Unit, Kind::Let(t, Option::Some(x)));
         let next = add(b, n, Ty::Unit, Kind::Let(l, Option::Some(at)));
         let text = add(b, n, Ty::String, Kind::Str("index out of bounds"));
-        let out = add(b, n, Ty::Never, Kind::Panic(text));
+        let out = add(b, n, Ty::Never, Kind::Fail(text));
         let i = items_in(whole) - 1;
         while i >= 0 {
             let is = add(b, n, of, Kind::Local(l));
