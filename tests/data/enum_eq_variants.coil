@@ -47,3 +47,44 @@ test("enum fields of arrays and records compare by variant") {
     assert!(some != none);
     assert!(none == None);
 }
+
+fn picked(Vec<Kind> all, int i) -> Kind {
+    all.push(Kind::Whole);
+    return all[i];
+}
+
+class Holder {
+    pub kind: Kind,
+}
+
+test("a variant named in the comparison") {
+    let all = kinds(3);
+    for i in 0..all.len() {
+        assert!((all[i] == Kind::Whole) == (i == 0));
+        assert!((Kind::Whole == all[i]) == (i == 0));
+        assert!((all[i] != Kind::Whole) == (i != 0));
+        assert!((Kind::Whole != all[i]) == (i != 0));
+        assert!((picked(all, i) == Kind::Whole) == (i == 0));
+        let h = new Holder(all[i]);
+        let whole = if h.kind == Kind::Whole {
+            1
+        } else {
+            0
+        };
+        assert!((whole == 1) == (i == 0));
+    }
+    assert!(Kind::Whole == Kind::Whole);
+    assert!(!(Kind::Whole != Kind::Whole));
+}
+
+enum Level { Low, Mid, High }
+
+fn outer(Level l) -> bool {
+    return l == Level::Low || l != Level::Mid && Level::High == l;
+}
+
+test("an enum without fields") {
+    assert!(outer(Level::Low));
+    assert!(!outer(Level::Mid));
+    assert!(outer(Level::High));
+}
