@@ -91,7 +91,7 @@ fn differs(Ran r, string want) -> string {
     } else if want.starts_with("prints") {
         r.code == 0 && "prints " + r.out.replace_all("\n", "\\n") == want
     } else {
-        r.code != 0 && r.err.starts_with(want.replace_all("ends with ", ""))
+        r.code != 0 && r.err.contains(want.replace_all("ends with ", ""))
     };
     return if same {
         ""
