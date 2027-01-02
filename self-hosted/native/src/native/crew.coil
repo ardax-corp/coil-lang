@@ -58,7 +58,8 @@ const NODES: int = 4;
 
 /// How the code is made.
 class Orders {
-    pub spec: TargetSpec,
+    /// What the machine code is for. Without it the functions stay graphs.
+    pub spec: Option<TargetSpec>,
     /// Whether the functions get the passes of the backend.
     pub opt: bool,
     /// The threads that make it, this one with them.
@@ -101,7 +102,12 @@ fn tidied(Graph g) -> Graph {
 }
 
 /// The code of one function whose operations are at the places `rows`.
-fn made_marked(Orders how, Isolated input, Vec<Vec<int>> rows) -> Result<Marked, Error> {
+fn made_marked(
+    Orders how,
+    TargetSpec spec,
+    Isolated input,
+    Vec<Vec<int>> rows,
+) -> Result<Marked, Error> {
     if how.opt {
         for (pass, moves) in passes() {
             let (g, moved) = followed(input.graph, rows, pass, moves);
@@ -109,15 +115,15 @@ fn made_marked(Orders how, Isolated input, Vec<Vec<int>> rows) -> Result<Marked,
             rows = moved;
         }
     }
-    return marked(how.spec, input, rows);
+    return marked(spec, input, rows);
 }
 
 /// The code of one function.
-fn made(Orders how, Option<Store> store, Isolated input) -> Result<Body, Error> {
+fn made(Orders how, TargetSpec spec, Option<Store> store, Isolated input) -> Result<Body, Error> {
     let id = "";
     if let Option::Some(s) = store {
         id = key(
-            how.spec,
+            spec,
             how.debug,
             if how.opt {
                 PASSES
@@ -135,7 +141,7 @@ fn made(Orders how, Option<Store> store, Isolated input) -> Result<Body, Error> 
     if how.opt {
         input.graph = tidied(input.graph);
     }
-    let body = compile_isolated(how.spec, how.debug, input)?;
+    let body = compile_isolated(spec, how.debug, input)?;
     if let Option::Some(s) = store {
         let bytes = encode(body);
         for b in checksum(id, bytes, bytes.len()) {
@@ -161,10 +167,16 @@ enum Item {
     Body(Job),
 }
 
+/// What a function becomes: its machine code, or its graph with less to do.
+enum Coded {
+    Machine(Marked),
+    Graph(Snapshot),
+}
+
 /// The code that one item comes to, each function with its symbol, and of a body its number
 /// and what it needs.
 class Ready {
-    pub codes: Vec<(string, Marked)>,
+    pub codes: Vec<(string, Coded)>,
     pub needs: Option<(int, Needs)>,
 }
 
@@ -223,11 +235,29 @@ fn one_made(
     Option<Store> store,
     Isolated input,
     Vec<Vec<int>> rows,
-) -> Result<Marked, Error> {
-    if rows.len() > 0 {
-        return made_marked(how, input, rows);
+) -> Result<Coded, Error> {
+    if let Option::Some(spec) = how.spec {
+        return Result::Ok(
+            Coded::Machine(
+                if rows.len() > 0 {
+                    made_marked(how, spec, input, rows)?
+                } else {
+                    new Marked(made(how, spec, store, input)?, [], -1)
+                },
+            ),
+        );
     }
-    return Result::Ok(new Marked(made(how, store, input)?, [], -1));
+    return Result::Ok(
+        Coded::Graph(
+            freeze(
+                if how.opt {
+                    tidied(input.graph)
+                } else {
+                    input.graph
+                },
+            ),
+        ),
+    );
 }
 
 /// Makes the code of `work`. No thread waits for one that begins later, so some thread is
@@ -302,7 +332,7 @@ fn body_made(
     Result<int, string> before,
 ) -> Result<Ready, string> {
     let b = b?;
-    let codes: Vec<(string, Marked)> = [];
+    let codes: Vec<(string, Coded)> = [];
     for (symbol, g) in b.graphs(before?)? {
         codes.push((symbol, one_made(how, store, isolate(g), []).map_err(said)?));
     }
@@ -333,6 +363,8 @@ shared class Crew {
     how: Orders,
     store: Option<Store>,
     define: fn(string, Body) -> Result<int, Error>,
+    /// Takes the graph of the function with a symbol where nothing makes machine code.
+    pub graphs: Option<fn(string, Graph) -> Result<int, Error>>,
     /// Takes the number `define` gave, the symbol and the code of a function whose places
     /// were given.
     pub told: Option<fn(int, string, Marked) -> unit>,
@@ -363,6 +395,7 @@ impl Crew {
             how,
             store_of(how),
             define,
+            Option::None,
             Option::None,
             Option::None,
             Option::None,
@@ -513,7 +546,18 @@ impl Crew {
         return false;
     }
 
-    fn defined(string symbol, Marked code) -> Result<int, Error> {
+    fn defined(string symbol, Coded made) -> Result<int, Error> {
+        let code = match made {
+            Coded::Machine(code) => code,
+            Coded::Graph(g) => {
+                return match self.graphs {
+                    Option::Some(take) => take(symbol, g.isolated().graph),
+                    Option::None => Result::Err(
+                        Error::Unsupported("a graph with nobody to take it"),
+                    ),
+                };
+            },
+        };
         let id = self.define(symbol, code.body)?;
         if let Option::Some(tell) = self.told {
             if code.marks.len() > 0 {

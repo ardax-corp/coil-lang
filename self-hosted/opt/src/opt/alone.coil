@@ -18,6 +18,7 @@ use opt::effects::World;
 use opt::host::LEAF;
 use opt::host::PURE;
 use opt::host::host_effects;
+use opt::host::keeps_none;
 use opt::settle::is_phi;
 use opt::settle::themselves;
 use opt::shape::Stale;
@@ -513,7 +514,7 @@ impl Lone {
                 return now;
             }
         }
-        let looks = looks_only(i.op);
+        let looks = looks_only(i.op, self.world);
         for v in reads(i.op) {
             let x = self.bit[self.object[v]];
             if x != 0 && !holds(looks, v) && !holds(self.same, i.dest) {
@@ -541,7 +542,7 @@ impl Lone {
 }
 
 /// The objects `op` reads without giving them another name, or a holder.
-fn looks_only(Op op) -> Vec<int> {
+fn looks_only(Op op, World world) -> Vec<int> {
     return match op {
         Op::ArrayPush { array, value, owned: _ } => other(array, value),
         Op::StoreIndex {
@@ -582,6 +583,21 @@ fn looks_only(Op op) -> Vec<int> {
         } else {
             [array]
         },
+        Op::Call {
+            hi: _,
+            more: _,
+            target,
+            args,
+        } => {
+            let out: Vec<int> = [];
+            for k in 0..args.len() {
+                // It has one name more where it is given twice.
+                if !world.is_kept(target, k) && once(args, args[k]) {
+                    out.push(args[k]);
+                }
+            }
+            out
+        },
         Op::HostInvoke {
             hi: _,
             id,
@@ -589,7 +605,7 @@ fn looks_only(Op op) -> Vec<int> {
             args,
         } => if host_effects(id) & PURE != 0 {
             args
-        } else if host_effects(id) & LEAF != 0 && args.len() > 0 {
+        } else if (host_effects(id) & LEAF != 0 || keeps_none(id)) && args.len() > 0 {
             // It may put the others in the first.
             let first = args[0];
             args.remove(0);
@@ -657,6 +673,16 @@ fn looks_only(Op op) -> Vec<int> {
     };
 }
 
+fn once(Vec<int> list, int x) -> bool {
+    let n = 0;
+    for v in list {
+        if v == x {
+            n += 1;
+        }
+    }
+    return n == 1;
+}
+
 fn other(int x, int value) -> Vec<int> {
     if x == value {
         return Vec::new();
@@ -684,7 +710,7 @@ fn may_share(Op op, World world) -> bool {
             id,
             layout: _,
             args: _,
-        } => host_effects(id) & (LEAF | PURE) == 0,
+        } => host_effects(id) & (LEAF | PURE) == 0 && !(world.quiet && keeps_none(id)),
         // A copy shares what is in it.
         Op::Cow { src: _, unique: _, field } => field.is_none(),
         Op::CowPin { src: _ } => true,

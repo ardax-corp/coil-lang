@@ -16,11 +16,15 @@ use opt::effects::World;
 use opt::inline::Callees;
 use opt::homes::quiet_homes;
 use opt::inline::inline;
+use opt::joins::joined;
+use opt::late::made_late;
+use opt::keeps::find_keeps;
 use opt::known::by_label;
 use opt::known::called_by_name;
 use opt::known::made_of;
 use opt::lanes::in_lanes;
 use opt::loops::out_of_loops;
+use opt::merge::merged_homes;
 use opt::picks::with_picks;
 use opt::passing::passing;
 use opt::regions::in_regions;
@@ -33,6 +37,7 @@ use opt::streams::made_streams;
 use opt::streams::stream_of;
 use opt::thread::thread;
 use opt::values::simplify;
+use opt::walks::walks;
 use opt::words::Twins;
 use text::Searchable;
 
@@ -131,6 +136,7 @@ fn names(Func f) -> Vec<int> {
 /// With `whole`, for a program, it may get new functions.
 fn alone_and_inlined(Section s, bool whole) -> World {
     let world = World::of(s);
+    find_keeps(s, world);
     let callees = Callees::of_section(s);
     let at = by_label(s);
     let streams = made_streams(s);
@@ -155,7 +161,7 @@ fn alone_and_inlined(Section s, bool whole) -> World {
         settled(f, world);
         if let Option::Some(label) = s.bodies[k].entry {
             // A call that is the same each time leaves its loop while it is one.
-            if f.sets.pure_calls.len() > 0 && out_of_loops(f, world) {
+            if world.asks(f) && out_of_loops(f, world) {
                 settle(f, themselves(f));
                 settled(f, world);
             }
@@ -176,16 +182,22 @@ fn alone_and_inlined(Section s, bool whole) -> World {
                     break;
                 }
             }
-            if whole && twins.switched(f, world, HashMap::new(), polish) {
+            if whole && twins.switched(f, world, HashMap::new(), Vec::new(), polish) {
                 settle(f, themselves(f));
                 settled(f, world);
             }
+            let to = themselves(f);
+            if walks(f, label, world, to) {
+                settle(f, to);
+                settled(f, world);
+            }
             let _ = on_its_own(f, world);
+            world.learn(label, f);
             callees.offer(label, k, f);
             if whole {
                 twins.plan(label, f, world);
                 // Its calls of itself.
-                if twins.switched(f, world, HashMap::new(), polish) {
+                if twins.switched(f, world, HashMap::new(), Vec::new(), polish) {
                     let _ = polish(f);
                 }
             }
@@ -204,8 +216,9 @@ fn on_its_own(Func f, World world) -> bool {
     let less = owners(f, world);
     // The words of one may say which case another is.
     for _ in 0..MOST_ROUNDS {
-        let cut = cuts_in_place(f);
-        if !apart(f, world) && !cut {
+        let cut = cuts_in_place(f) || made_late(f, world);
+        let apart_now = apart(f, world);
+        if !joined(f, world) && !apart_now && !cut {
             break;
         }
         settle(f, themselves(f));
@@ -255,7 +268,8 @@ fn loops(Func f, World world) {
     if by_inverses(f) {
         settle(f, themselves(f));
     }
-    if quiet_homes(f, world) {
+    let merged = merged_homes(f, world);
+    if quiet_homes(f, world) || merged {
         settle(f, themselves(f));
     }
     let n = 0;

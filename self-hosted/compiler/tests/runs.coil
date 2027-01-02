@@ -5,8 +5,8 @@ use string::from_bytes;
 use compiler::program::Program;
 use compiler::compile::compile;
 use compiler::compile::compile_for;
-use compiler::compile::compile_with;
 use compiler::lower::RUNTIME;
+use compiler::target::machine_of;
 use compiler::target::this_target;
 use mir::func::Block;
 use mir::func::Func;
@@ -385,7 +385,11 @@ fn module(string path) -> Option<string> {
 }
 
 fn result(string source, string name, Vec<int> args, Heap heap) -> int {
-    let program = compile_with(source, module);
+    let program = compile_for(
+        source,
+        module,
+        machine_of(["--prelude", "../../compiler/src/prelude"], source),
+    );
     for found in program.found {
         for d in found.diagnostics {
             if d.severity == Severity::Error {

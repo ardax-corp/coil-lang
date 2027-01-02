@@ -58,9 +58,14 @@ class Moves {
 
 /// How a function for `machine` gets `args`, of which those from `named` on are for its
 /// `...`, and gives `ret`. `named` is -1 for one without `...`.
-fn moves_of(Machine machine, Vec<CValue> args, int named, Option<CValue> ret) -> Moves {
+fn moves_of(
+    Machine machine,
+    Vec<CValue> args,
+    int named,
+    Option<CValue> ret,
+) -> Result<Moves, string> {
     let p = new Passing(
-        machine.spec.abi,
+        (machine.native()?).abi,
         0,
         0,
         0,

@@ -1,7 +1,9 @@
 // @flags --allow-read --allow-write --allow-env
 // What is said of declarations: imports, constants, attributes, traits, classes, enums
 // and types that grow with each call.
-use compiler::compile::{compile, compile_with};
+use compiler::compile::compile;
+use compiler::compile::compile_for;
+use compiler::target::machine_of;
 use syntax::diagnostic::Severity;
 use tests::assert;
 use text::Joined;
@@ -9,13 +11,14 @@ use text::Joined;
 /// `CODE message` of each error of `source`, whose module `other` is `other`.
 fn errors_with(string source, string other) -> string {
     let out: Vec<string> = [];
-    let program = compile_with(
+    let program = compile_for(
         source,
         fn (string path) use (other) => if path == "other" && other != "" {
             Option::Some(other)
         } else {
             Option::None
         },
+        machine_of(["--prelude", "../../compiler/src/prelude"], source),
     );
     for d in program.found[0].diagnostics {
         if d.severity == Severity::Error {

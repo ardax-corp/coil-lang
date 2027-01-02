@@ -34,3 +34,16 @@ fn host_effects(int id) -> int {
     }
     return 0;
 }
+
+/// Whether function `id` names none of the objects it gets once it is done, but
+/// for those it may have put in its first. What it takes out of that one may run
+/// code of the program when it is let go.
+fn keeps_none(int id) -> bool {
+    // clear, pop, insert and remove of a vector.
+    return id >= 114 && id <= 117 ||
+           // vec_drain and vec_rotate_in
+           id == 212 ||
+           id == 213 ||
+           // What a map does, from map_find to map_put.
+           id >= 218 && id <= 227;
+}

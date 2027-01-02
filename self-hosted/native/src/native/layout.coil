@@ -32,6 +32,12 @@ const CTX_ALLOC_COUNTS: int = 264;
 
 const CTX_ALLOC_BUMPS: int = 272;
 
+/// The record of the first function that goes on after a wait (`native::waits`), the word it
+/// waited for.
+const CTX_RESUME: int = 352;
+
+const CTX_RESUME_WORD: int = 360;
+
 const CTX_GEN_HOMES: int = 384;
 
 const CTX_GEN_MASK: int = 392;

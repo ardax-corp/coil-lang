@@ -161,6 +161,9 @@ comptime if target::os() == "windows" {
     /// gone.
     static let GROUP: int = 0;
 
+    /// A module of WebAssembly is not run here yet.
+    fn become(Vec<string> line) {}
+
     /// What the system says of one that ended by itself on a fault.
     fn fault_of(int signal) -> string {
         return "exception " + hex(signal);
@@ -328,6 +331,7 @@ comptime if target::os() == "windows" {
         fn dup2(int32 file, int32 to) -> int32;
         fn close(int32 file) -> int32;
         fn malloc(int n) -> int;
+        fn execvp(int name, int line) -> int32;
     }
 
     const RIGHTS: int = 0x180;
@@ -378,6 +382,17 @@ comptime if target::os() == "windows" {
             exit(work.here());
         }
         return Result::Ok(id);
+    }
+
+    /// Has this process run the program `line[0]` with the arguments after it. Comes back only
+    /// when that cannot be.
+    fn become(Vec<string> line) {
+        let words = malloc(8 * line.len() + 8);
+        for i in 0..line.len() {
+            store64(words + 8 * i, text_for_c(line[i]));
+        }
+        store64(words + 8 * line.len(), 0);
+        let _ = execvp(load64(words), words);
     }
 
     /// Waits for the copy `id`, or for any with -1.

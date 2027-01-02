@@ -1,6 +1,6 @@
 // Runs the tests of files in `compiler::run`.
 //
-// walk [--why] [--root DIR]... FILE...: says of each test that does not pass why, and
+// walk [--why] [--prelude DIR] [--root DIR]... FILE...: says of each test that does not pass why, and
 // how many did; `--why` of each that is not compiled as well. A test that needs something from outside the program is counted alone.
 use compiler::compile::compile_for;
 use compiler::target::machine_of;
@@ -14,11 +14,15 @@ fn main() {
     let argv = args().unwrap_or(Vec::new());
     let roots: Vec<string> = [];
     let files: Vec<string> = [];
+    let prelude = "";
     let why_not = false;
     let i = 1;
     while i < argv.len() {
         if argv[i] == "--root" {
             roots.push(argv[i + 1]);
+            i += 2;
+        } else if argv[i] == "--prelude" {
+            prelude = argv[i + 1];
             i += 2;
         } else if argv[i] == "--why" {
             why_not = true;
@@ -37,7 +41,10 @@ fn main() {
         let program = compile_for(
             source,
             fn (string path) use (roots) => find(roots, path),
-            machine_of(["-A", "--allow-libc", "--allow-memory", "--file-flags"], source),
+            machine_of(
+                ["-A", "--allow-libc", "--allow-memory", "--file-flags", "--prelude", prelude],
+                source,
+            ),
         );
         if program.functions.len() == 0 {
             println(program.errors(file));

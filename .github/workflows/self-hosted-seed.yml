@@ -1,12 +1,19 @@
-# The compiler that clean builds of `self-hosted/` begin with: the tag
-# `bootstrap-vN` on a commit of `feature/self-hosted` makes it there, runs all
-# its tests, and releases it under that tag with a statement of where it was
-# made (`gh attestation verify`).
+# The compiler that clean builds of `self-hosted/` begin with. A pull request
+# that writes a new name, `bootstrap-vN`, in `self-hosted/seed.txt` has it made
+# when it is merged: this makes the compiler from that commit, runs all its
+# tests, and releases it under that name, as a tag too, with a statement of
+# where it was made (`gh attestation verify`).
 name: Self-hosted seed
 
 on:
   push:
-    tags: ['bootstrap-v*']
+    branches: [feature/self-hosted, main]
+    paths: ['self-hosted/seed.txt']
+
+# One after the other, and none is stopped.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -22,13 +29,17 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: The commit is one of the branch
-        run: git merge-base --is-ancestor HEAD origin/feature/self-hosted || git merge-base --is-ancestor HEAD origin/main
+      - name: The name is a new one
+        run: |
+          name=$(cat self-hosted/seed.txt)
+          [[ "$name" =~ ^bootstrap-v[1-9][0-9]*$ ]]
+          if git ls-remote --exit-code --tags origin "refs/tags/$name"; then
+            echo "::error::there is a $name already"; exit 1
+          fi
+          echo "NAME=$name" >> "$GITHUB_ENV"
       - run: self-hosted/bootstrap.py --fresh --check
       - run: self-hosted/check.py
-      - run: self-hosted/pack_seed.py seed | tee seed.txt
+      - run: self-hosted/pack_seed.py seed | tee packed.txt
       - name: It makes the same compiler
         run: |
           mkdir try && tar -C try -xJf seed/*.tar.xz
@@ -43,8 +54,8 @@ jobs:
         run: |
           {
             echo "The compiler written in Coil, made by itself, for clean builds of \`self-hosted/\` without a Rust compiler. It is not a release of Coil."
-            echo; echo '```'; tail -1 seed.txt; echo '```'
+            echo; echo '```'; tail -1 packed.txt; echo '```'
             echo; echo '```json'; cat try/*/seed.json; echo '```'
           } > notes.md
-          gh release create "$GITHUB_REF_NAME" seed/*.tar.xz --verify-tag --prerelease --latest=false \
-            --title "Self-hosted seed ${GITHUB_REF_NAME#bootstrap-}" --notes-file notes.md
+          gh release create "$NAME" seed/*.tar.xz --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Self-hosted seed ${NAME#bootstrap-}" --notes-file notes.md

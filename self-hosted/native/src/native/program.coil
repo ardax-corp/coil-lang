@@ -19,6 +19,7 @@ use native::calls::Outside;
 use native::calls::put_exports;
 use native::calls::put_ffi_tables;
 use native::code::said;
+use native::constants::Constants;
 use native::crew::Crew;
 use native::crew::Orders;
 use native::crew::tidied;
@@ -47,8 +48,12 @@ use native::stops::Stops;
 use native::stops::put_stops;
 use native::tables::entry_symbol;
 use native::tables::facts_of;
+use native::tables::done;
 use native::tables::put_tables;
 use native::views::viewed;
+use native::wasm::own_data;
+use native::wasm::own_graph;
+use native::wasm::shims;
 use native::whole::Needs;
 use native::whole::Program;
 use native::whole::Whole;
@@ -107,6 +112,15 @@ fn program_object(
     string -> Kept keep,
 ) -> Result<Vec<byte>, string> {
     let m = Module::object(machine)?;
+    if machine.is_wasm() {
+        let names: Vec<string> = [];
+        for b in runtime.bodies {
+            names.push(b.name);
+        }
+        for (of, name) in shims(names) {
+            m.rename(of, name);
+        }
+    }
     put_program(how, m, l, runtime, keep, Option::None, Option::None)?;
     return m.finish();
 }
@@ -121,7 +135,7 @@ fn program_debugged(
     string home,
     string kept,
 ) -> Result<Vec<byte>, string> {
-    let cpu = match machine.spec.linux_abi() {
+    let cpu = match (machine.native()?).linux_abi() {
         Option::Some(cpu) => cpu,
         Option::None => {
             raise "no debug information for " + machine.facts.os + " yet";
@@ -229,10 +243,12 @@ fn put_program(
     };
     let program = Program::of(l, facts, outside, kit);
     let needs = Gathered::new(outside);
+    let taken = Option::Some(fn (string symbol, Graph g) use (m) => m.graph(symbol, g));
     let crew = Crew::new(
         how,
         fn (string symbol, Code code) use (m) => m.define_compiled(symbol, code),
     );
+    crew.graphs = taken;
     crew.program = Option::Some(program);
     crew.asked = Option::Some(
         fn (int index, Needs of) use (needs) {
@@ -246,6 +262,7 @@ fn put_program(
             },
         );
     }
+    let constants = Constants::of(l.section.bodies, world);
     let w = Whole::seen(program);
     let around = w.around;
     for i in 0..l.section.bodies.len() {
@@ -256,7 +273,7 @@ fn put_program(
         }
         let f = l.section.bodies[i].func;
         if let Option::Some(known) = world {
-            f = viewed(f, known);
+            f = viewed(constants.without(f), known);
         }
         if debug.is_some() || stops.is_some() {
             put_told(crew, w, i, f, debug, stops, how.opt, needs)?;
@@ -266,6 +283,7 @@ fn put_program(
     }
     crew.finish()?;
     needs.put(m)?;
+    constants.put(m)?;
     facts.sites = needs.sites;
     put_hooks(
         m,
@@ -299,7 +317,7 @@ fn put_program(
             parts.want(symbol_of(name));
         }
     }
-    if l.exports.len() > 0 {
+    if l.exports.len() > 0 && !m.machine.is_wasm() {
         parts.want("coil_native_export");
     }
     if facts.threads {
@@ -334,6 +352,7 @@ fn put_program(
             return Result::Ok(0);
         },
     );
+    crew.graphs = taken;
     // What the functions of one round name are those of the next.
     while parts.wanted.len() > 0 {
         let round = parts.wanted;
@@ -348,9 +367,24 @@ fn put_program(
                         crew.add(symbol, b.name, plain_graph(b.func, false, around)?)?;
                     },
                 }
+            } else if m.machine.is_wasm() {
+                if let Option::Some(g) = own_graph(symbol)? {
+                    crew.add(symbol, symbol, g)?;
+                } else if let Option::Some(bytes) = own_data(symbol) {
+                    done(symbol, m.data(symbol, bytes, 8, false))?;
+                }
             }
         }
         crew.finish()?;
+        if m.machine.is_wasm() {
+            // The functions are in the module, and name these.
+            while let Result::Ok(sites) = m.symbol_sites(id) {
+                for (_, to) in sites {
+                    parts.want(to);
+                }
+                id += 1;
+            }
+        }
         for symbol in round {
             if let Option::Some(code) = found.codes.get(symbol) {
                 for r in code.relocations {

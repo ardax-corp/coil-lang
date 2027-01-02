@@ -15,7 +15,7 @@ fn taken(string source) -> Program {
     return compile_for(
         source,
         fn (string path) => Option::None,
-        machine_of(["-A", "--allow-libc"], source),
+        machine_of(["-A", "--allow-libc", "--prelude", "../../compiler/src/prelude"], source),
     );
 }
 

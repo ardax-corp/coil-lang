@@ -11,7 +11,7 @@ makes `DIR/coil-seed-x86_64-linux.tar.xz` and prints its SHA-256. In it are
 - `prelude`, the text of the runtime that belongs to it;
 - `seed.json`: the commit, what the compiler was made with, and how.
 
-`self-hosted-seed.yml` does this for a tag `bootstrap-v*` and releases it.
+`self-hosted-seed.yml` does this for a new name in `seed.txt` and releases it.
 Needs xz and the static C library (in libc6-dev on Ubuntu).
 """
 
