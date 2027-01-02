@@ -62,6 +62,30 @@ test("one way of a test is not seldom") {
     assert!(verify_graph(cold_last(g)).is_ok());
 }
 
+test("what every way comes to is not seldom") {
+    // Block 2 asks the runtime and comes back to the test; 3 is the way on, which asks it
+    // as well.
+    let w = Width::I64;
+    let start = Block::new([w]);
+    start.exit = Exit::Jump(new Edge(1, [0]));
+    let test = Block::new([w]);
+    test.nodes.push(Node::Const(w, 5));
+    test.nodes.push(Node::Apply(Binary::LtS, 0, 1));
+    test.exit = Exit::Branch(2, new Edge(3, [0]), new Edge(2, [0]));
+    let more = Block::new([w]);
+    more.nodes.push(Node::Direct("coil_rt::fast_index", [0], w));
+    more.exit = Exit::Jump(new Edge(1, [1]));
+    let on = Block::new([w]);
+    on.nodes.push(Node::Direct("coil_rt::fast_index", [0], w));
+    on.exit = Exit::Jump(new Edge(4, [1]));
+    let end = Block::new([w]);
+    end.exit = Exit::Return(0);
+    let g = new Graph([start, test, more, on, end], w);
+    assert!(seldom(g)[2]);
+    assert!(!seldom(g)[3]);
+    assert!(!seldom(g)[4]);
+}
+
 test("a way that knows the answer goes past the test") {
     // Block 1 tests the word that block 0 made of its own test.
     let w = Width::I64;

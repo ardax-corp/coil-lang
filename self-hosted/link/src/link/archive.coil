@@ -4,7 +4,7 @@ use link::bytes::Bytes;
 use link::bytes::Far;
 use link::exports::Export;
 use link::locals::Locals;
-use link::memory::Memory;
+use compiler::memory::Memory;
 
 /// Major 11, minor 2.
 const VERSION: int = 720898;

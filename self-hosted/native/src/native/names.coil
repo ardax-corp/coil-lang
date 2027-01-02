@@ -111,6 +111,9 @@ const BYTES: int = 1;
 
 const ALL_BYTES: int = 2;
 
+/// The `layout` of them for an array of floats, of 64 bits or of 32.
+const FLOAT_ITEMS: int = 3;
+
 const VIEW_STORE: int = 100002;
 
 /// What `native::constants` puts in place of an array of known numbers: where its words are,
@@ -163,8 +166,8 @@ static let DIRECT: Vec<(string, string, int)> = [
     ("map_table", "coil_rt::map_table", WITH_CTX),
     ("map_find", "coil_rt::fast_map_find", WITH_CTX),
     ("map_upsert", "coil_rt::map_upsert", WITH_CTX),
-    ("map_probe", "coil_rt::map_probe", BARE),
-    ("map_add", "coil_rt::map_add", BARE),
+    ("map_probe", "coil_rt::fast_map_probe", BARE),
+    ("map_add", "coil_rt::fast_map_more", BARE),
     ("map_live", "coil_rt::map_live", BARE),
     ("map_len", "coil_rt::map_len", BARE),
     ("map_remove", "coil_rt::map_remove", BARE),

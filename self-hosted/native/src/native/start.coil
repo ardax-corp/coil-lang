@@ -1,6 +1,9 @@
 // The code that starts a program and what is not made from MIR: `main`, the functions
 // that run the program or one of its tests, and the few functions that the runtime calls.
 // `tables.coil` has their data, `stubs.coil` what is machine code.
+use native::copies::keep_stack;
+use native::copies::leave_stack;
+use native::copies::put_copies;
 use native::counters::put_counters;
 use native::out::Module;
 use armature::graph::Graph;
@@ -91,6 +94,9 @@ fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
     if l.probes.len() > 0 {
         put_counters(m)?;
     }
+    if facts.copies {
+        put_copies(m)?;
+    }
     let cases = l.cases.len() > 0;
     let threads = facts.threads;
     if wasm {
@@ -124,7 +130,7 @@ fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
         put(m, APART, apart_graph(threads, cases)?)?;
         return put(m, "main", starting_graph()?);
     }
-    return put(m, "main", main_graph(threads, cases)?);
+    return put(m, "main", main_graph(threads, cases, facts.copies)?);
 }
 
 /// The address of the code that runs the program, or the test that was chosen.
@@ -210,10 +216,10 @@ fn start_graph(Linked l, Option<int> last) -> Result<Graph, string> {
 
 /// `main(argc, argv)`: sets the runtime up, runs the program on a deep stack where there
 /// is one, tells of its panic and frees what is left. Gives 1 after a panic.
-fn main_graph(bool threads, bool cases) -> Result<Graph, string> {
+fn main_graph(bool threads, bool cases, bool copies) -> Result<Graph, string> {
     let c = Code::new([Width::I32, Width::I64]);
     let argc = c.push(Node::Convert(Conversion::SignExtend, 0));
-    let failed = put_main(c, argc, 1, Option::None, threads, cases);
+    let failed = put_main(c, argc, 1, Option::None, threads, cases, copies);
     c.ret(status(c, failed));
     return c.finish(Width::I32);
 }
@@ -266,6 +272,7 @@ fn apart_graph(bool threads, bool cases) -> Result<Graph, string> {
         Option::Some(c.load(0, 16)),
         threads,
         cases,
+        false,
     );
     c.store(0, 24, failed);
     c.ret(c.int(0));
@@ -274,7 +281,15 @@ fn apart_graph(bool threads, bool cases) -> Result<Graph, string> {
 
 /// The program itself with `argc` arguments at `argv`, and whether it failed. `room` is what it
 /// may use of the stack at hand, if it is not to have one of its own.
-fn put_main(Code c, int argc, int argv, Option<int> room, bool threads, bool cases) -> int {
+fn put_main(
+    Code c,
+    int argc,
+    int argv,
+    Option<int> room,
+    bool threads,
+    bool cases,
+    bool copies,
+) -> int {
     let ctx = c.push(Node::Address("coil_rt_ctx"));
     let end = c.label();
     let result = c.push(Node::StackSlot(8));
@@ -306,7 +321,13 @@ fn put_main(Code c, int argc, int argv, Option<int> room, bool threads, bool cas
         c.at(deep);
         c.store(ctx, CTX_STACK_LIMIT, c.with(Binary::Add, base, STACK_ROOM));
         let top = c.with(Binary::Add, base, DEEP_STACK);
+        if copies {
+            keep_stack(c, record);
+        }
         let _ = c.call("coil_rt_fiber_start", [record, top, code, ctx, c.int(0)]);
+        if copies {
+            leave_stack(c);
+        }
         c.jump(ran, Vec::new());
     }
     c.at(own);

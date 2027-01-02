@@ -36,6 +36,15 @@ fn scalar_of(Option<Known> v) -> Option<Known> {
     };
 }
 
+/// The value of the constant that the name with number `id` stands for.
+fn named(int id, HashMap<int, Known> known, Vec<int> local_of) -> Option<Known> {
+    return if id < local_of.len() {
+        known.get(local_of[id])
+    } else {
+        Option::None
+    };
+}
+
 /// The value of `e`, if it is made of literals and constants. `known` has the
 /// constants' values by local, `local_of` the locals names stand for.
 /// Arithmetic is not followed.
@@ -43,8 +52,8 @@ fn eval(Expr e, HashMap<int, Known> known, Vec<int> local_of) -> Option<Known> {
     return match peel(e).kind {
         ExprKind::Bool(v) => Option::Some(Known::Bool(v)),
         ExprKind::Int(v) => Option::Some(Known::Int(v)),
-        ExprKind::Name(_) => scalar_of(known.get(local_of[peel(e).id])),
-        ExprKind::Path(_) => scalar_of(known.get(local_of[peel(e).id])),
+        ExprKind::Name(_) => scalar_of(named(peel(e).id, known, local_of)),
+        ExprKind::Path(_) => scalar_of(named(peel(e).id, known, local_of)),
         ExprKind::Unary(op, x) => if op == UnaryOp::Not {
             match eval(x, known, local_of) {
                 Option::Some(v) => match v {
@@ -104,10 +113,15 @@ fn both(BinaryOp op, Known a, Known b) -> Option<Known> {
 }
 
 /// The value of the initializer `e`; none when it is computed when the program
-/// starts, or cannot be. `types` are those of the expressions.
+/// starts, or cannot be. `types` are those of the expressions; a part without one is no
+/// `byte` and no `float32`.
 fn value(Expr e, HashMap<int, Known> known, Vec<int> local_of, Vec<Ty> types) -> Option<Known> {
     let x = peel(e);
-    let ty = types[x.id];
+    let ty = if x.id < types.len() {
+        types[x.id]
+    } else {
+        Ty::Unknown
+    };
     return match x.kind {
         ExprKind::Bool(v) => Option::Some(Known::Bool(v)),
         ExprKind::Int(v) => Option::Some(Known::Int(v)),
@@ -126,8 +140,8 @@ fn value(Expr e, HashMap<int, Known> known, Vec<int> local_of, Vec<Ty> types) ->
                 },
             )
         },
-        ExprKind::Name(_) => known.get(local_of[x.id]),
-        ExprKind::Path(_) => known.get(local_of[x.id]),
+        ExprKind::Name(_) => named(x.id, known, local_of),
+        ExprKind::Path(_) => named(x.id, known, local_of),
         ExprKind::Unary(op, y) => {
             let v = value(y, known, local_of, types)?;
             negated(op, v)

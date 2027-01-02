@@ -1,0 +1,395 @@
+// A program that shares its work with other threads does what it does without them.
+use clock::wall_nanos;
+use io::file::read_text;
+use io::file::write_bytes;
+use io::fs::remove_file;
+use link::build::Builder;
+use link::link::Linked;
+use native::children::Work;
+use native::children::ended;
+use native::children::started;
+use native::jit::loaded;
+use native::machine::Machine;
+use native::runtimes::Runtimes;
+use native::system::page_size;
+use string::{format, to_bytes};
+use tests::assert;
+use text::Searchable;
+
+const STEPS: string = "use io::{stdout, write};
+use string::{format, to_bytes};
+use env::args;
+
+fn steps(int n) -> int {
+    let out = 0;
+    let k = n;
+    while k > 1 {
+        k = if k % 2 == 0 {
+            k / 2
+        } else {
+            3 * k + 1
+        };
+        out += 1;
+    }
+    return out;
+}
+
+fn say(string what, int n) {
+    let _ = write(stdout(), to_bytes(format(\"%s %i\\n\", what, n)));
+}
+";
+
+/// Each loop has its own way to add up, and bounds or values from outside of its own.
+const LOOPS: string = "
+fn two(int n) -> int {
+    let a = 7;
+    let b = 3;
+    for i in 0..n {
+        let all: Vec<int> = [];
+        for k in 0..i % 20 + 5 {
+            all.push(k * i % 101);
+        }
+        for x in all {
+            a = a + x;
+        }
+        if steps(i) % 3 == 0 {
+            b = b ^ steps(i + 1);
+        }
+    }
+    return a * 1000 + b;
+}
+
+fn product(int n, int start) -> int {
+    let p = start;
+    for i in 1..n {
+        p *= steps(i) % 2 * 2 - 1;
+    }
+    return p;
+}
+
+fn through(int n) -> int {
+    let a = 0;
+    let i = -5;
+    while i <= n {
+        a -= steps(i + 10);
+        i += 1;
+    }
+    return a * 7 + i;
+}
+
+fn over(Vec<int> all, Vec<string> names) -> int {
+    let a = 0;
+    for i in 0..all.len() {
+        a += steps(all[i]) * names[i % names.len()].len();
+    }
+    return a;
+}
+
+/// What one part adds up to is out of range on its own, or next to the others.
+fn near(int n) -> int {
+    let a = 9223372036854775807 - 1000;
+    for i in 0..n {
+        let s = steps(i);
+        a += if i < n / 2 {
+            0 - s
+        } else {
+            s
+        };
+        if i == n / 2 {
+            a -= 20000000;
+        }
+    }
+    return a;
+}
+
+fn floats(int n, float y) -> int {
+    let a = 0;
+    for i in 0..n {
+        let z = 0.0;
+        for k in 0..30 {
+            z = z + (i * k) as float * y;
+        }
+        if z > 1000.0 {
+            a += 1;
+        }
+    }
+    return a;
+}
+
+fn main() {
+    say(\"two\", two(30000));
+    say(\"product\", product(30000, 5));
+    say(\"none\", product(30000, 0));
+    say(\"through\", through(30000));
+    let all: Vec<int> = [];
+    for i in 0..30000 {
+        all.push(i * 37 % 1000);
+    }
+    say(\"over\", over(all, [\"a\", \"bcd\", \"ef\"]));
+    say(\"near\", near(30000));
+    say(\"floats\", floats(30000, 0.5));
+}
+";
+
+const CALLS: string = "
+enum Tree {
+    Leaf,
+    Node(Tree, Tree),
+}
+
+fn make(int d) -> Tree {
+    if d == 0 {
+        return Tree::Leaf;
+    }
+    return Tree::Node(make(d - 1), make(d - 1));
+}
+
+fn leaves(Tree t) -> int {
+    return match t {
+        Tree::Leaf => 1,
+        Tree::Node(a, b) => leaves(a) + leaves(b),
+    };
+}
+
+fn fib(int n) -> int {
+    if n < 2 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn tak(int x, int y, int z) -> int {
+    if y >= x {
+        return z;
+    }
+    return tak(tak(x - 1, y, z), tak(y - 1, z, x), tak(z - 1, x, y));
+}
+
+fn half(int n, float x) -> float {
+    if n == 0 {
+        return x;
+    }
+    return half(n - 1, x * 0.5) + half(n - 1, x * 0.25);
+}
+
+/// The second one gets to the panic, in a job.
+fn deep(int n, int bad) -> int {
+    if n == bad {
+        panic \"too deep\";
+    }
+    if n < 2 {
+        return 1;
+    }
+    return deep(n - 1, bad + 1000) + deep(n - 2, bad);
+}
+
+fn main() {
+    say(\"fib\", fib(27 + args().unwrap_or([]).len()));
+    say(\"tak\", tak(18, 12, 6));
+    say(\"leaves\", leaves(make(16)));
+    say(\"half\", (half(18, 1000000.0) * 1000000.0) as int);
+    say(\"deep\", deep(30, 2));
+}
+";
+
+const PANIC: string = "
+fn all(Vec<int> of, int n) -> int {
+    let a = 0;
+    for i in 0..n {
+        a += steps(i) + of[i];
+    }
+    return a;
+}
+
+fn main() {
+    let of: Vec<int> = [];
+    for i in 0..30000 {
+        of.push(i);
+    }
+    say(\"all\", all(of, 30000));
+    say(\"all\", all(of, 30001));
+}
+";
+
+const RANGE: string = "
+fn all(int n) -> int {
+    let a = 9223372036854775807 - 2000000;
+    for i in 0..n {
+        a += steps(i);
+    }
+    return a;
+}
+
+fn main() {
+    say(\"all\", all(10000));
+    say(\"all\", all(40000));
+}
+";
+
+/// Loops that have to stay as they are, or are better off so.
+const STAYS: string = "
+fn order(int n) -> float {
+    let a = 0.0;
+    for i in 0..n {
+        a += 1.0 / steps(i) as float;
+    }
+    return a;
+}
+
+fn first(int n) -> int {
+    let a = 0;
+    for i in 1..n {
+        a += steps(i);
+        if a % 1000 == 0 {
+            break;
+        }
+    }
+    return a;
+}
+
+fn looks(int n) -> int {
+    let a = 0;
+    for i in 1..n {
+        a += steps(i + a % 2);
+    }
+    return a;
+}
+
+fn tells(int n) -> int {
+    let a = 0;
+    for i in 1..n {
+        say(\"at\", i);
+        a += steps(i);
+    }
+    return a;
+}
+
+fn short(int n) -> int {
+    let a = 0;
+    for i in 1..n {
+        a += i ^ 5;
+    }
+    return a;
+}
+
+fn main() {
+    let n = args().unwrap_or([]).len() + 3;
+    say(\"order\", order(n) as int);
+    say(\"first\", first(n));
+    say(\"looks\", looks(n));
+    say(\"tells\", tells(n));
+    say(\"short\", short(n));
+}
+";
+
+class Told {
+    pub status: int,
+    pub out: string,
+    pub err: string,
+    /// How many functions it has that only jobs call, or that start them.
+    pub made: int,
+}
+
+fn words(Vec<string> flags) -> Vec<string> {
+    let argv: Vec<string> = ["-A", "--opt", "--fold-calls", "off"];
+    for f in flags {
+        argv.push(f);
+    }
+    return argv;
+}
+
+fn built(Vec<string> flags) -> Vec<string> {
+    let argv = words(flags);
+    argv.push("--prelude");
+    argv.push("../../compiler/src/prelude");
+    return argv;
+}
+
+fn made_for_jobs(Linked l) -> int {
+    let made = 0;
+    for b in l.section.bodies {
+        if b.name.starts_with("__coil_par_") {
+            made += 1;
+        }
+    }
+    return made;
+}
+
+/// Runs the program `text`, which is in `file` too.
+fn told(string text, string file, Vec<string> flags) -> Result<Told, string> {
+    let argv = built(flags);
+    let make = Builder::of(argv);
+    let l = make.linked_text(file, text)?;
+    let runtimes = Runtimes::asked(argv, Machine::here()?)?;
+    let program = loaded(runtimes.image(l, make.faster, page_size())?)?;
+    let out = file + ".out";
+    let err = file + ".err";
+    // Windows has no copies of a process, so there the command that runs this test does it.
+    let work = new Work(
+        fn () use (program, file) => match program.run([file]) {
+            Result::Ok(fine) => if fine {
+                0
+            } else {
+                1
+            },
+            Result::Err(_) => 99,
+        },
+        fn () use (flags, file) {
+            let all: Vec<string> = ["run"];
+            for w in words(flags) {
+                all.push(w);
+            }
+            all.push(file);
+            return Result::Ok(all);
+        },
+    );
+    let id = started(out, err, 0, work)?;
+    let end = ended(id)?;
+    let t = new Told(
+        end.status,
+        read_text(out).unwrap_or(""),
+        read_text(err).unwrap_or(""),
+        made_for_jobs(l),
+    );
+    let _ = remove_file(out);
+    let _ = remove_file(err);
+    return Result::Ok(t);
+}
+
+fn same(string rest, int status, int lines) -> Result<unit, string> {
+    let text = STEPS + rest;
+    let file = format("/tmp/coil-forks-%i.coil", wall_nanos());
+    let _ = write_bytes(file, to_bytes(text));
+    let with = told(text, file, [])?;
+    let without = told(text, file, ["--auto-par", "off"])?;
+    let _ = remove_file(file);
+    assert!(with.made > 0, "nothing is shared");
+    assert!(without.made == 0, "something is shared");
+    assert!(with.status == status, with.err);
+    assert!(with.status == without.status, without.err);
+    assert!(with.out == without.out, with.out + "not\n" + without.out);
+    assert!(with.err == without.err, with.err + "not\n" + without.err);
+    assert!(with.out.split("\n").len() == lines + 1, with.out);
+    return Result::Ok(());
+}
+
+test("loops that add up to numbers") {
+    same(LOOPS, 0, 7)?;
+}
+
+test("calls that do not need each other") {
+    same(CALLS, 1, 4)?;
+}
+
+test("a panic in a later part of a loop comes where it did") {
+    same(PANIC, 1, 1)?;
+}
+
+test("a sum goes out of range where it did") {
+    same(RANGE, 1, 1)?;
+}
+
+test("what depends on its order, has other effects or is short stays on one thread") {
+    let l = Builder::of(built([])).linked_text("prog.coil", STEPS + STAYS)?;
+    assert!(made_for_jobs(l) == 0);
+}

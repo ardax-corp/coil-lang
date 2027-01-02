@@ -3,6 +3,8 @@
 // loop that changes no length and keeps no array another way leaves both as they are, so
 // they are read before it: a `View`, two words more. For an array of bytes the count is
 // less than 0, and for anything else it is 0, so that every element of it goes the long way.
+// Where the elements are floats, there is another count, for an array of `float32`s, which
+// has four bytes of each; one of the two is 0.
 // Of an array whose elements are cut to a byte, the count of words is less than 0 instead.
 use collections::map::HashMap;
 use mir::func::Block;
@@ -17,7 +19,7 @@ use mir::inst::Ty;
 use mir::inst::defines;
 use mir::inst::is_int;
 use mir::inst::reads;
-use native::names::{ALL_BYTES, BYTES, VIEW, VIEW_LOAD, VIEW_STORE};
+use native::names::{ALL_BYTES, BYTES, FLOAT_ITEMS, VIEW, VIEW_LOAD, VIEW_STORE};
 use opt::apart::rename_all;
 use opt::effects::LENGTHS;
 use opt::effects::SHRINKS;
@@ -39,6 +41,8 @@ class Use {
     pub place: int,
     pub head: int,
     pub array: int,
+    /// Whether the element is a float.
+    pub floats: bool,
 }
 
 /// `f` with its loops looking at their arrays before them. It is as `opt::settle` left it.
@@ -59,18 +63,18 @@ fn viewed(Func f, World world) -> Func {
     let types = f.types;
     let blocks = f.blocks;
     let bytes = Cuts::of(f);
-    // The loop and the array of each view, and its words.
-    let views: Vec<(int, int, int, int)> = [];
+    // The loop and the array of each view, whether it is for floats, and its words.
+    let views: Vec<(int, int, bool, int, int)> = [];
     // Where those of each loop go.
     let places: HashMap<int, int> = HashMap::new();
     for u in uses {
         let ptr = -1;
         let len = -1;
         let many = 0;
-        for (head, array, p, n) in views {
+        for (head, array, floats, p, n) in views {
             if head == u.head {
                 many += 1;
-                if array == u.array {
+                if array == u.array && floats == u.floats {
                     ptr = p;
                     len = n;
                 }
@@ -97,7 +101,7 @@ fn viewed(Func f, World world) -> Func {
             len = ptr + 1;
             types.push(Ty::I64);
             types.push(Ty::I64);
-            views.push((u.head, u.array, ptr, len));
+            views.push((u.head, u.array, u.floats, ptr, len));
             if let Option::Some(b) = places.get(u.head) {
                 before = b;
             } else if blocks[before].targets().len() != 1 {
@@ -109,13 +113,21 @@ fn viewed(Func f, World world) -> Func {
             let op = Op::HostInvoke {
                 hi: Option::Some(len),
                 id: VIEW,
-                layout: bytes.layout(u.array),
+                layout: if u.floats {
+                    FLOAT_ITEMS
+                } else {
+                    bytes.layout(u.array)
+                },
                 args: [u.array],
             };
             blocks[before].insts.push(new Inst(ptr, op));
         }
         let x = blocks[u.block].insts[u.place];
-        let layout = bytes.layout(u.array);
+        let layout = if u.floats {
+            FLOAT_ITEMS
+        } else {
+            bytes.layout(u.array)
+        };
         if layout == BYTES && bytes.only_cut(x.dest) {
             layout = ALL_BYTES;
             bytes.cut.insert(x.dest, true);
@@ -137,7 +149,7 @@ fn viewed(Func f, World world) -> Func {
             } => Op::HostInvoke {
                 hi: Option::None,
                 id: VIEW_STORE,
-                layout: bytes.layout(u.array),
+                layout: layout,
                 args: [array, index, ptr, len, value],
             },
             default => x.op,
@@ -429,6 +441,7 @@ impl Lookout {
             }
             for i in 0..self.f.blocks[b].insts.len() {
                 let x = self.f.blocks[b].insts[i];
+                let floats = self.f.ty(x.dest) == Ty::F64;
                 let array = match x.op {
                     Op::Index { array, index: _, unchecked: _ } => array,
                     Op::StoreIndex {
@@ -439,6 +452,7 @@ impl Lookout {
                         scalar,
                         owned,
                     } => if owned.is_none() && numeric(self.f.ty(value), scalar) {
+                        floats = self.f.ty(value) == Ty::F64;
                         array
                     } else {
                         -1
@@ -465,7 +479,7 @@ impl Lookout {
                     head = self.shape.outer[head];
                 }
                 if found >= 0 && (self.object(array, 0) || self.was_read(array, found)) {
-                    out.push(new Use(b, i, found, array));
+                    out.push(new Use(b, i, found, array, floats));
                 }
             }
         }

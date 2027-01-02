@@ -40,10 +40,8 @@ fn host_effects(int id) -> int {
 /// code of the program when it is let go.
 fn keeps_none(int id) -> bool {
     // clear, pop, insert and remove of a vector.
-    return id >= 114 && id <= 117 ||
-           // vec_drain and vec_rotate_in
-           id == 212 ||
-           id == 213 ||
-           // What a map does, from map_find to map_put.
-           id >= 218 && id <= 227;
+    return id >= 114 && id <= 117 || id == 212 || id == 213 || id >= 218 && id <= 227;
+    // vec_drain and vec_rotate_in
+
+    // What a map does, from map_find to map_put.
 }

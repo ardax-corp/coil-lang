@@ -227,6 +227,14 @@ fn levels() -> Vec<Flag> {
     ];
 }
 
+fn cow_report() -> Flag {
+    return switch(
+        "cow-report",
+        "",
+        "Tell on stderr, when the program ends, how often a write copied an object that others share, line by line",
+    );
+}
+
 /// What every command takes that makes a program.
 fn making() -> Vec<Flag> {
     let out: Vec<Flag> = [
@@ -275,6 +283,13 @@ fn making() -> Vec<Flag> {
             "WHEN",
             "values:on,off",
             "Compute calls whose arguments are known while compiling (default: on)",
+        ),
+        valued(
+            "auto-par",
+            "",
+            "WHEN",
+            "values:on,off",
+            "Share loops and calls that only compute with other threads (default: on)",
         ),
         valued("jobs", "j", "N", "", "Make code on N threads (default: one for each CPU)"),
         valued("cache", "", "DIR", "dir", "Keep the code of functions in DIR for the next time"),
@@ -478,6 +493,7 @@ fn run_command() -> Command {
     c.flags = making();
     // For `native/tools/compare.py`, which runs the files of the tests.
     c.flags.push(switch("file-flags", "", "Take the flags in the header of the file").unseen());
+    c.flags.push(cow_report());
     c.runs = true;
     return entry(c, "The `.coil` file, which has `main`, or a `.ccoil`");
 }
@@ -698,6 +714,7 @@ fn tool(string name, string about) -> Command {
 fn coil() -> Command {
     let c = Command::new("coil", "Coil compiler and runtime");
     c.flags = making();
+    c.flags.push(cow_report());
     c.flags.push(switch("version", "V", "Print version"));
     c = entry(c, "Compile this `.coil` file in memory and run it");
     c.runs = true;

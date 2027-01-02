@@ -46,7 +46,10 @@ fn begun(Whole w, Job job) -> Result<Begun, string> {
         let (c, width) = body_code(w, i, pad, true)?;
         codes.push((pad_name(i), c, width));
     }
-    let rest: Vec<(string, Graph)> = [(entry_symbol(i), entry_graph(w, i)?)];
+    let rest: Vec<(string, Graph)> = [];
+    if w.record < 0 {
+        rest.push((entry_symbol(i), entry_graph(w, i)?));
+    }
     for x in w.graphs {
         rest.push(x);
     }
@@ -81,11 +84,14 @@ shared class Gathered {
     pub sites: Vec<Site>,
     lanes: Vec<(string, Vec<int>)>,
     pub outside: Outside,
+    /// The generators without a stack, each with how many words its record has past the
+    /// parameters.
+    pub steps: Vec<(int, int)>,
 }
 
 impl Gathered {
     pub static fn new(Outside outside) -> Gathered {
-        return new Gathered([], [], outside);
+        return new Gathered([], [], outside, []);
     }
 
     /// Adds what body `index` needs.
@@ -95,6 +101,9 @@ impl Gathered {
         }
         for x in n.lanes {
             self.lanes.push(x);
+        }
+        if n.record >= 0 {
+            self.steps.push((index, n.record));
         }
         for stack in n.ways {
             let _ = self.outside.way(stack);

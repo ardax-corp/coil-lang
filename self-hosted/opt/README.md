@@ -16,9 +16,10 @@ let bytes = write_section(section);
 ```
 
 `optimize` keeps every function, for a section whose callers are elsewhere.
-`optimize_program(section, roots)` takes a whole program and the labels it is
-entered at, drops the functions whose every call was copied, and may add twins of
-others (`opt::words`, `opt::regions`).
+`optimize_program(section, roots, threads)` takes a whole program and the labels it
+is entered at, drops the functions whose every call was copied, and may add twins of
+others (`opt::words`, `opt::regions`). With `threads`, loops and calls that are worth
+it run on several threads (`opt::forks`, `opt::arms`).
 
 | Module | Does |
 |--------|------|
@@ -36,6 +37,11 @@ others (`opt::words`, `opt::regions`).
 | `opt::words` | gives a function that returns, reads or writes numbers to a small object a twin that returns or takes its words, for calls that need no object; also where there is an object only in some cases |
 | `opt::sums` | knows the values that are an object only in some cases, options, results and enums, and reads them from their words |
 | `opt::regions` | makes objects that all go at one time in a region, which frees them at once |
+| `opt::jobs` | says which functions and blocks only compute, and about what they cost |
+| `opt::forks` | cuts a loop that adds up to numbers into parts for several threads |
+| `opt::arms` | makes calls that do not need each other on several threads |
+| `opt::meter` | runs a call with known arguments to know how much it does |
+| `opt::pen` | writes the blocks that start and join jobs |
 | `opt::alone` | drops the check that an object has one owner where it cannot have two, also where it is given away |
 | `opt::passing` | drops the mark and the count of a name on the way to a part of an object, `a.b[i].c = v` |
 | `opt::keeps` | tells which of its arguments a function may give another name, so that one owner stays one over a call |
@@ -72,6 +78,24 @@ it leaves it otherwise.
   in an `InlineScope`. The functions of a loop that may run on several threads
   (`__coil_par_*`) are found by their frames, so they and what calls them are
   not inlined.
+
+## Work for other threads
+
+A job only does ahead of time what the program would do anyway: code that only computes
+(`opt::jobs`), so nobody can tell when it ran or that it did. The program joins it where
+that code stood, and runs the code there if the job has nothing to give: no thread was
+free, it panicked, or what it has cannot be added up. So what a program prints, how it
+ends and the place of a panic are those of `--auto-par off`, also where the sum of a part
+is in range and the whole is not. A job tells the least and the greatest number on its
+way, from which the joining thread knows that no sum in between was out of range.
+
+What is worth a job is known while compiling, but for what depends on the bounds of a
+loop or on one number a call gets, which a test in front of it looks at. Left as they are:
+
+- a loop that goes by other than one, or can be left early,
+- one that adds up floats, whose sum depends on the order, or that makes an object,
+- a loop whose turns are short: it may run in lanes,
+- calls in different blocks, or of functions with a result of two words.
 
 The hooks of the memory strategy (`mem_*`), generators and bodies a debugger or
 a coverage run looks at are left alone.

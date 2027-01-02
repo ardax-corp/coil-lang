@@ -17,11 +17,13 @@ use mir::inst::Op;
 use mir::inst::Ty;
 use mir::inst::add_reads;
 use mir::inst::reads;
-use native::names::{FRAME_ARRAY, FRAME_ARRAY_STORE, TABLE, TABLE_LOAD};
+use native::names::FRAME_ARRAY;
+use native::names::FRAME_ARRAY_STORE;
+use native::names::TABLE;
+use native::names::TABLE_LOAD;
 use native::out::Module;
 use native::tables::Data;
-use opt::effects::OBJECT_WORDS;
-use opt::effects::World;
+use opt::effects::{OBJECT_WORDS, World};
 
 /// What the words of an array are (`WORD_*` in `rt.coil`): numbers, or those of a `Vec<byte>`.
 const NUMBER: int = 1;
@@ -215,7 +217,9 @@ impl Constants {
                     owned,
                 } = x.op {
                     let t = found.table(array);
-                    if found.shared.contains(t) || !scalar || owned.is_some() ||
+                    if found.shared.contains(t) ||
+                       !scalar ||
+                       owned.is_some() ||
                        found.slot_of.contains(t) ||
                        found.size(t) > MOST {
                         found.drop_(t);

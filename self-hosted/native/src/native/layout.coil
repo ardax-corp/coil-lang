@@ -46,6 +46,16 @@ const CTX_HASH_SEED: int = 416;
 
 const CTX_RT: int = 424;
 
+/// In the runtime's state, the variants without words: one for each tag below `UNITS`.
+const RT_UNITS: int = 256;
+
+const UNITS: int = 256;
+
 const CTX_YIELD_MORE: int = 432;
 
 const CTX_BYTES: int = 552;
+
+/// Where the words of an object are: inside it, or behind it in a slot for 5 to 8.
+const SLOTS: int = 24;
+
+const TAIL: int = 56;

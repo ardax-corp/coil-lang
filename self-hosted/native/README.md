@@ -14,8 +14,12 @@ the tests.
   others in the frame. `native::ranges` finds the arithmetic that cannot overflow, and
   `native::code` is what they write the graph with.
 - `native::fast` has the short ways of what programs do most (an element, a push, a count, a
-  new object, a lookup or an insert in a map), in Coil. `native::plain` compiles a function on plain numbers, which the runtime
+  new object, a lookup or an insert in a map, also by a key with an `==` of its own), in Coil. `native::plain` compiles a function on plain numbers, which the runtime
   and the memory strategy are, and puts such a function in place where it is called.
+- `native::steps` makes a generator a function on the stack of whoever resumes it: what lives past
+  a `yield` is in the record of the generator. `native::fresh` finds the objects a function made
+  itself, whose words it stores and counts without a check. `native::singles` keeps a `float32`
+  as 32 bits where nothing needs it as 64.
 - `native::values` makes the code that a function value carries, so that a call which gives all
   arguments enters it without the runtime.
 - `native::constants` puts arrays of known numbers that nothing writes to among the data of the
@@ -56,6 +60,7 @@ the tests.
   program in this process up to the next place to stop, `native::look` writes values as text,
   `native::session` has the breakpoints and what can be asked. `native::debugger` is the command
   `coil debug`, `native::repl` what somebody types to it, and `native::dap` what an editor says.
+- `native::copies` counts what a program copies for `--cow-report` and tells it.
 - `native::suite` is `coil test`, `native::children` the processes it works in,
   `native::headers` what the first lines of a file ask for, `native::order` the order of the
   tests. `native::contracts` writes tests of the contracts, `native::examples` finds the examples
@@ -103,11 +108,16 @@ there, if it is one, for `--runtime`. It makes faster code unless `-O0` says not
 (`native::driver::settled`) become the flags `--opt`, `--contracts` and `-g 0` that the parts of
 the compiler read.
 
+`coil run --cow-report` also says, when the program ends, how often a write copied an object that
+something else named, by line, and how often an object got another name. Each operation that may
+copy then counts, so the program runs slower.
+
 `tools/compare.py` builds the corpus as archives, which `coil run` runs, and as objects, runs
 both, and compares what they print and how they end. With `--jit COIL` it takes `COIL run`, the
 command above, in place of the objects. The memory strategies are
 `--memory gc|arena|none`. `--fold-calls off` leaves the calls with known arguments in an optimized
-program, as a benchmark wants it.
+program, as a benchmark wants it. `--auto-par off` keeps the work of an optimized program on one
+thread (`opt::forks`, `opt::arms`).
 
 ## Debug information
 
@@ -260,5 +270,5 @@ What is missing:
 
 - C libraries, debug information and threads for WebAssembly.
 - Debug information for Windows and macOS, and types of classes and enums in it.
-- A generator always has a stack of its own.
-- `#[memory(MarkSweep)]` does not collect in one test of pressure (`tests/mem/marksweep_collect.coil`).
+- A generator has a stack of its own where debug information is made, where a debugger stops it,
+  and where more than 1012 words of it live past a `yield`.

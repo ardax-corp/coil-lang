@@ -364,6 +364,7 @@ impl Pausing {
                 Width::I64Pair => 16,
                 Width::I64 => 8,
                 Width::F64 => 8,
+                Width::F32 => 8,
                 Width::I32 => 8,
                 Width::Bool => 8,
                 default => {

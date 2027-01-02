@@ -7,6 +7,8 @@
 // with the last.
 use collections::map::HashMap;
 use mir::func::Func;
+use mir::func::Loc;
+use mir::func::LocOf;
 use mir::inst::AllocKind;
 use mir::inst::CastKind;
 use mir::inst::Const;
@@ -58,6 +60,7 @@ fn apart(Func f, World world) -> bool {
             f.types = g.types;
             f.homes = g.homes;
             f.cleanup = g.cleanup;
+            f.value_locs = g.value_locs;
             found = true;
         }
     }
@@ -151,6 +154,7 @@ fn parts_alone(Func f, int v) {
                     insts.push(new Inst(was, Op::ProductLoad { object: src, slot: k }));
                     let alone = Op::Cow { src: was, unique: true, field: Option::None };
                     insts.push(new Inst(own, alone));
+                    f.value_locs = placed(f.value_locs, i.dest, own);
                     let store = Op::HeapFieldStore {
                         object: src,
                         value: own,
@@ -656,9 +660,7 @@ impl Object {
                 let fine = match i.op {
                     Op::Cast { kind, to, src: _ } => {
                         self.names.push(i.dest);
-                        kind == CastKind::Word &&
-                        to != Ty::F64 &&
-                        to != Ty::Bool
+                        kind == CastKind::Word && to != Ty::F64 && to != Ty::Bool
                     },
                     Op::GcBarrier { object: _ } => {
                         self.names.push(i.dest);
@@ -1318,4 +1320,18 @@ fn clean_up(Func f, Vec<int> homes) {
         pad.homes = f.homes;
         f.cleanup = Option::Some(pad);
     }
+}
+
+/// `list` with the place of `old` for `now` too.
+fn placed(Vec<LocOf> list, int old, int now) -> Vec<LocOf> {
+    let at: Option<Loc> = Option::None;
+    for l in list {
+        if l.key == old {
+            at = Option::Some(l.loc);
+        }
+    }
+    if let Option::Some(l) = at {
+        list.push(new LocOf(now, l));
+    }
+    return list;
 }

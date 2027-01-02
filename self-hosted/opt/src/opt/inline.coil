@@ -200,39 +200,44 @@ fn copies(Func f, int label) -> bool {
 fn cost(Func f) -> int {
     let n = 0;
     for b in f.blocks {
-        let cold = match b.end() {
-            Term::Unreachable => true,
-            default => false,
+        n += cost_of(b);
+    }
+    return n;
+}
+
+/// The same of one block.
+fn cost_of(Block b) -> int {
+    let cold = match b.end() {
+        Term::Unreachable => true,
+        default => false,
+    };
+    if cold {
+        return 2;
+    }
+    let n = 1;
+    for i in b.insts {
+        n += match i.op {
+            Op::Const { value: _ } => 0,
+            Op::Cast { kind: _, to: _, src: _ } => 0,
+            Op::Phi { ty: _, args: _ } => 1,
+            Op::Call {
+                hi: _,
+                more: _,
+                target: _,
+                args,
+            } => 4 + args.len(),
+            Op::HostInvoke {
+                hi: _,
+                id: _,
+                layout: _,
+                args,
+            } => 3 + args.len(),
+            Op::RcDec { src: _, guard: _ } => 3,
+            Op::RcInc { src: _, guard: _ } => 2,
+            Op::Alloc { kind: _, elems: _, kinds: _ } => 6,
+            Op::ArrayPush { array: _, value: _, owned: _ } => 6,
+            default => 1,
         };
-        if cold {
-            n += 2;
-            continue;
-        }
-        n += 1;
-        for i in b.insts {
-            n += match i.op {
-                Op::Const { value: _ } => 0,
-                Op::Cast { kind: _, to: _, src: _ } => 0,
-                Op::Phi { ty: _, args: _ } => 1,
-                Op::Call {
-                    hi: _,
-                    more: _,
-                    target: _,
-                    args,
-                } => 4 + args.len(),
-                Op::HostInvoke {
-                    hi: _,
-                    id: _,
-                    layout: _,
-                    args,
-                } => 3 + args.len(),
-                Op::RcDec { src: _, guard: _ } => 3,
-                Op::RcInc { src: _, guard: _ } => 2,
-                Op::Alloc { kind: _, elems: _, kinds: _ } => 6,
-                Op::ArrayPush { array: _, value: _, owned: _ } => 6,
-                default => 1,
-            };
-        }
     }
     return n;
 }

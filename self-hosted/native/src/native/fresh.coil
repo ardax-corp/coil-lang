@@ -1,0 +1,125 @@
+// What is known of an object that a function makes itself: it is an instance or a variant,
+// its words are where its kind has them, and until something else reads it, a word nothing
+// was stored in is 0 and it has no owner. So its words are read and stored without the
+// checks an object from elsewhere needs.
+use mir::func::Func;
+use mir::inst::AllocKind;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::reads;
+use native::layout::{SLOTS, TAIL};
+
+/// The most words an object has inside.
+const INSIDE: int = 4;
+
+/// And behind it, in an instance.
+const BEHIND: int = 8;
+
+class Fresh {
+    /// Where the first word of a value is that is such an object, else 0.
+    pub words: Vec<int>,
+    /// Whether the instruction with this value is the first store in a word, or the first
+    /// owner.
+    pub first: Vec<bool>,
+}
+
+impl Fresh {
+    pub static fn of(Func f) -> Fresh {
+        let words: Vec<int> = [];
+        let first: Vec<bool> = [];
+        for _ in f.types {
+            words.push(0);
+            first.push(false);
+        }
+        for b in f.blocks {
+            for i in 0..b.insts.len() {
+                let x = b.insts[i];
+                let at = place_of(x.op);
+                if at > 0 {
+                    words[x.dest] = at;
+                    seek(b.insts, i, first);
+                }
+            }
+        }
+        return new Fresh(words, first);
+    }
+}
+
+/// Where the first word of what `op` makes is, or 0.
+fn place_of(Op op) -> int {
+    let (kind, n) = match op {
+        Op::Alloc { kind, elems, kinds: _ } => (kind, elems.len()),
+        Op::AllocAt {
+            slot: _,
+            owned: _,
+            kind,
+            elems,
+            kinds: _,
+        } => (kind, elems.len()),
+        default => {
+            return 0;
+        },
+    };
+    return match kind {
+        AllocKind::Enum(_) => if n > 0 && n <= INSIDE {
+            SLOTS
+        } else {
+            0
+        },
+        AllocKind::Object(_, fields) => if fields > BEHIND || fields == 0 {
+            0
+        } else if fields > INSIDE {
+            TAIL
+        } else {
+            SLOTS
+        },
+        default => 0,
+    };
+}
+
+/// Finds the first stores in the object that instruction `at` of a block makes, and its
+/// first owner, until something else reads it.
+fn seek(Vec<Inst> insts, int at, Vec<bool> first) {
+    let o = insts[at].dest;
+    let stored = 0;
+    let owned = false;
+    for i in at + 1..insts.len() {
+        let x = insts[i];
+        match x.op {
+            Op::HeapFieldStore {
+                object,
+                value,
+                index,
+                scalar: _,
+                owned: gives,
+            } => {
+                if value == o || gives == Option::Some(o) {
+                    return;
+                }
+                if object == o {
+                    first[x.dest] = (stored >> index) & 1 == 0;
+                    stored = stored | 1 << index;
+                }
+            },
+            Op::RcInc { src, guard } => {
+                if guard == Option::Some(o) {
+                    return;
+                }
+                if src == o && guard.is_none() {
+                    first[x.dest] = !owned;
+                    owned = true;
+                } else if src == o {
+                    return;
+                }
+            },
+            Op::ProductLoad { object: _, slot: _ } => {},
+            default => {
+                for v in reads(x.op) {
+                    if v == o {
+                        return;
+                    }
+                }
+            },
+        }
+    }
+}

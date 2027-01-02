@@ -67,7 +67,8 @@ class Target {
     /// Whether a function also says where its blocks end and where what cannot go wrong is,
     /// which a count of the lines that run needs (`link::probes`).
     pub ends: bool,
-    /// Whether to note the statement that each operation is for, as debuggers want it.
+    /// Whether to note the statement that each operation is for, as debuggers and the
+    /// report on copies want it.
     pub marks: bool,
     /// Which contracts are checked when the program runs (`compiler::levels`).
     pub contracts: int,
@@ -80,6 +81,11 @@ class Target {
     pub prelude: string,
     /// Whether calls with known arguments are computed (`compiler::fold`).
     pub folds: bool,
+    /// Whether loops and calls are shared with other threads where that is worth it
+    /// (`opt::forks`).
+    pub forks: bool,
+    /// The strategy for the program's memory that `--memory` names, or "".
+    pub strategy: string,
 }
 
 /// No clause is checked.
@@ -118,6 +124,8 @@ fn this_target() -> Target {
         false,
         "",
         false,
+        false,
+        "",
     );
 }
 
@@ -261,6 +269,8 @@ impl Target {
             self.ends = self.ends || w == "--coverage";
             self.facts = self.facts || w == "--effects";
             self.folds = self.folds || w == "--opt";
+            self.marks = self.marks || w == "--cow-report";
+            self.forks = self.forks || w == "--opt";
         }
         for i in 0..words.len() - 1 {
             if words[i] == "--define" {
@@ -268,11 +278,15 @@ impl Target {
             } else if words[i] == "--prelude" {
                 self.prelude = words[i + 1];
             } else if words[i] == "--strip-symbols" {
-                self.marks = words[i + 1] == "none";
+                self.marks = self.marks || words[i + 1] == "none";
             } else if words[i] == "--contracts" {
                 self.contracts = level_of(words[i + 1]).unwrap_or(self.contracts);
             } else if words[i] == "--fold-calls" {
                 self.folds = self.folds && words[i + 1] != "off";
+            } else if words[i] == "--auto-par" {
+                self.forks = self.forks && words[i + 1] != "off";
+            } else if words[i] == "--memory" {
+                self.strategy = words[i + 1];
             } else if words[i] == "--comptime-steps" {
                 self.steps = parse_int(words[i + 1]).unwrap_or(STEPS);
             } else if words[i] == "--comptime-mem" {
@@ -283,6 +297,12 @@ impl Target {
                 self.grants.push(g);
             }
         }
+        for w in words {
+            // That report counts on one thread.
+            self.forks = self.forks && w != "--cow-report";
+        }
+        // A module of WebAssembly has one thread.
+        self.forks = self.forks && self.arch != "wasm32";
     }
 }
 

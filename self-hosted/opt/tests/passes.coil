@@ -926,18 +926,14 @@ fn summed(bool reads, bool keeps) -> Func {
         v8 bool = lt v6 v0
         br v8 bb2 bb3
         bb2
-        v9 i64 = " +
-            more +
-            "
+        v9 i64 = " + more + "
         v10 i64 = add v7 v9
         v11 i64 = add v6 v3
-        v12 i64 = " +
-            if keeps {
-                "set v4 v3 v10"
-            } else {
-                "add v2 v3"
-            } +
-            "
+        v12 i64 = " + if keeps {
+            "set v4 v3 v10"
+        } else {
+            "add v2 v3"
+        } + "
         jump bb1
         bb3
         v13 i64 = elem v4 v3
@@ -969,13 +965,11 @@ fn calls_it(bool writes) -> Func {
         v8 i64 = const 40
         v9 i64 = call 0 v8 v3
         v10 i64 = add v6 v9
-        v11 i64 = " +
-            if writes {
-                "store v3 v5 1"
-            } else {
-                "const 1"
-            } +
-            "
+        v11 i64 = " + if writes {
+            "store v3 v5 1"
+        } else {
+            "const 1"
+        } + "
         v12 i64 = add v5 v2
         jump bb1
         bb3
@@ -1120,7 +1114,7 @@ fn both_whole(Vec<Func> functions, Vec<int> args) -> Vec<Run> {
     let last = s.bodies.len() - 1;
     let was = Run::of(s);
     let expected = was.call(last, args);
-    optimize_program(s, [last]);
+    optimize_program(s, [last], false);
     for b in s.bodies {
         if let Result::Err(why) = verify(b.func) {
             panic why + "\n" + func_text(b.func);
@@ -1470,7 +1464,7 @@ test("a panic closes the region it leaves, and no other") {
         k += 1;
     }
     let s = new Section([], bodies);
-    optimize_program(s, [3]);
+    optimize_program(s, [3], false);
     let pad = Func::named("");
     for b in s.bodies {
         if b.name == "f" {

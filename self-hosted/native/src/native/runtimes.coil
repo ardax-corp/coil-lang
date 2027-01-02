@@ -8,14 +8,17 @@ use io::file::read_text;
 use io::file::write_bytes;
 use io::fs::create_dir_all;
 use link::link::Linked;
+use compiler::memory::Memory;
 use mir::func::Section;
 use mir::read::read_section;
 use mir::write::write_section;
+use native::copies::Copies;
 use native::crew::Orders;
 use native::kept::Kept;
 use native::kept::written;
 use native::machine::Machine;
 use native::hosts::for_hosts;
+use native::program::program_counted;
 use native::program::program_debugged;
 use native::program::program_image;
 use native::program::program_object;
@@ -118,6 +121,19 @@ impl Runtimes {
             l,
             self.of(l, Vec::new())?,
             self.keeper(l, opt, "")?,
+        );
+    }
+
+    /// The same that counts what it copies, where `copies` tells of it.
+    pub fn counted(Linked l, bool opt, int page, Copies copies) -> Result<Plan, string> {
+        return program_counted(
+            self.orders(opt),
+            self.machine,
+            page,
+            l,
+            self.of(l, Vec::new())?,
+            self.keeper(l, opt, "")?,
+            copies,
         );
     }
 

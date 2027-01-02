@@ -29,12 +29,14 @@ use mir::inst::reads;
 use native::code::Code;
 use native::frame::Frame;
 use native::layout::CTX_BAIL;
+use native::machine::Machine;
 use native::plain::Arg;
 use native::plain::Around;
 use native::plain::splice;
 use native::vectors::VectorOp;
 use native::vectors::named;
 use native::whole::Whole;
+use opt::values::fits_single;
 use prelude::num::wrapping_mul;
 
 /// The kinds of a `Bin` and of a `Unary` (`common/src/lane.rs`).
@@ -643,6 +645,77 @@ fn loads_of(VecExpr e, Vec<Ref> out) {
     }
 }
 
+/// The arrays of a loop that hold `float`s for sure: an element of a `float32` is rounded
+/// where it is read, and so is what goes into one.
+fn wide_arrays(VecKind kind) -> Vec<int> {
+    let out: Vec<int> = [];
+    for e in values_of(kind) {
+        unrounded(e, out);
+    }
+    for s in stores_of(kind) {
+        if s.ty == TY_FLOAT && !may_be_single(s.value) {
+            out.push(s.array);
+        }
+    }
+    if let VecKind::Push { out: _, ty, value } = kind {
+        if ty == TY_FLOAT && !may_be_single(value) {
+            out.push(PUSHED);
+        }
+    }
+    return out;
+}
+
+/// The arrays `e` reads a float of that it does not round.
+fn unrounded(VecExpr e, Vec<int> out) {
+    match e {
+        VecExpr::Splat { v: _, ty: _ } => {},
+        VecExpr::Index => {},
+        VecExpr::Load { array, off: _, ty } => {
+            if ty == TY_FLOAT {
+                out.push(array);
+            }
+        },
+        VecExpr::Bin { kind: _, lhs, rhs } => {
+            unrounded(lhs, out);
+            unrounded(rhs, out);
+        },
+        VecExpr::Unary { kind, src } => {
+            if let VecExpr::Load { array: _, off: _, ty: _ } = src {
+                if kind != ROUND32 {
+                    unrounded(src, out);
+                }
+            } else {
+                unrounded(src, out);
+            }
+        },
+        VecExpr::Select { mask, yes, no } => {
+            unrounded(mask, out);
+            unrounded(yes, out);
+            unrounded(no, out);
+        },
+        VecExpr::Fma {
+            ty: _,
+            a,
+            b,
+            c,
+        } => {
+            unrounded(a, out);
+            unrounded(b, out);
+            unrounded(c, out);
+        },
+    }
+}
+
+/// Whether the float `e` may be a `float32`.
+fn may_be_single(VecExpr e) -> bool {
+    return match e {
+        VecExpr::Splat { v: _, ty: _ } => true,
+        VecExpr::Unary { kind, src } => kind == ROUND32 || kind == FNEG && may_be_single(src),
+        VecExpr::Select { mask: _, yes, no } => may_be_single(yes) && may_be_single(no),
+        default => false,
+    };
+}
+
 /// Every `Splat` of `e` whose value is a float.
 fn floats_of(VecExpr e, Vec<int> out) {
     match e {
@@ -936,7 +1009,7 @@ impl Loop {
     }
 
     /// The ways to try, in this order: all in words, the `int`s in bytes, those that are
-    /// only read in bytes, the `float`s as singles.
+    /// only read in bytes, those that may hold `float32`s as such.
     fn layouts() -> Vec<Layout> {
         let words: HashMap<int, int> = HashMap::new();
         let ints: Vec<int> = [];
@@ -983,19 +1056,33 @@ impl Loop {
                 out.push(new Layout(mixed, false));
             }
         }
-        let singles = words;
-        let some = false;
+        if pushed_ty == TY_FLOAT {
+            floats.push(pushed);
+            written.push(pushed);
+        }
+        let wide = wide_arrays(self.kind);
+        let small: Vec<int> = [];
         for a in floats {
-            if !has(ints, a) {
-                singles.insert(a, SINGLES);
-                some = true;
+            if !has(ints, a) && !has(wide, a) && !has(small, a) {
+                small.push(a);
             }
         }
-        if pushed_ty == TY_FLOAT {
-            singles.insert(pushed, SINGLES);
-            some = true;
+        // All of them, and for a loop that makes `float`s of them or them of `float`s only
+        // those on one side.
+        let apart = false;
+        for a in small {
+            apart = apart || has(written, a) != has(written, small[0]);
         }
-        if some {
+        for way in 0..3 {
+            let singles = words;
+            for a in small {
+                if way == 0 || has(written, a) == (way == 1) {
+                    singles.insert(a, SINGLES);
+                }
+            }
+            if small.len() == 0 || way > 0 && !apart {
+                break;
+            }
             if self.unsure().len() > 0 || self.folds32() && self.init.is_none() {
                 out.push(new Layout(singles, true));
             }
@@ -1916,7 +2003,7 @@ impl Loop {
         return match e {
             VecExpr::Splat { v, ty } => ty == TY_FLOAT &&
                                         (match self.known(v) {
-                Option::Some(n) => is_single(n),
+                Option::Some(n) => fits_single(n),
                 Option::None => self.layout.singles,
             }),
             VecExpr::Load { array, off: _, ty: _ } => self.kept(array) == SINGLES,
@@ -1978,7 +2065,7 @@ impl Loop {
                 stores: _,
             } => {
                 let start = match self.init {
-                    Option::Some(n) => is_single(n),
+                    Option::Some(n) => fits_single(n),
                     Option::None => self.layout.singles,
                 };
                 start && (fold == FOLD_ADD32 || fold == FOLD_MUL32) && self.is_narrow(term)
@@ -2421,13 +2508,6 @@ fn byte_of(Option<int> n) -> bool {
     };
 }
 
-/// Whether the float with the bits `n` is one a `float32` can be: a number with few enough
-/// digits, or 0.
-fn is_single(int n) -> bool {
-    let power = n >> 52 & 0x7ff;
-    return n << 1 == 0 || n & 0x1fffffff == 0 && power >= 1023 - 126 && power <= 1023 + 127;
-}
-
 /// Whether a sum or product in `e` may be too large for a word.
 fn may_wrap(VecExpr e, Loop l) -> bool {
     return match e {
@@ -2612,7 +2692,7 @@ class ScanCode {
     pub args: Vec<int>,
 }
 
-fn scan_graph(Frame m, Inst x, Around around) -> Result<Option<ScanCode>, string> {
+fn scan_graph(Frame m, Inst x, Around around, Machine machine) -> Result<Option<ScanCode>, string> {
     if let Op::ByteScan {
         from,
         bound,
@@ -2667,6 +2747,7 @@ fn scan_graph(Frame m, Inst x, Around around) -> Result<Option<ScanCode>, string
             Vec::new(),
             0,
             0,
+            machine,
         );
         s.make(inclusive, streams, expr)?;
         return Result::Ok(Option::Some(new ScanCode(c.finish(Width::I64)?, args)));
@@ -2681,8 +2762,12 @@ const HIGHS: int = LOWS ^ -1;
 
 const ONES: int = 0x0101010101010101;
 
-/// A scan tests eight bytes at a time in one word: the high bit of each byte of the
-/// result says whether it holds there.
+/// A position that no scan reaches.
+const NEVER: int = 0x7fffffffffffffff;
+
+/// A scan tests sixteen bytes at a time in one vector where the machine has them, and far
+/// from the start four vectors at a time. Else it tests eight in one word: the high bit of
+/// each byte of the result says whether it holds there.
 shared class Scan {
     c: Code,
     around: Around,
@@ -2692,12 +2777,13 @@ shared class Scan {
     done: int,
     /// The address of the byte of position 0 of each stream.
     bases: Vec<int>,
-    /// Each scalar in every byte of a word, -1 for one that the code says.
+    /// Each scalar in every byte of a word.
     wide: Vec<int>,
     /// The bytes at hand of each stream.
     bytes: Vec<int>,
     lows: int,
     highs: int,
+    machine: Machine,
 }
 
 impl Scan {
@@ -2754,45 +2840,12 @@ impl Scan {
         let end = c.op(Binary::Add, 0, count);
         let words = c.label();
         let byte = c.label();
-        let hit = c.label();
-        let last = c.with(Binary::Sub, end, 8);
+        self.vectors(streams.len(), e, count, end);
         c.branch_with(c.with(Binary::GeS, count, 8), words, Vec::new(), byte, [0]);
-        // Eight at a time, and at the end the last eight again.
         c.at(words);
-        for v in self.scalars {
-            self
-                .wide
-                .push(
-                    if self.known(v).is_some() {
-                        -1
-                    } else {
-                        c.with(Binary::Mul, self.input(v), ONES)
-                    },
-                );
-        }
-        self.lows = c.int(LOWS);
-        self.highs = c.int(HIGHS);
-        let eight = c.label();
-        c.jump(eight, [0]);
-        let p = c.start(eight, [Width::I64]);
-        self.bytes = [];
-        for b in self.bases {
-            self.bytes.push(c.load(c.op(Binary::Add, b, p), 0));
-        }
-        let mask = c.op(Binary::And, self.mask(e), self.highs);
-        let none = c.label();
-        c.branch_with(c.with(Binary::Ne, mask, 0), hit, [p, mask], none, [p]);
-        p = c.start(none, [Width::I64]);
-        let next = c.with(Binary::Add, p, 8);
-        let over = c.label();
-        c.branch_with(c.op(Binary::LeS, next, last), eight, [next], over, [next]);
-        next = c.start(over, [Width::I64]);
-        c.branch_with(c.op(Binary::LtS, next, end), eight, [last], self.done, [end]);
-        let at = c.start(hit, [Width::I64, Width::I64]);
-        let bit = c.push(Node::Unary(Unary::Ctz, at + 1));
-        c.jump(self.done, [c.op(Binary::Add, at, c.with(Binary::ShrU, bit, 3))]);
+        self.words(e, end);
         // Fewer than eight: one at a time.
-        p = c.start(byte, [Width::I64]);
+        let p = c.start(byte, [Width::I64]);
         self.bytes = [];
         for b in self.bases {
             self.bytes.push(c.load8(c.op(Binary::Add, b, p), 0));
@@ -2800,10 +2853,151 @@ impl Scan {
         let on = c.label();
         c.branch_with(self.holds(e), self.done, [p], on, [p]);
         p = c.start(on, [Width::I64]);
-        next = c.with(Binary::Add, p, 1);
+        let next = c.with(Binary::Add, p, 1);
         c.branch_with(c.op(Binary::LtS, next, end), byte, [next], self.done, [end]);
         c.ret(c.start(self.done, [Width::I64]));
         return Result::Ok(());
+    }
+
+    /// Each scalar in every byte of a word.
+    fn spread() {
+        let c = self.c;
+        self.wide = [];
+        for v in self.scalars {
+            self
+                .wide
+                .push(
+                    if let Option::Some(n) = self.known(v) {
+                        c.int(wrapping_mul(n, ONES))
+                    } else {
+                        c.with(Binary::Mul, self.input(v), ONES)
+                    },
+                );
+        }
+    }
+
+    /// Eight at a time, and at the end the last eight again.
+    fn words(LaneExpr e, int end) {
+        let c = self.c;
+        let last = c.with(Binary::Sub, end, 8);
+        self.spread();
+        self.lows = c.int(LOWS);
+        self.highs = c.int(HIGHS);
+        let eight = c.label();
+        let hit = c.label();
+        let none = c.label();
+        let over = c.label();
+        c.jump(eight, [0]);
+        let p = c.start(eight, [Width::I64]);
+        self.bytes = [];
+        for b in self.bases {
+            self.bytes.push(c.load(c.op(Binary::Add, b, p), 0));
+        }
+        let mask = c.op(Binary::And, self.mask(e), self.highs);
+        c.branch_with(c.with(Binary::Ne, mask, 0), hit, [p, mask], none, [p]);
+        p = c.start(none, [Width::I64]);
+        let next = c.with(Binary::Add, p, 8);
+        c.branch_with(c.op(Binary::LeS, next, last), eight, [next], over, [next]);
+        next = c.start(over, [Width::I64]);
+        c.branch_with(c.op(Binary::LtS, next, end), eight, [last], self.done, [end]);
+        let at = c.start(hit, [Width::I64, Width::I64]);
+        let bit = c.push(Node::Unary(Unary::Ctz, at + 1));
+        c.jump(self.done, [c.op(Binary::Add, at, c.with(Binary::ShrU, bit, 3))]);
+    }
+
+    /// Sixteen at a time where there are as many, and at the end the last sixteen again.
+    /// Goes on behind itself with fewer, or where the machine has no such vectors.
+    fn vectors(int streams, LaneExpr e, int count, int end) {
+        let c = self.c;
+        let scalars = self.scalars.len();
+        // The bits of the bytes where it does not hold, where those take less.
+        let not = inversions(e, true) < inversions(e, false);
+        let flips = if not {
+            0xffff
+        } else {
+            0
+        };
+        let one = tests_of(streams, scalars, e, 1, not);
+        let four = tests_of(streams, scalars, e, 4, not);
+        if !self.machine.packs(one) {
+            return;
+        }
+        let many = self.machine.packs(four);
+        let enough = c.label();
+        let few = c.label();
+        c.branch(c.with(Binary::GeS, count, 16), enough, few);
+        c.at(enough);
+        let last = c.with(Binary::Sub, end, 16);
+        let last_four = c.with(Binary::Sub, end, 64);
+        self.spread();
+        let out = c.push(Node::AlignedSlot(16, 16));
+        let all: Vec<int> = [];
+        for w in self.wide {
+            let slot = c.push(Node::AlignedSlot(16, 16));
+            c.store(slot, 0, w);
+            c.store(slot, 8, w);
+            all.push(slot);
+        }
+        let round = c.label();
+        let hit = c.label();
+        let none = c.label();
+        let go = c.label();
+        let over = c.label();
+        // One vector at a time before `near`, then four at a time until one of them has it.
+        let pair: Vec<Width> = [Width::I64, Width::I64];
+        c.jump(round, [0, c.with(Binary::Add, 0, 16)]);
+        let p = c.start(round, pair);
+        let near = p + 1;
+        let bits = self.tested(one, out, p, all, flips);
+        c.branch_with(c.with(Binary::Ne, bits, 0), hit, [p, bits], none, [p, near]);
+        p = c.start(none, pair);
+        near = p + 1;
+        let next = c.with(Binary::Add, p, 16);
+        if many {
+            let ahead = c.label();
+            let far = c.label();
+            let clear = c.label();
+            c.branch_with(c.op(Binary::GeS, next, near), ahead, [next], go, [next, near]);
+            p = c.start(ahead, [Width::I64]);
+            c.branch_with(c.op(Binary::LeS, p, last_four), far, [p], go, [p, c.int(NEVER)]);
+            p = c.start(far, [Width::I64]);
+            bits = self.tested(four, out, p, all, flips);
+            near = c.with(Binary::Add, p, 64);
+            c.branch_with(c.with(Binary::Ne, bits, 0), round, [p, near], clear, [near]);
+            p = c.start(clear, [Width::I64]);
+            c.jump(ahead, [p]);
+        } else {
+            c.jump(go, [next, near]);
+        }
+        p = c.start(go, pair);
+        c.branch_with(c.op(Binary::LeS, p, last), round, [p, p + 1], over, [p, p + 1]);
+        p = c.start(over, pair);
+        c.branch_with(c.op(Binary::LtS, p, end), round, [last, p + 1], self.done, [end]);
+        let at = c.start(hit, pair);
+        c.jump(self.done, [c.op(Binary::Add, at, c.push(Node::Unary(Unary::Ctz, at + 1)))]);
+        c.at(few);
+    }
+
+    /// The bits of the bytes from `p` on that `k` gives, with `flips` the other way.
+    fn tested(Kernel k, int out, int p, Vec<int> scalars, int flips) -> int {
+        let c = self.c;
+        let args: Vec<int> = [out];
+        let at = 0;
+        while args.len() + scalars.len() <= k.inputs {
+            for b in self.bases {
+                args.push(c.with(Binary::Add, c.op(Binary::Add, b, p), at));
+            }
+            at += 16;
+        }
+        for slot in scalars {
+            args.push(slot);
+        }
+        let bits = c.load32(c.push(Node::Vector(k, args)), 0);
+        return if flips == 0 {
+            bits
+        } else {
+            c.with(Binary::Xor, bits, flips)
+        };
     }
 
     /// The condition that `e` holds of the bytes at hand, one of each stream.
@@ -2881,10 +3075,7 @@ impl Scan {
     fn all(LaneVal v) -> int {
         return match v {
             LaneVal::Stream(k) => self.bytes[k],
-            LaneVal::Scalar(k) => match self.known(self.scalars[k]) {
-                Option::Some(n) => self.c.int(wrapping_mul(n, ONES)),
-                Option::None => self.wide[k],
-            },
+            LaneVal::Scalar(k) => self.wide[k],
         };
     }
 
@@ -2913,9 +3104,112 @@ impl Scan {
     }
 }
 
+/// Gives a bit for each byte where `e` holds in one of `copies` vectors, or with `not`
+/// where it holds in none. It takes the streams of each, and then the scalars.
+fn tests_of(int streams, int scalars, LaneExpr e, int copies, bool not) -> Kernel {
+    let k = Kernel::new(Shape::I8x16, streams * copies + scalars);
+    let any = -1;
+    for i in 0..copies {
+        let one = lanes_of(k, streams * i, streams * copies, e, not);
+        any = if any < 0 {
+            one
+        } else {
+            k.push(Step::Apply(either(not, Binary::And, Binary::Or), any, one))
+        };
+    }
+    k.output = k.push(Step::Mask(any));
+    return k;
+}
+
+/// Adds to `k` the lanes where `e` holds, or with `not` where it does not.
+fn lanes_of(Kernel k, int streams, int scalars, LaneExpr e, bool not) -> int {
+    let step = match e {
+        LaneExpr::Const(b) => Step::Apply(either(b != not, Binary::Eq, Binary::Ne), 0, 0),
+        LaneExpr::Cmp(op, a, b) => {
+            let order = order_of(op);
+            Step::Apply(
+                either(not, opposite(order), order),
+                lane_of(streams, scalars, a),
+                lane_of(streams, scalars, b),
+            )
+        },
+        LaneExpr::And(a, b) => {
+            let x = lanes_of(k, streams, scalars, a, not);
+            let y = lanes_of(k, streams, scalars, b, not);
+            Step::Apply(either(not, Binary::Or, Binary::And), x, y)
+        },
+        LaneExpr::Or(a, b) => {
+            let x = lanes_of(k, streams, scalars, a, not);
+            let y = lanes_of(k, streams, scalars, b, not);
+            Step::Apply(either(not, Binary::And, Binary::Or), x, y)
+        },
+        LaneExpr::Not(a) => {
+            return lanes_of(k, streams, scalars, a, !not);
+        },
+    };
+    return k.push(step);
+}
+
+/// How many comparisons of `e`, or with `not` of its opposite, an instruction makes only
+/// the other way round.
+fn inversions(LaneExpr e, bool not) -> int {
+    return match e {
+        LaneExpr::Const(_) => 0,
+        LaneExpr::Cmp(op, _, _) => {
+            let order = order_of(op);
+            let made = either(not, opposite(order), order);
+            if made == Binary::Ne || made == Binary::LeU || made == Binary::GeU {
+                1
+            } else {
+                0
+            }
+        },
+        LaneExpr::And(a, b) => inversions(a, not) + inversions(b, not),
+        LaneExpr::Or(a, b) => inversions(a, not) + inversions(b, not),
+        LaneExpr::Not(a) => inversions(a, !not),
+    };
+}
+
+fn either(bool first, Binary a, Binary b) -> Binary {
+    return if first {
+        a
+    } else {
+        b
+    };
+}
+
+fn lane_of(int streams, int scalars, LaneVal v) -> int {
+    return match v {
+        LaneVal::Stream(k) => streams + k,
+        LaneVal::Scalar(k) => scalars + k,
+    };
+}
+
+/// The comparison that holds where `op` does not.
+fn opposite(Binary op) -> Binary {
+    return match op {
+        Binary::LtU => Binary::GeU,
+        Binary::LeU => Binary::GtU,
+        Binary::GtU => Binary::LeU,
+        Binary::GeU => Binary::LtU,
+        Binary::Eq => Binary::Ne,
+        default => Binary::Eq,
+    };
+}
+
+/// The order of two bytes, which have no sign.
+static let BYTE_ORDERS: Vec<Binary> = [
+    Binary::LtU,
+    Binary::LeU,
+    Binary::GtU,
+    Binary::GeU,
+    Binary::Eq,
+    Binary::Ne,
+];
+
 fn order_of(CmpOp op) -> Binary {
     let at: int = op;
-    return WORD_ORDERS[if at >= 6 {
+    return BYTE_ORDERS[if at >= 6 {
         at - 6
     } else {
         at

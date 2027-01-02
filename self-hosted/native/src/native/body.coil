@@ -1,7 +1,9 @@
 // The code of a function of the program: each operation of MIR by what the runtime has
 // for it, with a way out where the operation may end in a panic.
+use armature::graph::Exit;
 use armature::graph::Graph;
 use armature::ir::Binary;
+use armature::ir::Conversion;
 use armature::ir::Node;
 use armature::ir::Prototype;
 use armature::ir::Width;
@@ -20,12 +22,21 @@ use mir::inst::Term;
 use mir::inst::defines;
 use mir::inst::Ty;
 use mir::inst::UnaryOp;
-use native::buffers::{BUFFER_GET, BUFFER_SET, cell_read, cell_write};
+use native::buffers::BUFFER_GET;
+use native::buffers::BUFFER_SET;
+use native::buffers::cell_read;
+use native::buffers::cell_write;
 use native::calls::Caller;
 use native::calls::extern_call;
 use native::calls::ffi_op;
 use native::code::Code;
+use native::copies::count_copy;
+use native::copies::count_name;
 use native::frame::Frame;
+use native::frame::constants;
+use native::fresh::BEHIND;
+use native::fresh::Fresh;
+use native::fresh::INSIDE;
 use native::homes::Due;
 use native::homes::Held;
 use native::layout::CTX_RESUME;
@@ -36,11 +47,15 @@ use native::layout::CTX_GC_DUE;
 use native::layout::CTX_GEN_HOMES;
 use native::layout::CTX_GEN_MASK;
 use native::layout::CTX_RET_HI;
+use native::layout::CTX_RT;
 use native::layout::CTX_STACK_LIMIT;
 use native::layout::CTX_STATICS;
 use native::layout::CTX_STRING_CACHE;
 use native::layout::CTX_TRAP;
 use native::layout::CTX_YIELD_MORE;
+use native::layout::RT_UNITS;
+use native::layout::SLOTS;
+use native::layout::UNITS;
 use native::loops::loop_graph;
 use native::loops::scan_graph;
 use native::plain::Arg;
@@ -54,15 +69,34 @@ use native::values::entrance;
 use native::values::entrance_graph;
 use native::values::taking;
 use native::vectors::vector_op;
-use native::ranges::{LONGEST, Ranges};
+use native::ranges::LONGEST;
+use native::ranges::Ranges;
 use native::stops::AT_OPERATION;
 use native::stops::HOOK;
 use native::stops::LEAVES;
 use native::stops::NOT_SET;
+use native::steps::CODE as STEP_CODE;
+use native::steps::DONE;
+use native::steps::HOMES;
+use native::steps::IS_DONE;
+use native::steps::MASK;
+use native::steps::MISSING;
+use native::steps::PHASE;
+use native::steps::RECORD;
+use native::steps::RUNNING;
+use native::steps::SEND;
+use native::steps::Steps;
+use native::steps::SUSPENDED;
+use native::steps::WAITS_AT;
+use native::steps::WORDS as RECORD_WORDS;
+use native::steps::is_generator;
+use native::steps::steps_of;
 use native::whole::Whole;
 use native::whole::result_width;
 use native::whole::body_name;
 use native::whole::counted_homes;
+use native::whole::ends_with;
+use native::whole::is_packed;
 use native::whole::makes_objects;
 use native::whole::may_release;
 use native::whole::pad_name;
@@ -70,11 +104,13 @@ use native::constants::table_symbol;
 use native::cold::COLD;
 use native::names::BARE;
 use native::names::INLINE_SLOTS;
-use native::names::{FRAME_ARRAY, FRAME_ARRAY_STORE};
+use native::names::FRAME_ARRAY;
+use native::names::FRAME_ARRAY_STORE;
 use native::names::TABLE;
 use native::names::TABLE_LOAD;
 use native::names::ALL_BYTES;
 use native::names::BYTES;
+use native::names::FLOAT_ITEMS;
 use native::names::VIEW;
 use native::names::VIEW_LOAD;
 use native::names::VIEW_STORE;
@@ -86,7 +122,7 @@ use native::waits::DROP;
 use native::waits::HOW;
 use native::waits::KEPT;
 use native::waits::LEAVING;
-use native::waits::RECORD;
+use native::waits::RECORD as KEEPS;
 use native::waits::Waits;
 use native::whole::waits_with_release;
 use opt::shape::holds;
@@ -118,6 +154,10 @@ const NO_SITE: int = 0xffffffff;
 /// What a frame without counted words says it has, as a generator waits.
 const EMPTY_FRAME: int = 8;
 
+/// The words of the record of a generator without a stack, and those of a function with too
+/// many parameters: its second parameter.
+const WORDS_OF: int = 1;
+
 /// A shape comes with the words of an element.
 const SHAPED: int = 0x100;
 
@@ -144,6 +184,8 @@ const MOST: int = 9223372036854775807;
 /// In an object: the byte of its kind is first.
 const FLAGS: int = 1;
 
+const COUNT: int = 4;
+
 const PINNED: int = 16;
 
 const KIND_INSTANCE: int = 2;
@@ -160,6 +202,8 @@ const KEEPS_WORDS: int = 0;
 const KEEPS_BYTES: int = 1;
 
 const KEEPS_LANES: int = 2;
+
+const KEEPS_SINGLES: int = 3;
 
 const ELEMENTS_AT: int = 16;
 
@@ -180,17 +224,12 @@ const MAP_FIND: int = 218;
 
 const MAP_UPSERT: int = 219;
 
-/// The most words an object has inside.
-const INSIDE: int = 4;
-
 /// The module of `native::fast`, as symbols name it.
 const OWN: string = "coil_rt::";
 
 const ENUM_TAG: int = 8;
 
 const STORAGE: int = 16;
-
-const SLOTS: int = 24;
 
 static let CORO_CLOSE: int = host_id("coro_close");
 
@@ -228,6 +267,11 @@ class Other {
     pub value: int,
     pub bail: int,
     pub layout: int,
+    /// Whether the element is a float, and whether that is one of 32 bits in the code.
+    pub floats: bool,
+    pub narrow: bool,
+    /// How many elements of 32 bits the array has, for a float; `len` are those of 64.
+    pub small: int,
 }
 
 /// The words of an element.
@@ -251,33 +295,40 @@ fn body_code(Whole w, int index, Func f, bool pad) -> Result<(Code, Width), stri
     if f.refusal.is_some() {
         raise f.name + ": the compiler gives it no native code";
     }
-    let widths: Vec<Width> = [Width::I64];
-    if pad {
-        widths.push(Width::I64);
-    } else {
-        for p in f.params {
-            widths
-                .push(
-                    if f.ty(p) == Ty::F64 {
-                        Width::F64
-                    } else {
-                        Width::I64
-                    },
-                );
+    let steps: Option<Steps> = Option::None;
+    if !pad && is_generator(f) {
+        w.record = -1;
+        // The runtime goes on with each generator of a module of WebAssembly in one way, that of
+        // `native::waits`.
+        if w.trail.is_none() && !w.program.machine.is_wasm() {
+            steps = steps_of(f, constants(f).has);
         }
-        if f.ret_more.len() > 0 {
-            widths.push(Width::I64);
+        if let Option::Some(s) = steps {
+            w.record = s.words;
         }
+    }
+    let widths: Vec<Width> = [Width::I64, Width::I64];
+    if !pad && steps.is_none() {
+        widths = w.callee(index).prototype().params;
     }
     let c = Code::new(widths);
     c.trail = w.trail;
     let m = Frame::new(f, c);
+    let width = if steps.is_some() {
+        Width::I64
+    } else {
+        result_width(f)
+    };
     let b = new Maker(
         m,
         w,
         index,
         pad,
+        width,
+        steps,
+        [],
         -1,
+        0,
         -1,
         -1,
         -1,
@@ -296,13 +347,16 @@ fn body_code(Whole w, int index, Func f, bool pad) -> Result<(Code, Width), stri
         -1,
         -1,
         Ranges::new(m),
+        HashMap::new(),
         0,
+        -1,
         -1,
         Option::None,
         [],
+        Fresh::of(f),
     );
     b.write()?;
-    return Result::Ok((c, result_width(f)));
+    return Result::Ok((c, width));
 }
 
 shared class Maker {
@@ -310,8 +364,15 @@ shared class Maker {
     w: Whole,
     index: int,
     pad: bool,
-    /// The address of the words a panic finds, -1 for none.
+    /// How it gives its result.
+    width: Width,
+    /// How it keeps what it needs later, for a generator without a stack, and where each
+    /// `yield` so far goes on.
+    steps: Option<Steps>,
+    turns: Vec<int>,
+    /// The words a panic finds are so many bytes after this address, -1 for none.
     homes: int,
+    homes_off: int,
     /// Where from `base` the words for a call are, how many there are, and where the record
     /// is that says where the function is; -1 for none.
     room: int,
@@ -342,14 +403,20 @@ shared class Maker {
     /// The address of all the function has in memory, or -1: the homes are the first of it.
     base: int,
     ranges: Ranges,
-    /// The block it is at.
+    /// How many elements of 32 bits the array has of each view for floats, by the value that
+    /// says how many of 64.
+    small: HashMap<int, int>,
+    /// The block it is at, and the generator that the operation before this one resumed.
     block_now: int,
+    resumed: int,
     /// The address of the record that a debugger has of the frame (`native::stops`), or -1.
     note: int,
     /// Where it has to leave to wait: its calls that may, and for each the label of the way
     /// back and that of the call.
     waits: Option<Waits>,
     backs: Vec<(int, int)>,
+    /// The objects it makes itself.
+    fresh: Fresh,
 }
 
 impl Caller for Maker {
@@ -392,11 +459,18 @@ impl Maker {
         let c = m.c;
         let f = m.f;
         self.has = self.rooms();
-        let own = if self.pad {
+        let own = if self.pad || self.steps.is_some() {
             0
         } else {
             f.homes.len()
         };
+        if let Option::Some(s) = self.steps {
+            m.keep(WORDS_OF, s.places);
+            if f.homes.len() > 0 {
+                self.homes = WORDS_OF;
+                self.homes_off = 8 * f.params.len();
+            }
+        }
         let at = 8 * own;
         if self.has > 0 {
             self.room = at;
@@ -438,7 +512,7 @@ impl Maker {
         }
         self.clear_locals();
         self.begin_stops();
-        self.start();
+        let waits = self.start();
         let heads = m.heads();
         for b in m.order {
             m.enter(b);
@@ -453,6 +527,11 @@ impl Maker {
                 t.back_to(x.label);
             }
             self.long_way(x);
+        }
+        if let Option::Some(w) = waits {
+            let (at, label) = w;
+            c.at(label);
+            self.turn(at, 1, self.turns.len() + 1);
         }
         for x in self.ways {
             if !c.wanted[x.label] {
@@ -477,7 +556,7 @@ impl Maker {
         let _ = c.call("coil_native_unwind", [0, first, first + 1]);
         if f.cleanup.is_some() && self.homes >= 0 {
             let pad = c.push(Node::Address(pad_name(self.index)));
-            let _ = c.call("coil_native_defer", [0, pad, self.homes, c.int(f.homes.len())]);
+            let _ = c.call("coil_native_defer", [0, pad, self.own_homes(), c.int(f.homes.len())]);
         }
         self.give(c.int(0), c.int(0));
         return Result::Ok(());
@@ -549,7 +628,7 @@ impl Maker {
         let c = self.m.c;
         self.done();
         c.ret(
-            match result_width(self.m.f) {
+            match self.width {
                 Width::I64Pair => c.push(Node::Words(lo, hi)),
                 Width::F64 => c.float(lo),
                 default => lo,
@@ -697,13 +776,87 @@ impl Maker {
         return first;
     }
 
-    /// The first block: where things are, and whether there is stack left.
-    fn start() {
+    /// The address of the homes.
+    fn own_homes() -> int {
+        return if self.homes_off == 0 {
+            self.homes
+        } else {
+            self.m.c.with(Binary::Add, self.homes, self.homes_off)
+        };
+    }
+
+    /// Goes on behind that one of the `yield`s from `low` to before `high` with number `at`.
+    fn turn(int at, int low, int high) {
+        let c = self.m.c;
+        if high - low <= 1 {
+            if high > low {
+                c.jump(self.turns[low - 1], Vec::new());
+            } else {
+                c.stop();
+            }
+            return;
+        }
+        let middle = (low + high) / 2;
+        let first = c.label();
+        let second = c.label();
+        c.branch(c.with(Binary::LtU, at, middle), first, second);
+        self.m.at(first);
+        self.turn(at, low, middle);
+        self.m.at(second);
+        self.turn(at, middle, high);
+    }
+
+    /// Reads the parameters that come as words in memory.
+    fn unpack() {
+        let m = self.m;
+        let c = m.c;
+        for i in 0..m.f.params.len() {
+            let p = m.f.params[i];
+            if !m.stays(p) {
+                let word = c.load(WORDS_OF, 8 * i);
+                if m.f.ty(p) == Ty::Bool {
+                    word = c.word(c.with(Binary::Eq, c.with(Binary::And, word, 0xff), 1));
+                }
+                m.set_word(p, word);
+            }
+            self.keep_local(p);
+        }
+    }
+
+    /// What the record of a generator without a stack holds as it starts: its parameters,
+    /// and zeros.
+    fn begin_steps() {
         let m = self.m;
         let c = m.c;
         let f = m.f;
+        self.unpack();
+        if let Option::Some(bits) = counted_homes(f) {
+            if self.homes >= 0 || bits == 0 {
+                let at = if self.homes >= 0 {
+                    self.own_homes()
+                } else {
+                    c.int(EMPTY_FRAME)
+                };
+                c.store(WORDS_OF, HOMES, at);
+                c.store(WORDS_OF, MASK, c.int(bits));
+            }
+        }
+    }
+
+    /// The first block: where things are, and whether there is stack left. For a generator
+    /// without a stack, gives the number of the `yield` it waits at, and the label of what
+    /// goes on there.
+    fn start() -> Option<(int, int)> {
+        let m = self.m;
+        let c = m.c;
+        let f = m.f;
+        let waits: Option<(int, int)> = Option::None;
         if self.pad {
             self.homes = 1;
+        } else if self.steps.is_some() {
+            let at = c.load(WORDS_OF, WAITS_AT);
+            c.store(WORDS_OF, WAITS_AT, c.int(0));
+            waits = Option::Some((at, c.label()));
         } else {
             if f.homes.len() > 0 {
                 for h in 0..f.homes.len() {
@@ -711,10 +864,15 @@ impl Maker {
                 }
             }
             let next = 1;
-            for p in f.params {
-                m.set(p, next);
-                self.keep_local(p);
-                next += 1;
+            if is_packed(f.params.len()) {
+                self.unpack();
+                next = 2;
+            } else {
+                for p in f.params {
+                    m.set(p, next);
+                    self.keep_local(p);
+                    next += 1;
+                }
             }
             if f.ret_more.len() > 0 {
                 self.more = next;
@@ -728,15 +886,23 @@ impl Maker {
         };
         let low = c.op(Binary::LtU, here, c.load(0, CTX_STACK_LIMIT));
         self.stop_if(low, TRAP_STACK);
+        if let Option::Some(w) = waits {
+            let (at, label) = w;
+            let first = c.label();
+            c.branch(c.with(Binary::Ne, at, 0), label, first);
+            m.at(first);
+            self.begin_steps();
+        }
         self.site = -1;
         self.collects = !self.pad && self.w.makes[self.index];
         if self.collects {
-            self.poll();
+            self.poll(false);
         }
         c.jump(m.labels[f.entry], Vec::new());
         if let Option::Some(t) = c.trail {
             t.opened();
         }
+        return waits;
     }
 
     /// Starts to note where the code comes from, if that is wanted. The locals get words of
@@ -832,13 +998,23 @@ impl Maker {
         let c = self.m.c;
         self.at = Option::None;
         self.site = -1;
-        if self.collects && owes || self.w.around.shares {
-            self.poll();
+        if self.w.around.shares {
+            // Who stops this thread says that a collection is due too (`limit_stop`).
+            self.poll(self.w.stops);
+            return;
+        }
+        if self.collects && owes {
+            self.poll(false);
         }
         if self.w.stops {
-            let here = c.push(Node::StackSlot(8));
-            self.stop_if(c.op(Binary::LtU, here, c.load(0, CTX_STACK_LIMIT)), TRAP_STACK);
+            self.stop_if(self.is_low(), TRAP_STACK);
         }
+    }
+
+    /// Whether the stack is at its limit, which whoever stops the thread puts above it.
+    fn is_low() -> int {
+        let c = self.m.c;
+        return c.op(Binary::LtU, c.push(Node::StackSlot(8)), c.load(0, CTX_STACK_LIMIT));
     }
 
     /// Whether something in the loop with head `b` may leave a collection due. The blocks of
@@ -921,8 +1097,12 @@ impl Maker {
                 hi: _,
                 more,
                 target: _,
-                args: _,
-            } => more.len(),
+                args,
+            } => if is_packed(args.len()) && args.len() > more.len() {
+                args.len()
+            } else {
+                more.len()
+            },
             Op::HostInvoke {
                 hi: _,
                 id,
@@ -991,6 +1171,7 @@ impl Maker {
 
     fn block(int b) -> Result<unit, string> {
         self.block_now = b;
+        self.resumed = -1;
         let m = self.m;
         let f = m.f;
         // The look at what a release left due waits until the counts are right.
@@ -1016,19 +1197,27 @@ impl Maker {
             self.place(self.loc_of(x.dest));
             if owed && !waits_with_release(x.op) {
                 owed = false;
-                self.poll();
+                self.poll(false);
             }
             if let Op::Phi { ty: _, args: _ } = x.op {} else {
                 self.ask(b, many - 1);
             }
-            if many == f.blocks[b].insts.len() && self.ends_with(b, x) {
-                return Result::Ok(());
-            }
             if is_one_of(handed, x.dest) {
                 continue;
             }
+            if many == f.blocks[b].insts.len() && self.takes_frame(b) {
+                if self.polls {
+                    self.poll(false);
+                }
+                self.hand_over(x.op);
+                return Result::Ok(());
+            }
             if !m.plain(x) {
-                self.op(x)?;
+                if self.w.program.copies {
+                    self.op_counted(x)?;
+                } else {
+                    self.op(x)?;
+                }
             }
             if m.c.trail.is_some() {
                 for v in defines(x) {
@@ -1045,10 +1234,43 @@ impl Maker {
         }
         self.place(find(f.term_locs, b));
         if owed {
-            self.poll();
+            self.poll(false);
         }
         self.ask(b, many);
         self.end(b, f.blocks[b].end());
+        return Result::Ok(());
+    }
+
+    /// `op` where the program counts what it copies.
+    fn op_counted(Inst x) -> Result<unit, string> {
+        let c = self.m.c;
+        match x.op {
+            Op::Cow { src, unique: _, field: Option::Some(i) } => {
+                let was = self.fast("fast_was_field", [self.arg(src), Arg::Is(i)])?;
+                self.op(x)?;
+                let now = self.fast("fast_was_field", [self.arg(src), Arg::Is(i)])?;
+                count_copy(c, self.numbered(self.here()), was, now);
+            },
+            Op::Cow { src, unique, field: Option::None } => {
+                self.op(x)?;
+                if unique {
+                    count_copy(
+                        c,
+                        self.numbered(self.here()),
+                        self.m.word(src),
+                        self.m.word(x.dest),
+                    );
+                } else {
+                    count_name(c);
+                }
+            },
+            Op::CowIndex { array, index } => {
+                let was = self.fast("fast_was_index", [self.arg(array), self.arg(index)])?;
+                self.op(x)?;
+                count_copy(c, self.numbered(self.here()), was, self.m.word(x.dest));
+            },
+            default => self.op(x)?,
+        }
         return Result::Ok(());
     }
 
@@ -1062,14 +1284,14 @@ impl Maker {
                 if self.polls {
                     self.at = Option::None;
                     self.site = -1;
-                    self.poll();
+                    self.poll(false);
                 }
                 let k = 0;
                 for v in more {
                     c.store(self.more, 8 * k, m.word(v));
                     k += 1;
                 }
-                if result_width(m.f) == Width::F64 {
+                if self.width == Width::F64 {
                     let r = m.float(lo.unwrap_or(-1));
                     self.done();
                     c.ret(r);
@@ -1241,8 +1463,9 @@ impl Maker {
         self.stop_if(c.with(Binary::Ne, c.load(0, CTX_BAIL), 0), TRAP_HELPER);
     }
 
-    /// Runs the `drop`s that are due.
-    fn poll() {
+    /// Runs the `drop`s that are due. With `stops`, looks then whether the thread has to
+    /// stop.
+    fn poll(bool stops) {
         let m = self.m;
         let c = m.c;
         let due = c.label();
@@ -1261,6 +1484,9 @@ impl Maker {
             self.unsay(before);
         }
         self.leave();
+        if stops {
+            self.stop_if(self.is_low(), TRAP_STACK);
+        }
         c.jump(next, Vec::new());
         m.at(next);
     }
@@ -1356,6 +1582,13 @@ impl Maker {
     // What the operations do.
 
     fn op(Inst x) -> Result<unit, string> {
+        match x.op {
+            Op::ResumeWord { index: _ } => {},
+            Op::DoneCoro { handle: _ } => {},
+            default => {
+                self.resumed = -1;
+            },
+        }
         let m = self.m;
         let c = m.c;
         let f = m.f;
@@ -1383,6 +1616,14 @@ impl Maker {
             Op::ClearWord { value: _ } => m.fix(x.dest, 0),
             Op::GcBarrier { object } => self.put(x.dest, m.word(object)),
             Op::RcInc { src, guard } => {
+                // The first owner of an object that is counted.
+                if self.fresh.first[x.dest] &&
+                   self.w.around.born >> 32 == 0 &&
+                   !holds(f.sets.region_allocs, src) {
+                    c.store32(m.word(src), COUNT, c.int(1));
+                    m.fix(x.dest, 0);
+                    return Result::Ok(());
+                }
                 return self.count(x.dest, src, guard, 0);
             },
             Op::RcDec { src, guard } => {
@@ -1481,7 +1722,7 @@ impl Maker {
                         self.held[home] = new Held(x.is, x.is);
                     }
                 }
-                self.put(x.dest, c.load(self.homes, 8 * home));
+                self.put(x.dest, c.load(self.homes, self.homes_off + 8 * home));
             },
             Op::HomeStore { home, value } => {
                 let write = true;
@@ -1493,7 +1734,7 @@ impl Maker {
                     }
                 }
                 if write {
-                    c.store(self.homes, 8 * home, m.word(value));
+                    c.store(self.homes, self.homes_off + 8 * home, m.word(value));
                 }
                 m.fix(x.dest, 0);
             },
@@ -1599,18 +1840,24 @@ impl Maker {
             Op::CowPin { src } => self.pin(x.dest, src),
             Op::CowUnpin { src, saved } => self.unpin(x.dest, src, saved),
             Op::ResumeCoro { handle, send } => {
-                let given: Vec<int> = [m.word(handle), c.int(0), c.int(0)];
-                if let Option::Some(v) = send {
-                    given = [m.word(handle), m.word(v), c.int(1)];
-                }
-                let n = self.may_wait(self.w.tasks);
-                let before = self.say();
-                let r = self.run("coil_native_resume", given);
-                self.unsay(before);
-                self.put(x.dest, self.waited(n, r, How::Resumes, -1));
+                let r = if let Option::Some(v) = send {
+                    self.resume(m.word(handle), m.word(v), c.int(1))
+                } else {
+                    self.resume(m.word(handle), c.int(0), c.int(0))
+                };
+                self.put(x.dest, r);
+                self.resumed = handle;
+                return Result::Ok(());
             },
             Op::DoneCoro { handle } => {
-                self.put(x.dest, self.run("coil_native_coro_done", [m.word(handle)]));
+                self.put(
+                    x.dest,
+                    if handle == self.resumed {
+                        self.is_done(handle)
+                    } else {
+                        self.run("coil_native_coro_done", [m.word(handle)])
+                    },
+                );
             },
             Op::Yield { value, from, receive, missing } => {
                 if from {
@@ -1618,7 +1865,7 @@ impl Maker {
                     return Result::Ok(());
                 }
                 let r = self.gives(m.word(value));
-                let none = c.load(0, CTX_RET_HI);
+                let none = self.unsent();
                 self.leave();
                 self.put(x.dest, r);
                 if let Option::Some(v) = missing {
@@ -1705,7 +1952,12 @@ impl Maker {
     fn in_place(Inst x) -> Result<bool, string> {
         match x.op {
             Op::Index { array, index, unchecked: _ } => {
-                self.put(x.dest, self.fast("fast_index", [self.arg(array), self.arg(index)])?);
+                let by = if self.m.f.ty(x.dest) == Ty::F64 {
+                    "fast_index_float"
+                } else {
+                    "fast_index"
+                };
+                self.put(x.dest, self.fast(by, [self.arg(array), self.arg(index)])?);
             },
             Op::ArrayLen { array } => {
                 let c = self.m.c;
@@ -1721,7 +1973,12 @@ impl Maker {
             } => {
                 let given: Vec<Arg> = [self.arg(array), self.arg(index), self.arg(value)];
                 if self.numeric(value, scalar) {
-                    let _ = self.fast("fast_store_number", given)?;
+                    let by = if self.m.f.ty(value) == Ty::F64 {
+                        "fast_store_float"
+                    } else {
+                        "fast_store_number"
+                    };
+                    let _ = self.fast(by, given)?;
                     self.release(owned);
                 } else if self.counted(value) {
                     given.push(Arg::Is(one(owned == Option::Some(value))));
@@ -1743,7 +2000,21 @@ impl Maker {
                 owned,
             } => {
                 let given: Vec<Arg> = [self.arg(object), Arg::Is(index), self.arg(value)];
-                if self.numeric(value, scalar) {
+                let words = self.fresh.words[object];
+                let plain = self.numeric(value, scalar);
+                if words > 0 && (plain || self.fresh.first[x.dest]) {
+                    let m = self.m;
+                    m.c.store(m.word(object), words + 8 * index, m.word(value));
+                    let moved = owned == Option::Some(value);
+                    if !plain && !moved {
+                        self.count_word(value, 0)?;
+                    } else if !plain {
+                        let _ = splice(m.c, "fast_moved", [self.arg(value)], self.w.around, -1)?;
+                    }
+                    if plain || !moved {
+                        self.release(owned);
+                    }
+                } else if self.numeric(value, scalar) {
                     let _ = self.fast("fast_field_number", given)?;
                     self.release(owned);
                 } else if self.counted(value) {
@@ -1760,7 +2031,9 @@ impl Maker {
             },
             Op::ArrayPush { array, value, owned } => {
                 let ty = self.m.f.ty(value);
-                let kind = if ty == Ty::F64 || ty == Ty::Bool {
+                let kind = if ty == Ty::F64 {
+                    4
+                } else if ty == Ty::Bool {
                     0
                 } else if !self.counted(value) {
                     3
@@ -1802,6 +2075,10 @@ impl Maker {
     /// Word `slot` of the object that value `v` is, with `far` one that has its words elsewhere.
     fn slot_of(int v, int slot, bool far) -> Result<int, string> {
         let c = self.m.c;
+        let words = self.fresh.words[v];
+        if words > 0 {
+            return Result::Ok(c.load(self.m.word(v), words + 8 * slot));
+        }
         let name = if far {
             "fast_far_slot"
         } else {
@@ -2036,7 +2313,7 @@ impl Maker {
             return Result::Ok(());
         }
         if id == VIEW {
-            self.look(dest, hi.unwrap_or(-1), args[0], layout == BYTES);
+            self.look(dest, hi.unwrap_or(-1), args[0], layout);
             return Result::Ok(());
         }
         if id == VIEW_LOAD || id == VIEW_STORE {
@@ -2188,65 +2465,99 @@ impl Maker {
         return Result::Ok(());
     }
 
+    /// Value `dest` is the variant with tag `tag` of an enum that has no words there: one for
+    /// all, which the runtime makes when it is first asked for.
+    fn unit(int dest, int tag) {
+        let m = self.m;
+        let c = m.c;
+        let end = c.label();
+        let make = c.label();
+        let known = tag >= 0 && tag < UNITS;
+        if known {
+            let o = c.load(c.load(0, CTX_RT), RT_UNITS + tag * 8);
+            c.branch_with(c.with(Binary::Ne, o, 0), end, [o], make, Vec::new());
+            m.at(make);
+        }
+        let made = c.call(OWN + "fast_unit", [0, c.int(tag)]);
+        if !known {
+            self.put(dest, made);
+            return;
+        }
+        c.jump(end, [made]);
+        self.put(dest, self.join(end));
+    }
+
     /// Values `ptr` and `len` are where the elements of array `v` are and how many there are,
-    /// less than 0 for bytes, or 0 for an array of another kind. With `swapped` it is the
-    /// count of words that is less than 0.
-    fn look(int ptr, int len, int v, bool swapped) {
+    /// less than 0 for bytes, or 0 for an array of another kind. With the layout `BYTES` it is
+    /// the count of words that is less than 0. With `FLOAT_ITEMS` they are to be floats: bytes are
+    /// another kind, and `small` has how many there are of 32 bits.
+    fn look(int ptr, int len, int v, int layout) {
+        let floats = layout == FLOAT_ITEMS;
+        let swapped = layout == BYTES;
         let m = self.m;
         let c = m.c;
         let array = m.word(v);
         let there = c.label();
-        let bytes = c.label();
+        let other = c.label();
         let words = c.label();
         let end = c.label();
         let zero = c.int(0);
-        c.branch_with(c.with(Binary::Ne, array, 0), there, Vec::new(), end, [zero, zero]);
+        // For floats, how many there are of 64 bits and of 32.
+        let none: Vec<int> = [zero, zero];
+        if floats {
+            none.push(zero);
+        }
+        c.branch_with(c.with(Binary::Ne, array, 0), there, Vec::new(), end, none);
         m.at(there);
         // The byte of the kind and the one that says how the elements are kept.
         let kind = c.load8(array, 0);
         let tag = c.load8(array, ARRAY_KEEPS);
         let is = c.with(Binary::Eq, kind, KIND_ARRAY);
         let next = c.label();
-        let none = c.int(0);
-        c.branch_with(is, next, Vec::new(), end, [none, none]);
+        c.branch_with(is, next, Vec::new(), end, none);
         m.at(next);
-        c.branch(c.with(Binary::Eq, tag, KEEPS_WORDS), words, bytes);
+        c.branch(c.with(Binary::Eq, tag, KEEPS_WORDS), words, other);
         m.at(words);
         let all = c.load(array, ELEMENTS_LEN);
-        let from = c.load(array, ELEMENTS_AT);
-        c.jump(
-            end,
-            [
-                from,
-                if swapped {
-                    c.op(Binary::Sub, c.int(0), all)
-                } else {
-                    all
-                },
-            ],
-        );
-        m.at(bytes);
-        let packed = c.label();
-        let no = c.int(0);
-        c.branch_with(c.with(Binary::Eq, tag, KEEPS_BYTES), packed, Vec::new(), end, [no, no]);
-        m.at(packed);
+        let given: Vec<int> = [
+            c.load(array, ELEMENTS_AT),
+            if swapped {
+                c.op(Binary::Sub, c.int(0), all)
+            } else {
+                all
+            },
+        ];
+        if floats {
+            given.push(c.int(0));
+        }
+        c.jump(end, given);
+        m.at(other);
+        let small = c.label();
+        let keeps = if floats {
+            KEEPS_SINGLES
+        } else {
+            KEEPS_BYTES
+        };
+        c.branch_with(c.with(Binary::Eq, tag, keeps), small, Vec::new(), end, none);
+        m.at(small);
+        let at = c.load(array, ELEMENTS_AT);
         let many = c.load(array, ELEMENTS_LEN);
-        let first_byte = c.load(array, ELEMENTS_AT);
-        c.jump(
-            end,
-            [
-                first_byte,
-                if swapped {
-                    many
-                } else {
-                    c.op(Binary::Sub, c.int(0), many)
-                },
-            ],
-        );
-        let first = c.start(end, [Width::I64, Width::I64]);
+        let widths: Vec<Width> = [Width::I64, Width::I64];
+        if floats {
+            c.jump(end, [at, c.int(0), many]);
+            widths.push(Width::I64);
+        } else if swapped {
+            c.jump(end, [at, many]);
+        } else {
+            c.jump(end, [at, c.op(Binary::Sub, c.int(0), many)]);
+        }
+        let first = c.start(end, widths);
         m.block += 1;
         m.set(ptr, first);
         m.set(len, first + 1);
+        if floats {
+            self.small.insert(len, first + 2);
+        }
     }
 
     /// Value `dest` is an element of an array something looked at: `args` are the array, the
@@ -2257,13 +2568,55 @@ impl Maker {
         let at = m.word(args[1]);
         let from = m.word(args[2]);
         let len = m.word(args[3]);
-        let value = if args.len() > 4 {
-            m.word(args[4])
+        let of = if args.len() > 4 {
+            args[4]
         } else {
+            dest
+        };
+        let floats = m.f.ty(of) == Ty::F64;
+        // Whether it is a float of 32 bits.
+        let narrow = m.width(of) == Width::F32;
+        let value = if args.len() == 4 {
             -1
+        } else if narrow {
+            m.single(of)
+        } else if floats {
+            m.float(of)
+        } else {
+            m.word(of)
         };
         let other = c.label();
         let end = c.label();
+        let x = new Other(
+            other,
+            end,
+            args[0],
+            at,
+            from,
+            len,
+            value,
+            self.way(TRAP_HELPER),
+            layout,
+            floats,
+            narrow,
+            self.small.get(args[3]).unwrap_or(-1),
+        );
+        self.others.push(x);
+        if let Option::Some(t) = c.trail {
+            t.note(other);
+        }
+        if floats {
+            // The likely way. The other is behind all other code.
+            self.float_in(x, narrow, other);
+            if value < 0 {
+                m.block += 1;
+                m.hold_as(dest, c.start(end, [m.width(dest)]));
+            } else {
+                m.at(end);
+                self.same(dest, of);
+            }
+            return;
+        }
         let (up, _) = self.ranges.signs(args[1], self.block_now);
         if !up {
             let next = c.label();
@@ -2287,24 +2640,6 @@ impl Maker {
                 c.with(Binary::Mul, at, 8)
             },
         );
-        self
-            .others
-            .push(
-                new Other(
-                    other,
-                    end,
-                    args[0],
-                    at,
-                    from,
-                    len,
-                    value,
-                    self.way(TRAP_HELPER),
-                    layout,
-                ),
-            );
-        if let Option::Some(t) = c.trail {
-            t.note(other);
-        }
         if value < 0 {
             c.jump(
                 end,
@@ -2326,7 +2661,54 @@ impl Maker {
         }
         c.jump(end, Vec::new());
         m.at(end);
-        self.same(dest, args[4]);
+        self.same(dest, of);
+    }
+
+    /// Element `x`, a float, where the array has it: in 32 bits with `small`, in 64 without.
+    /// Goes to `other` where it does not.
+    fn float_in(Other x, bool small, int other) {
+        let m = self.m;
+        let c = m.c;
+        let many = x.len;
+        let size = 8;
+        let width = Width::F64;
+        if small {
+            many = x.small;
+            size = 4;
+            width = Width::F32;
+        }
+        let fits = c.label();
+        // With its sign gone, an index below 0 is not less.
+        c.branch(c.op(Binary::LtU, x.at, many), fits, other);
+        m.at(fits);
+        let place = c.op(Binary::Add, x.from, c.with(Binary::Mul, x.at, size));
+        if x.value < 0 {
+            c.jump(x.end, [self.resized(c.push(Node::LoadAt(width, place, 0)), small, x.narrow)]);
+        } else {
+            c.store(place, 0, self.resized(x.value, x.narrow, small));
+            c.jump(x.end, Vec::new());
+        }
+    }
+
+    /// The float `id`, of 32 bits where it is `small`, as one that is where `to` says.
+    fn resized(int id, bool small, bool to) -> int {
+        return if small == to {
+            id
+        } else {
+            self
+                .m
+                .c
+                .push(
+                    Node::Convert(
+                        if to {
+                            Conversion::Demote
+                        } else {
+                            Conversion::Promote
+                        },
+                        id,
+                    ),
+                )
+        };
     }
 
     /// What a load with this `layout` gives of word `v`.
@@ -2348,44 +2730,61 @@ impl Maker {
         let others = c.label();
         let next = c.label();
         let slow = c.label();
-        // With its sign gone, an index below 0 is not less.
-        c.branch(c.op(Binary::LtU, x.at, c.op(Binary::Sub, c.int(0), x.len)), others, slow);
-        m.at(others);
-        // The count of another kind of array is 0, and that of the kind it was thought to be
-        // is less than 0 now.
-        c.branch(c.with(Binary::LtS, x.len, 0), next, slow);
-        m.at(next);
-        let place = c.op(
-            Binary::Add,
-            x.from,
-            if x.layout != 0 {
-                c.with(Binary::Mul, x.at, 8)
-            } else {
-                x.at
-            },
-        );
-        if x.value < 0 && x.layout != 0 {
-            c.jump(x.end, [self.low_byte(c.load(place, 0), x.layout)]);
-        } else if x.value < 0 {
-            c.jump(x.end, [c.load8(place, 0)]);
-        } else if x.layout != 0 {
-            c.store(place, 0, x.value);
-            c.jump(x.end, Vec::new());
+        if x.floats {
+            self.float_in(x, !x.narrow, slow);
         } else {
-            let small = c.label();
-            c.branch(c.with(Binary::LtU, x.value, 256), small, slow);
-            m.at(small);
-            c.store8(place, 0, x.value);
-            c.jump(x.end, Vec::new());
+            // With its sign gone, an index below 0 is not less.
+            c.branch(c.op(Binary::LtU, x.at, c.op(Binary::Sub, c.int(0), x.len)), others, slow);
+            m.at(others);
+            // The count of another kind of array is 0, and that of the kind it was thought to
+            // be is less than 0 now.
+            c.branch(c.with(Binary::LtS, x.len, 0), next, slow);
+            m.at(next);
+            let place = c.op(
+                Binary::Add,
+                x.from,
+                if x.layout != 0 {
+                    c.with(Binary::Mul, x.at, 8)
+                } else {
+                    x.at
+                },
+            );
+            if x.value < 0 && x.layout != 0 {
+                c.jump(x.end, [self.low_byte(c.load(place, 0), x.layout)]);
+            } else if x.value < 0 {
+                c.jump(x.end, [c.load8(place, 0)]);
+            } else if x.layout != 0 {
+                c.store(place, 0, x.value);
+                c.jump(x.end, Vec::new());
+            } else {
+                let small = c.label();
+                c.branch(c.with(Binary::LtU, x.value, 256), small, slow);
+                m.at(small);
+                c.store8(place, 0, x.value);
+                c.jump(x.end, Vec::new());
+            }
         }
         m.at(slow);
         let given: Vec<int> = [0, m.word(x.array), x.at];
         if x.value >= 0 {
-            given.push(x.value);
+            given
+                .push(
+                    if x.floats {
+                        c.bits(self.resized(x.value, x.narrow, false))
+                    } else {
+                        x.value
+                    },
+                );
         }
         let r = c.call(
             OWN + if x.value < 0 {
-                "fast_index"
+                if x.floats {
+                    "fast_index_float"
+                } else {
+                    "fast_index"
+                }
+            } else if x.floats {
+                "fast_store_float"
             } else {
                 "fast_store_number"
             },
@@ -2394,11 +2793,16 @@ impl Maker {
         let fine = c.label();
         c.branch(c.with(Binary::Ne, c.load(0, CTX_BAIL), 0), x.bail, fine);
         m.at(fine);
-        let out: Vec<int> = if x.value < 0 {
-            [self.low_byte(r, x.layout)]
-        } else {
-            []
-        };
+        let out: Vec<int> = [];
+        if x.value < 0 {
+            out.push(
+                if x.floats {
+                    self.resized(c.float(r), false, x.narrow)
+                } else {
+                    self.low_byte(r, x.layout)
+                },
+            );
+        }
         c.jump(x.end, out);
     }
 
@@ -2447,44 +2851,52 @@ impl Maker {
         return given;
     }
 
-    /// Whether `x`, the last of block `b`, is a call that ends the function: one among those
-    /// that call each other so, which would take more of the host's stack than there is.
-    /// Elsewhere that stack has room for them. Nobody reads the frame any more, so it tells
-    /// of no panic below it.
-    fn ends_with(int b, Inst x) -> bool {
-        let f = self.m.f;
-        if !self.w.program.machine.is_wasm() ||
-           self.pad ||
-           f.homes.len() > 0 ||
-           self.block_at >= 0 ||
+    /// Whether the last operation of block `b` is a call that takes the place of this function.
+    fn takes_frame(int b) -> bool {
+        if self.pad ||
+           self.steps.is_some() ||
+           self.waits.is_some() ||
            self.note >= 0 ||
-           self.waits.is_some() {
+           self.block_at >= 0 {
             return false;
         }
-        if let Op::Call { hi, more, target, args } = x.op {
-            if let Term::Return { lo, hi: high, more: rest } = f.blocks[b].end() {
-                let to = self.w.of(target);
-                let callee = self.w.callee(to);
-                if lo != Option::Some(x.dest) ||
-                   hi != high ||
-                   more.len() > 0 ||
-                   rest.len() > 0 ||
-                   !holds(f.tail_targets, target) ||
-                   self.w.is_drop[to] ||
-                   callee.more ||
-                   callee.width != result_width(f) {
-                    return false;
-                }
-                let all: Vec<int> = [0];
-                for v in self.given(to, args) {
-                    all.push(v);
-                }
-                let c = self.m.c;
-                c.ret(c.push(Node::Direct(body_name(to), all, callee.width)));
-                return true;
-            }
+        if let Option::Some(label) = ends_with(self.m.f, b) {
+            let to = self.w.of(label);
+            let spec = self.w.program.machine.spec;
+            return !self.w.is_drop[to] &&
+                   !is_generator(self.m.f) &&
+                   self.w.callee(self.index).may_end_with(self.w.callee(to), spec);
         }
         return false;
+    }
+
+    /// Adds to the arguments `all` of a call of `to` the ones it does not read.
+    fn spare(Vec<int> all, int to) {
+        for _ in 0..self.w.callee(to).spare {
+            all.push(self.m.c.int(0));
+        }
+    }
+
+    /// Ends the function with call `op` in its place.
+    fn hand_over(Op op) {
+        if let Op::Call {
+            hi: _,
+            more,
+            target,
+            args,
+        } = op {
+            let to = self.w.of(target);
+            let all: Vec<int> = [0];
+            for v in self.given(to, args) {
+                all.push(v);
+            }
+            if more.len() > 0 {
+                all.push(self.more);
+            }
+            self.spare(all, to);
+            let c = self.m.c;
+            c.end(Exit::Tail(c.push(Node::Direct(body_name(to), all, self.width))));
+        }
     }
 
     /// The same on the words `given`.
@@ -2494,12 +2906,20 @@ impl Maker {
         let f = self.w.callee(to);
         let n = self.may_wait(self.w.waits[to]);
         let all: Vec<int> = [0];
-        for v in given {
-            all.push(v);
+        if is_packed(f.params.len()) {
+            for k in 0..given.len() {
+                c.store(self.spot(self.room), 8 * k, given[k]);
+            }
+            all.push(self.spot(self.room));
+        } else {
+            for v in given {
+                all.push(v);
+            }
         }
-        if f.more {
+        if f.more > 0 {
             all.push(self.spot(self.room));
         }
+        self.spare(all, to);
         let far = self.w.reach[to];
         let before = if far {
             self.say()
@@ -2602,8 +3022,7 @@ impl Maker {
             } else {
                 Width::I64
             };
-            let r = c
-                .push(Node::Indirect(c.load(value, CODE), all, new Prototype(widths, width)));
+            let r = c.push(Node::Indirect(c.load(value, CODE), all, new Prototype(widths, width)));
             if pair.is_some() {
                 c.jump(end, [c.push(Node::Word(r, 0)), c.push(Node::Word(r, 1))]);
             } else {
@@ -2703,10 +3122,6 @@ impl Maker {
     ) -> Result<bool, string> {
         let m = self.m;
         let c = m.c;
-        let free = match slot {
-            Option::Some(v) => m.word(v),
-            Option::None => c.int(0),
-        };
         let region = slot.is_none() && holds(m.f.sets.region_allocs, dest);
         let (what, id, n, packed) = match kind {
             AllocKind::Object(type_id, fields) => {
@@ -2730,28 +3145,33 @@ impl Maker {
                 return Result::Ok(false);
             },
         };
+        if n > INSIDE && what == KIND_INSTANCE && n <= BEHIND && slot.is_none() && !region {
+            let o = c.call(OWN + "fast_wide", [0, c.int(id), c.int(n | packed << 32)]);
+            self.put(dest, o);
+            return Result::Ok(true);
+        }
         if n > INSIDE || n == 0 && (what == KIND_INSTANCE || slot.is_some()) {
             return Result::Ok(false);
         }
         if n == 0 {
-            self.put(dest, c.call(OWN + "fast_unit", [0, c.int(id)]));
+            self.unit(dest, id);
             return Result::Ok(true);
         }
-        let words = [c.int(what), c.int(id), c.int(n), c.int(packed)];
-        let given: Vec<int> = if region {
-            [0]
-        } else {
-            [0, free]
+        // How the object keeps its words: inside, how many and what.
+        let keeps = c.int(n << 8 | packed << 32);
+        let o = match slot {
+            Option::Some(v) => c.call(
+                OWN + "fast_object",
+                [0, m.word(v), c.int(what), c.int(id), keeps],
+            ),
+            Option::None => if region {
+                c.call(OWN + "fast_region_object", [0, c.int(what), c.int(id), keeps])
+            } else if what == KIND_ENUM {
+                c.call(OWN + "fast_variant", [0, c.int(id), keeps])
+            } else {
+                c.call(OWN + "fast_instance", [0, c.int(id), keeps])
+            },
         };
-        for w in words {
-            given.push(w);
-        }
-        let name = if region {
-            "fast_region_object"
-        } else {
-            "fast_object"
-        };
-        let o = c.call(OWN + name, given);
         self.put(dest, o);
         if what != KIND_ENUM {
             return Result::Ok(true);
@@ -2855,6 +3275,15 @@ impl Maker {
     /// Gives `word` to who resumes this generator, and waits. Gives what it is sent.
     fn gives(int word) -> int {
         let c = self.m.c;
+        if self.steps.is_some() {
+            let next = c.label();
+            self.turns.push(next);
+            c.store(WORDS_OF, WAITS_AT, c.int(self.turns.len()));
+            self.done();
+            c.ret(word);
+            self.m.at(next);
+            return c.load(WORDS_OF, SEND);
+        }
         let mask = counted_homes(self.m.f);
         let n = self.may_wait(true);
         let homes = self.homes;
@@ -2862,7 +3291,7 @@ impl Maker {
         if n >= 0 && homes >= 0 && self.block_at < 0 && mask.is_some() {
             // The memory of the function is gone as it waits: the record has what the
             // runtime may look at.
-            record = c.call(RECORD, [c.push(Node::Const(Width::I64, n))]);
+            record = c.call(KEEPS, [c.push(Node::Const(Width::I64, n))]);
             homes = c.with(Binary::Add, record, KEPT);
             for h in 0..self.m.f.homes.len() {
                 c.store(homes, 8 * h, c.load(self.homes, 8 * h));
@@ -2888,6 +3317,73 @@ impl Maker {
         return self.waited(n, r, How::Yields, record);
     }
 
+    /// Whether the last resume sent nothing, a word.
+    fn unsent() -> int {
+        return if self.steps.is_some() {
+            self.m.c.load(WORDS_OF, MISSING)
+        } else {
+            self.m.c.load(0, CTX_RET_HI)
+        };
+    }
+
+    /// Runs generator `o` up to its next `yield` or its end, and gives the word that gives.
+    /// It gets word `sent` where `has` is 1. One without a stack that waits at a `yield` is
+    /// called from here, which a module of WebAssembly has none of; what else `o` may be the
+    /// runtime knows.
+    fn resume(int o, int sent, int has) -> int {
+        let m = self.m;
+        let c = m.c;
+        if self.w.program.machine.is_wasm() {
+            let n = self.may_wait(self.w.tasks);
+            let before = self.say();
+            let r = self.run("coil_native_resume", [o, sent, has]);
+            self.unsay(before);
+            return self.waited(n, r, How::Resumes, -1);
+        }
+        let some = c.label();
+        let waits = c.label();
+        let here = c.label();
+        let far = c.label();
+        let on = c.label();
+        let over = c.label();
+        let end = c.label();
+        let before = self.say();
+        c.branch(c.with(Binary::Ne, o, 0), some, far);
+        m.at(some);
+        c.branch(c.with(Binary::Eq, c.load32(o, PHASE), SUSPENDED), waits, far);
+        m.at(waits);
+        let record = c.load(o, RECORD);
+        let code = c.load(record, STEP_CODE);
+        c.branch(c.with(Binary::Ne, code, 0), here, far);
+        m.at(here);
+        c.store32(o, PHASE, c.int(RUNNING));
+        let words = c.with(Binary::Add, record, RECORD_WORDS);
+        c.store(words, SEND, sent);
+        c.store(words, MISSING, c.with(Binary::Xor, has, 1));
+        let r = c.push(Node::Call(code, [0, words], Width::I64));
+        c.branch(c.with(Binary::Ne, c.load(words, WAITS_AT), 0), on, over);
+        m.at(on);
+        c.store32(o, PHASE, c.int(SUSPENDED));
+        c.jump(end, [r]);
+        // Its record goes with the object.
+        m.at(over);
+        c.store32(o, PHASE, c.int(DONE));
+        c.store8(o, IS_DONE, c.int(1));
+        c.jump(end, [r]);
+        m.at(far);
+        c.jump(end, [self.run("coil_native_resume", [o, sent, has])]);
+        let given = c.start(end, [Width::I64]);
+        m.block += 1;
+        self.unsay(before);
+        self.leave();
+        return given;
+    }
+
+    /// Whether generator `v`, which ran just now, is at its end; a word.
+    fn is_done(int v) -> int {
+        return self.m.c.load8(self.m.word(v), IS_DONE);
+    }
+
     /// Yields what generator `from` yields, and sends it what this one is sent.
     fn yield_from(int dest, int from, bool receive) {
         let m = self.m;
@@ -2899,16 +3395,11 @@ impl Maker {
         c.jump(again, [zero, zero]);
         let send = c.start(again, [Width::I64, Width::I64]);
         m.block += 1;
-        let n = self.may_wait(self.w.tasks);
-        let before = self.say();
-        let given = self.run("coil_native_resume", [m.word(from), send, send + 1]);
-        self.unsay(before);
-        let r = self.waited(n, given, How::Resumes, -1);
-        let over = self.run("coil_native_coro_done", [m.word(from)]);
-        c.branch(c.with(Binary::Ne, over, 0), done, more);
+        let r = self.resume(m.word(from), send, send + 1);
+        c.branch(c.with(Binary::Ne, self.is_done(from), 0), done, more);
         m.at(more);
         let sent = self.gives(r);
-        let has = c.with(Binary::Xor, c.load(0, CTX_RET_HI), 1);
+        let has = c.with(Binary::Xor, self.unsent(), 1);
         self.close(from);
         self.leave();
         c.jump(again, [sent, has]);
@@ -3141,7 +3632,7 @@ impl Maker {
     /// Looks for a byte in a function of its own.
     fn scan(Inst x, int from) -> Result<int, string> {
         let m = self.m;
-        if let Option::Some(s) = scan_graph(m, x, self.w.around)? {
+        if let Option::Some(s) = scan_graph(m, x, self.w.around, self.w.program.machine)? {
             let args: Vec<int> = [];
             for v in s.args {
                 args.push(m.word(v));
@@ -3198,7 +3689,7 @@ impl Maker {
 fn entry_graph(Whole w, int index) -> Result<Graph, string> {
     let f = w.callee(index);
     let c = Code::new([Width::I64, Width::I64]);
-    if f.more {
+    if f.more > 0 {
         // Only a call that names it gets all its words.
         let _ = c.call("coil_native_unwind", [0, c.int(TRAP_HELPER), c.int(NO_SITE)]);
         c.ret(c.int(0));
@@ -3206,10 +3697,17 @@ fn entry_graph(Whole w, int index) -> Result<Graph, string> {
     }
     let args: Vec<int> = [0];
     let k = 0;
+    if is_packed(f.params.len()) {
+        args.push(1);
+        f.params = Vec::new();
+    }
     for ty in f.params {
         let word = c.load(1, 8 * k);
         args.push(as_param(c, ty, word));
         k += 1;
+    }
+    for _ in 0..f.spare {
+        args.push(c.int(0));
     }
     let width = f.width;
     let r = c.push(Node::Direct(body_name(index), args, width));

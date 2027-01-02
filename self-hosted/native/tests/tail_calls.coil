@@ -1,0 +1,73 @@
+// Calls that take the place of their caller's frame, where the Rust compiler does less.
+// What both do is in `tests/functions/tail_calls_of_others.coil` and
+// `tests/memory/tail_calls_take_over.coil`.
+use link::build::Builder;
+use native::jit::loaded;
+use native::machine::Machine;
+use native::runtimes::Runtimes;
+use native::system::page_size;
+use tests::assert;
+
+/// Whether the program `text` ends without a panic.
+fn runs(string text, Vec<string> flags) -> Result<bool, string> {
+    let argv: Vec<string> = ["-A", "--prelude", "../../compiler/src/prelude"];
+    for f in flags {
+        argv.push(f);
+    }
+    let make = Builder::of(argv);
+    let l = make.linked_text("prog.coil", text)?;
+    let runtimes = Runtimes::asked(argv, Machine::here()?)?;
+    let program = loaded(runtimes.image(l, make.faster, page_size())?)?;
+    return program.run(["prog.coil"]);
+}
+
+/// A panic passes only the frame of the last of the chain, which owns what came with it.
+const FALLS: string = "use gc::{collect, heap_bytes};
+use task::{Scope, TaskError, scope};
+
+class Box {
+    pub n: int,
+}
+
+#[inline(never)]
+fn falls(int n, Box x, string s) -> int {
+    if n == 0 {
+        panic s;
+    }
+    return falls_too(s + \"!\", new Box(x.n + 1), n - 1);
+}
+
+#[inline(never)]
+fn falls_too(string s, Box x, int n) -> int {
+    return falls(n, x, s + \"?\");
+}
+
+fn fell() -> bool {
+    let r = scope(fn (Scope s) {
+        s.spawn(fn () => falls(2, new Box(1), \"here\"));
+        0
+    });
+    return match r {
+        Result::Err(TaskError::Panicked(m)) => m == \"here!?!?\",
+        default => false,
+    };
+}
+
+fn main() {
+    let all = fell();
+    collect();
+    let before = heap_bytes();
+    for _ in 0..50 {
+        all = all && fell();
+    }
+    collect();
+    if !all || heap_bytes() > before {
+        panic \"something is left\";
+    }
+}
+";
+
+test("a panic lets go of what the calls took over") {
+    assert!(runs(FALLS, [])?);
+    assert!(runs(FALLS, ["--opt", "--fold-calls", "off"])?);
+}

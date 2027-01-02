@@ -50,6 +50,8 @@ use link::link::Linked;
 use native::dissect::dissected;
 use native::docs::builtin_docs;
 use native::debugger::debug_command;
+use native::copies::COPIES_START;
+use native::copies::Copies;
 use native::driver::Package;
 use native::driver::asked;
 use native::driver::with_folders;
@@ -236,13 +238,18 @@ fn below_here(Vec<string> files) -> Vec<string> {
     return files;
 }
 
-/// Runs `program` with the words for it, and ends with its status.
-fn run_here(Loaded program, Package what) -> Result<unit, string> {
+/// Runs `program` with the words for it, and ends with its status. `copies` is what it copied, to
+/// tell of.
+fn run_here(Loaded program, Package what, Option<Copies> copies) -> Result<unit, string> {
     let words: Vec<string> = [what.file];
     for a in what.args {
         words.push(a);
     }
-    exit(if program.run(words)? {
+    let well = program.run(words)?;
+    if let Option::Some(c) = copies {
+        c.tell();
+    }
+    exit(if well {
         0
     } else {
         1
@@ -268,8 +275,12 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
         return Result::Ok(());
     }
     if what.run && is_module(what.file) {
+        if parsed.has("cow-report") {
+            raise "error: `--cow-report` is for a `.coil` file: `" + what.file +
+                  "` is compiled already";
+        }
         let program = (Module::read(what.file)?).loaded(Libraries::of(argv)?, this_target().triple)?;
-        return run_here(program, what);
+        return run_here(program, what, Option::None);
     }
     let machine = Machine::asked(
         argv,
@@ -336,7 +347,17 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
     let runtimes = Runtimes::asked(argv, machine)?;
     if what.run {
         open_libraries(from.to_open(l, what.file)?)?;
-        return run_here(loaded(runtimes.image(l, make.faster, page_size())?)?, what);
+        if !parsed.has("cow-report") {
+            return run_here(
+                loaded(runtimes.image(l, make.faster, page_size())?)?,
+                what,
+                Option::None,
+            );
+        }
+        let copies = Copies::new();
+        let program = loaded(runtimes.counted(l, make.faster, page_size(), copies)?)?;
+        copies.start(program.at(COPIES_START)?);
+        return run_here(program, what, Option::Some(copies));
     }
     let t = machine.facts;
     if machine.is_wasm() {

@@ -113,5 +113,5 @@ test("more parameters than bits") {
     gives.push("[2]");
     let more = ") -> int { w.push(a69); return v.len(); } fn main() { let n = f(" +
                gives.join(", ");
-    assert!(wrong("fn f(" + takes.join(", ") + more + "); }").contains("too many parameters"));
+    assert!(wrong("fn f(" + takes.join(", ") + more + "); }") == "");
 }

@@ -231,6 +231,14 @@ fn fast_map_add(int t, int keys, int values, int tag) -> int {
        n >= load64(wrapping_add(t, LAYOUT_ARRAY_CAP_AT)) {
         return -1;
     }
+    return fast_cell_add(t, n, slot, tag);
+}
+
+// Names slot `slot` of tag `tag` in the table `t` of `n` words, which has room for one more.
+#[inline(always)]
+#[no_alloc]
+fn fast_cell_add(int t, int n, int slot, int tag) -> int {
+    let ix = load64(wrapping_add(t, LAYOUT_ARRAY_PTR_AT));
     // At most half of the cells are taken, so there is one that is not.
     let i = ((tag >> 32) & 4294967295) & load64(ix);
     let c = load64(wrapping_add(wrapping_add(ix, i << 3), 32));
@@ -240,12 +248,59 @@ fn fast_map_add(int t, int keys, int values, int tag) -> int {
     }
     store64(wrapping_add(wrapping_add(ix, i << 3), 32), tag | wrapping_add(slot, 1));
     if c == 0 {
-        store64(wrapping_add(ix, 8), wrapping_add(used, 1));
+        store64(wrapping_add(ix, 8), wrapping_add(load64(wrapping_add(ix, 8)), 1));
     }
     store64(wrapping_add(ix, 16), wrapping_add(load64(wrapping_add(ix, 16)), 1));
     store64(wrapping_add(ix, n << 3), i);
     store64(wrapping_add(t, LAYOUT_ARRAY_LEN_AT), wrapping_add(n, 1));
     return slot;
+}
+
+// `map_add`: the slot for one more entry of hash `h`.
+#[no_alloc]
+fn fast_map_more(int t, int h) -> int {
+    let ix = fast_cells(t);
+    if ix != 0 {
+        let n = load64(wrapping_add(t, LAYOUT_ARRAY_LEN_AT));
+        let used = load64(wrapping_add(ix, 8));
+        if used >= 0 && wrapping_add(used, 1) << MAP_LOAD_SHIFT <= wrapping_add(load64(ix), 1) &&
+           n < load64(wrapping_add(t, LAYOUT_ARRAY_CAP_AT)) {
+            let slot = wrapping_sub(n, wrapping_add(load64(ix), wrapping_add(MAP_HEADER, 1)));
+            return fast_cell_add(t, n, slot, fast_tag(ix, h));
+        }
+    }
+    return map_add(t, h);
+}
+
+// `map_probe`: the next slot of hash `h` after slot `after`, or the first where that is
+// less than 0.
+#[no_alloc]
+fn fast_map_probe(int t, int h, int after) -> int {
+    let ix = fast_cells(t);
+    if ix == 0 {
+        return -1;
+    }
+    let tag = fast_tag(ix, h);
+    let i = ((tag >> 32) & 4294967295) & load64(ix);
+    let n = load64(ix);
+    while n >= 0 {
+        let c = load64(wrapping_add(wrapping_add(ix, i << 3), 32));
+        if c == 0 {
+            return -1;
+        }
+        // One that was removed has all bits here, and is no slot.
+        let s = wrapping_sub(c & MAP_TOMB_CELL, 1);
+        if after < 0 {
+            if (c ^ tag) >> 32 == 0 && wrapping_add(s, 1) != MAP_TOMB_CELL {
+                return s;
+            }
+        } else if s == after {
+            after = -1;
+        }
+        i = wrapping_add(i, 1) & load64(ix);
+        n = wrapping_sub(n, 1);
+    }
+    return -1;
 }
 
 // `map_tag` of hash `h` in the table with the words `ix`, in the upper half, as in a cell.
@@ -400,6 +455,61 @@ fn fast_store_number(int ctx, int addr, int at, int value) -> int {
     return coil_native_store_index(ctx, addr, at, value);
 }
 
+// An element that is a float, and a store of one.
+#[no_alloc]
+fn fast_index_float(int ctx, int addr, int at) -> int {
+    if addr != 0 && load8(addr) == KIND_ARRAY {
+        let tag = load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT));
+        if tag == LAYOUT_ARRAY_WORDS_TAG {
+            if at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT)) {
+                return load64(
+                    wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(at, 8)),
+                );
+            }
+        } else if tag == LAYOUT_ARRAY_SINGLES_TAG {
+            if at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT)) {
+                return coil_rt_widen32(
+                    load32(
+                        wrapping_add(
+                            load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_PTR_AT)),
+                            wrapping_mul(at, 4),
+                        ),
+                    ),
+                );
+            }
+        }
+    }
+    return coil_native_index(ctx, addr, at);
+}
+
+#[no_alloc]
+fn fast_store_float(int ctx, int addr, int at, int value) -> int {
+    if addr != 0 && load8(addr) == KIND_ARRAY {
+        let tag = load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT));
+        if tag == LAYOUT_ARRAY_WORDS_TAG {
+            if at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT)) {
+                store64(
+                    wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(at, 8)),
+                    value,
+                );
+                return 0;
+            }
+        } else if tag == LAYOUT_ARRAY_SINGLES_TAG && is_single(value) {
+            if at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT)) {
+                store32(
+                    wrapping_add(
+                        load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_PTR_AT)),
+                        wrapping_mul(at, 4),
+                    ),
+                    coil_rt_narrow32(value),
+                );
+                return 0;
+            }
+        }
+    }
+    return coil_native_store_index(ctx, addr, at, value);
+}
+
 // A store of a word that may be anything.
 #[no_alloc]
 fn fast_store_any(int ctx, int addr, int at, int value) -> int {
@@ -540,6 +650,9 @@ fn fast_len(int addr) -> int {
             if tag == LAYOUT_ARRAY_BYTES_TAG {
                 return load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT));
             }
+            if tag == LAYOUT_ARRAY_SINGLES_TAG {
+                return load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT));
+            }
         } else if kind == KIND_STRING &&
                   load8(wrapping_add(addr, LAYOUT_STRING_TAG_AT)) == LAYOUT_STRING_INLINE_TAG {
             return load8(wrapping_add(addr, LAYOUT_STRING_INLINE_LEN_AT));
@@ -622,6 +735,29 @@ fn fast_cow_field(int ctx, int addr, int slot) -> int {
     return coil_native_cow_field(ctx, addr, slot);
 }
 
+// What `fast_cow_field` looks at, or 0 where the runtime has to.
+#[no_alloc]
+fn fast_was_field(int ctx, int addr, int slot) -> int {
+    let at = fast_place(addr, slot);
+    if at == 0 {
+        return 0;
+    }
+    return load64(at);
+}
+
+// What `fast_cow_index` looks at, or 0 where the runtime has to.
+#[no_alloc]
+fn fast_was_index(int ctx, int addr, int at) -> int {
+    if addr != 0 && load8(addr) == KIND_ARRAY &&
+       load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT)) == LAYOUT_ARRAY_WORDS_TAG &&
+       at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT)) {
+        return load64(
+            wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(at, 8)),
+        );
+    }
+    return 0;
+}
+
 #[no_alloc]
 fn fast_cow_index(int ctx, int addr, int at) -> int {
     if addr != 0 && load8(addr) == KIND_ARRAY &&
@@ -638,7 +774,7 @@ fn fast_cow_index(int ctx, int addr, int at) -> int {
 }
 
 // `kind`: 0 for a number, 1 for an object, 2 for one whose count the caller
-// gives, 3 for what may be anything.
+// gives, 3 for what may be anything, 4 for a float.
 #[no_alloc]
 fn fast_push(int ctx, int addr, int value, int kind) -> int {
     if addr != 0 && load8(addr) == KIND_ARRAY && (kind != 3 || !fast_named(ctx, value)) {
@@ -672,6 +808,19 @@ fn fast_push(int ctx, int addr, int value, int kind) -> int {
                     value,
                 );
                 store64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT), wrapping_add(used, 1));
+                return addr;
+            }
+        } else if kind == 4 && tag == LAYOUT_ARRAY_SINGLES_TAG && is_single(value) {
+            let used = load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT));
+            if used < load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_CAP_AT)) {
+                store32(
+                    wrapping_add(
+                        load64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_PTR_AT)),
+                        wrapping_mul(used, 4),
+                    ),
+                    coil_rt_narrow32(value),
+                );
+                store64(wrapping_add(addr, LAYOUT_ARRAY_SINGLES_LEN_AT), wrapping_add(used, 1));
                 return addr;
             }
         }
@@ -714,43 +863,91 @@ fn fast_drops(int counts, int id) -> bool {
     return bits & (1 << (id & 63)) != 0;
 }
 
-// A new object with room for `n` words, at most 4, inside. `id` is the type of an instance,
-// whose words are 0, or the tag of an enum, whose words the caller puts there. `slot` is one
-// that is free for it, or 0. It has no owner yet.
+// An object with room for at most 4 words inside, in `slot`, which is free for it. `id` is
+// the type of an instance, whose words are 0, or the tag of an enum, whose words the caller
+// puts there. `keeps` says how many words there are and what (`LAYOUT_STORE_TAG_AT`). It has
+// no owner yet.
 #[no_alloc]
-fn fast_object(int ctx, int slot, int kind, int id, int n, int kinds) -> int {
+fn fast_object(int ctx, int slot, int kind, int id, int keeps) -> int {
+    let counts = counters();
     let type_id = id;
-    let code = 3;
     if kind == KIND_ENUM {
         type_id = -1;
-        code = 2;
     }
-    let o = slot;
-    if o != 0 {
-        let counts = counters();
-        if load64(wrapping_add(counts, LAYOUT_COUNTS_GATE)) == 0 || fast_drops(counts, type_id) {
-            let _ = coil_native_offer_slot(ctx, slot);
-            return coil_native_alloc(ctx, code, 0, n, id | kinds << 32);
+    if load64(wrapping_add(counts, LAYOUT_COUNTS_GATE)) == 0 || fast_drops(counts, type_id) {
+        let _ = coil_native_offer_slot(ctx, slot);
+        if kind == KIND_ENUM {
+            return slow_object(ctx, 2, id, keeps);
         }
-    } else {
-        o = coil_hook_alloc(ctx, LAYOUT_INSTANCE_CLASS, 56, LAYOUT_INSTANCE_SIZE, type_id);
-        if o == 0 {
-            return coil_native_alloc(ctx, code, 0, n, id | kinds << 32);
-        }
+        return slow_object(ctx, 3, id, keeps);
     }
-    store64(o, coil_born(0) | kind);
-    fast_inside(o, kind, id, n, kinds);
+    store64(slot, coil_born(0) | kind);
+    fast_inside(slot, kind, id, keeps);
+    return slot;
+}
+
+// The general way to an object with words inside, apart so that the short ones hold less.
+#[no_alloc]
+#[inline(never)]
+fn slow_object(int ctx, int code, int id, int keeps) -> int {
+    return coil_native_alloc(ctx, code, 0, (keeps >> 8) & 255, id | (keeps >> 32) << 32);
+}
+
+// A new instance of type `id` with at most 4 words.
+#[no_alloc]
+fn fast_instance(int ctx, int id, int keeps) -> int {
+    let o = coil_hook_alloc(ctx, LAYOUT_INSTANCE_CLASS, 56, LAYOUT_INSTANCE_SIZE, id);
+    if o == 0 {
+        return slow_object(ctx, 3, id, keeps);
+    }
+    store64(o, coil_born(0) | KIND_INSTANCE);
+    fast_inside(o, KIND_INSTANCE, id, keeps);
+    return o;
+}
+
+// A new enum with tag `id` and at most 4 words, which the caller puts there.
+#[no_alloc]
+fn fast_variant(int ctx, int id, int keeps) -> int {
+    let o = coil_hook_alloc(ctx, LAYOUT_ENUM_CLASS, 56, LAYOUT_ENUM_SIZE, -1);
+    if o == 0 {
+        return slow_object(ctx, 2, id, keeps);
+    }
+    store64(o, coil_born(0) | KIND_ENUM);
+    fast_inside(o, KIND_ENUM, id, keeps);
+    return o;
+}
+
+// A new instance of type `id` with 5 to 8 words, which are behind it. `n` is how many, and
+// its upper half says what.
+#[no_alloc]
+fn fast_wide(int ctx, int id, int n) -> int {
+    let o = coil_hook_alloc(ctx, LAYOUT_WIDE_CLASS, 120, LAYOUT_WIDE_SIZE, id);
+    if o == 0 {
+        return coil_native_alloc(ctx, 3, 0, n & 255, id | (n >> 32) << 32);
+    }
+    store64(o, coil_born(0) | KIND_INSTANCE);
+    store64(wrapping_add(o, 8), id);
+    store64(wrapping_add(o, LAYOUT_STORE_TAG_AT), LAYOUT_STORE_SPILL_TAG);
+    store64(wrapping_add(o, LAYOUT_STORE_SPILL_PTR_AT), wrapping_add(o, LAYOUT_WIDE_TAIL_AT));
+    store64(wrapping_add(o, LAYOUT_STORE_SPILL_LEN_AT), n & 255);
+    store64(wrapping_add(o, LAYOUT_STORE_SPILL_CAP_AT), 0);
+    store64(wrapping_add(o, LAYOUT_STORE_SPILL_KINDS_AT), (n >> 32) & 4294967295);
+    store64(wrapping_add(o, 56), 0);
+    store64(wrapping_add(o, 64), 0);
+    store64(wrapping_add(o, 72), 0);
+    store64(wrapping_add(o, 80), 0);
+    store64(wrapping_add(o, 88), 0);
+    store64(wrapping_add(o, 96), 0);
+    store64(wrapping_add(o, 104), 0);
+    store64(wrapping_add(o, 112), 0);
     return o;
 }
 
 #[inline(always)]
 #[no_alloc]
-fn fast_inside(int o, int kind, int id, int n, int kinds) {
+fn fast_inside(int o, int kind, int id, int keeps) {
     store64(wrapping_add(o, 8), id);
-    store64(
-        wrapping_add(o, LAYOUT_STORE_TAG_AT),
-        LAYOUT_STORE_INLINE_TAG | n << 8 | kinds << 32,
-    );
+    store64(wrapping_add(o, LAYOUT_STORE_TAG_AT), keeps);
     if kind == KIND_INSTANCE {
         store64(wrapping_add(o, 24), 0);
         store64(wrapping_add(o, 32), 0);
@@ -761,7 +958,7 @@ fn fast_inside(int o, int kind, int id, int n, int kinds) {
 
 // The same for one of an open region, which lives until that ends whoever names it.
 #[no_alloc]
-fn fast_region_object(int ctx, int kind, int id, int n, int kinds) -> int {
+fn fast_region_object(int ctx, int kind, int id, int keeps) -> int {
     let type_id = id;
     let code = 3;
     if kind == KIND_ENUM {
@@ -770,10 +967,10 @@ fn fast_region_object(int ctx, int kind, int id, int n, int kinds) -> int {
     }
     let o = coil_hook_region_alloc(ctx, LAYOUT_INSTANCE_CLASS, 56, LAYOUT_INSTANCE_SIZE, type_id);
     if o == 0 {
-        return coil_native_alloc(ctx, code, 0, n, id | kinds << 32);
+        return slow_object(ctx, code, id, keeps);
     }
     store64(o, kind | LAYOUT_GEN_YOUNG << 16 | -1 << 32);
-    fast_inside(o, kind, id, n, kinds);
+    fast_inside(o, kind, id, keeps);
     if kind == KIND_INSTANCE {
         store64(wrapping_add(counters(), LAYOUT_COUNTS_REGION_DIRTY), 1);
     }

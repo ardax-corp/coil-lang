@@ -189,7 +189,7 @@ impl Table {
 /// Whether the float with these bits is 0 or a normal one of 32 bits.
 fn fits_single(int bits) -> bool {
     let power = (bits >> 52) & 2047;
-    return bits == 0 || bits & 0x1fffffff == 0 && power >= 897 && power <= 1150;
+    return bits << 1 == 0 || bits & 0x1fffffff == 0 && power >= 897 && power <= 1150;
 }
 
 class Memory {
@@ -718,9 +718,20 @@ impl Walk {
         };
     }
 
-    /// Whether the float `v` is one of 32 bits already.
-    fn is_single(int v) -> bool {
+    /// Whether the float `v` is one of 32 bits already. Those of `seen` are taken for such:
+    /// a `Phi` is one where all that comes to it is.
+    fn is_single(int v, Vec<int> seen) -> bool {
         return match self.made[v] {
+            Op::Phi { ty: _, args } => {
+                let all = seen.len() < 8;
+                if all && !holds(seen, v) {
+                    seen.push(v);
+                    for a in args {
+                        all = all && self.is_single(actual(self.to, a.value), seen);
+                    }
+                }
+                all
+            },
             Op::Cast { kind, to: _, src: _ } => kind == CastKind::RoundF32,
             Op::Const { value } => match value {
                 Const::F64(bits) => fits_single(bits),
@@ -999,7 +1010,7 @@ impl Walk {
                 return self.again(dest, op, m);
             },
             Op::Cast { kind, to, src } => {
-                if kind == CastKind::RoundF32 && self.is_single(src) {
+                if kind == CastKind::RoundF32 && self.is_single(src, Vec::new()) {
                     return self.is(dest, src, op);
                 }
                 if kind == CastKind::Word {

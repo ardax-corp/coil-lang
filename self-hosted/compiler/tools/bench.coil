@@ -6,6 +6,7 @@
 // of instructions and memory.
 use clock::mono_nanos;
 use compiler::packages::no_packages;
+use compiler::memory::Memory;
 use compiler::check::check;
 use compiler::program::Program;
 use compiler::compile::compile;
@@ -38,6 +39,7 @@ fn main() {
                 loader.next_id,
                 this_target().may,
                 no_packages(),
+                Memory::counting(),
             );
             let after = mono_nanos();
             best[0] = least(best[0], after - start);

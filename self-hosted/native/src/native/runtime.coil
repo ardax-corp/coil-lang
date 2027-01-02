@@ -3,9 +3,8 @@
 use compiler::compile::compile_for;
 use compiler::grants::anything;
 use compiler::target::Target;
-use link::link::Piece;
-use link::link::link;
-use link::memory::Memory;
+use link::link::{Piece, link};
+use compiler::memory::Memory;
 use link::runtime::numbered;
 use mir::func::{NEVER, Section};
 use native::fast::FAST;
@@ -111,7 +110,7 @@ fn runtime_section(string source, Target machine, Vec<string> more) -> Result<Se
             }
         }
     }
-    optimize_program(l.section, l.roots());
+    optimize_program(l.section, l.roots(), false);
     let k = 0;
     while k < l.section.bodies.len() {
         let name = RUNTIME_PATH + l.section.bodies[k].name;

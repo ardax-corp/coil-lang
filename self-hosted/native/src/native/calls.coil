@@ -1303,9 +1303,9 @@ fn open_callbacks(Linked l, Outside outside) -> Vec<Callback> {
             }
         }
     }
-    for i in 0..l.section.bodies.len() {
-        let b = l.section.bodies[i];
-        if !used.contains(b.entry ?? -1) {
+    for b in l.section.bodies {
+        let label = b.entry ?? -1;
+        if !used.contains(label) {
             continue;
         }
         for aux in outside.open {
@@ -1317,8 +1317,8 @@ fn open_callbacks(Linked l, Outside outside) -> Vec<Callback> {
                     t.params.len()
                 };
                 if b.func.params.len() == n {
-                    let _ = outside.callback(i, aux);
-                    out.push(new Callback(i, aux));
+                    let _ = outside.callback(label, aux);
+                    out.push(new Callback(label, aux));
                 }
             }
         }

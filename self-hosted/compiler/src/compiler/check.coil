@@ -186,10 +186,10 @@ use compiler::attribute::misuses;
 use compiler::attribute::is_stated;
 use compiler::grants::Permits;
 use compiler::grants::starts_programs;
+use compiler::memory::Strategy;
+use compiler::region::is_arena;
 use compiler::region::region_mistakes;
 use compiler::builtin::FN_KEY;
-use compiler::strategy::choice;
-use compiler::strategy::named;
 use compiler::attribute::only_hints;
 use compiler::builtin::OPS as PRELUDE_OPS;
 use compiler::builtin::PRELUDE_TRAITS;
@@ -639,6 +639,8 @@ class Checked {
     pub units: HashMap<int, bool>,
     /// Which contracts are checked when the program runs (`compiler::levels`).
     pub level: int,
+    /// The strategy for the program's memory.
+    pub memory: Strategy,
 }
 
 class Rules {
@@ -931,6 +933,7 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
         (0, 0),
         Vec::new(),
         Vec::new(),
+        program.memory.strategy,
     );
     let i = 0;
     while i < next_id {
@@ -1338,6 +1341,7 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
         c.fixed_patterns,
         c.units,
         ALL,
+        c.memory,
     );
 }
 
@@ -2443,6 +2447,8 @@ class Checker {
     pub operators: Vec<Later>,
     /// What each `Vec::from` that is a value takes, what the elements are, and where it is.
     pub arrays: Vec<(Ty, Ty, Expr)>,
+    /// The strategy for the program's memory.
+    pub memory: Strategy,
 }
 
 /// An operator on operands of type `ty`, which was not known where it stands: `-r`
@@ -3177,11 +3183,6 @@ impl Checker {
                 let refusal: Option<string> = Option::None;
                 if !only_hints(item.attrs) {
                     refusal = Option::Some("attributes");
-                }
-                if let Option::Some(a) = choice(item.attrs) {
-                    if named(a) != "Counting" {
-                        refusal = Option::Some("another memory strategy");
-                    }
                 }
                 self.stated(item.attrs);
                 if let Option::Some(at) = self.names.functions.get(f.name.text) {
@@ -19377,17 +19378,10 @@ impl Checker {
     /// `region { … }`: what it makes is given back at its end. The compiler has no
     /// form for one, but knows what is wrong with it.
     fn region(Region r, Stmt s, bool last, Ty want) -> Ty {
-        for d in region_mistakes(r, s, self.own_path(), self.may) {
+        for d in region_mistakes(r, s, self.own_path(), self.may, self.memory) {
             self.report(d.code, d.message, d.start, d.end, d.help);
         }
-        let arena = false;
-        for a in r.attrs {
-            for x in a.args {
-                if let AttrValue::Name(of) = x.value {
-                    arena = arena || a.name.text == "memory" && of == "Arena";
-                }
-            }
-        }
+        let arena = is_arena(r, self.memory);
         if arena {
             self.arenas += 1;
         }

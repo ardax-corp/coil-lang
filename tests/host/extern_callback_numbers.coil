@@ -1,0 +1,36 @@
+// @needs ffi
+// @flags --allow-libc
+// C calls a Coil function back by its number in the program, which stays what it was when
+// the optimizer drops functions before it.
+use tests::assert;
+
+extern "c" {
+    fn bsearch(int key, int base, int n, int size, fn(int, int) -> int compare) -> int;
+}
+
+fn square(int x) -> int {
+    return x * x;
+}
+
+fn next(int x) -> int {
+    return x + 1;
+}
+
+static let SEEN: int = 0;
+
+fn compare(int key, int at) -> int {
+    SEEN = next(key) + square(at);
+    return 0;
+}
+
+fn unlike(int key, int at) -> int {
+    SEEN = square(key) - at;
+    return 1;
+}
+
+test("the function that C calls is the one it was given") {
+    assert!(bsearch(6, 8, 1, 8, compare) == 8);
+    assert!(SEEN == 71);
+    assert!(bsearch(6, 8, 1, 8, unlike) == 0);
+    assert!(SEEN == 28);
+}

@@ -1,0 +1,767 @@
+// Calls that do not need each other, on several threads.
+//
+// A function such as `fib` calls two that only compute, and neither gets what the other
+// gives. Its worker, a copy of it, starts a job for the second one, makes the first call
+// and then takes what the job gives in place of the second. Where there is none, for no
+// thread was free or the job panicked, it makes that call: so it does what the function
+// does, a panic at its place too.
+//
+// The worker gets how many calls deep it may go on so. A call from elsewhere goes to it
+// where `opt::meter` knows that it has enough to do, which may depend on one number that
+// only the run knows.
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Body;
+use mir::func::Func;
+use mir::func::Section;
+use mir::host::host_id;
+use mir::inst::BinOp;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::defines;
+use mir::inst::reads;
+use mir::rename::renamed;
+use opt::forks::may_fork;
+use opt::forks::passed;
+use opt::forks::with_more;
+use opt::jobs::Jobs;
+use opt::jobs::MADE;
+use opt::meter::Known;
+use opt::meter::Meter;
+use opt::pen::OF_NUMBERS;
+use opt::pen::OF_OBJECTS;
+use opt::pen::ONE_WORD;
+use opt::pen::Pen;
+use opt::pen::more_homes;
+use opt::settle::other_pred;
+use opt::settle::settle;
+use opt::settle::themselves;
+use opt::shape::holds;
+use opt::turns::Origins;
+use text::Searchable;
+
+/// How many calls deep a worker starts jobs.
+const HOPS: int = 3;
+
+/// The most calls of a block that run at the same time.
+const ARMS: int = 4;
+
+/// What a call has to cost, in instructions, for a worker to take it.
+const WORTH: int = 400000;
+
+/// And what the function it calls has to cost for a job.
+const HEAVY: int = 1000;
+
+/// The numbers tried for the one that is not known.
+const TRIED: int = 64;
+
+/// The instructions put in front of the first call for what a later one gets.
+const MOST_AHEAD: int = 8;
+
+/// A call that can run ahead of time.
+class Arm {
+    /// Where it is in its block.
+    pub at: int,
+    /// The instructions of the block, in front of it, that what it gets takes.
+    pub ahead: Vec<int>,
+}
+
+/// The calls of a block that can run at the same time. The first one stays.
+class Site {
+    pub block: int,
+    pub first: int,
+    pub arms: Vec<Arm>,
+}
+
+/// Gives the functions of `s` workers where a call has enough to do, and sends those calls
+/// there. The new functions have labels from `free` on.
+fn calls_shared(Section s, Jobs jobs, int free) {
+    let sites: HashMap<int, Vec<Site>> = HashMap::new();
+    let some = false;
+    for b in s.bodies {
+        let label = b.entry.unwrap_or(-1);
+        if label < 0 || !jobs.is_fine(label) || b.name.starts_with(MADE) || !may_be_worker(b.func) {
+            continue;
+        }
+        let found = sites_of(b.func, jobs);
+        if found.len() > 0 {
+            sites.insert(label, found);
+            some = true;
+        }
+    }
+    if !some {
+        return;
+    }
+    let reach = new Reach(s, HashMap::new());
+    let m = new Workers(s, sites, HashMap::new(), HashMap::new(), free, Vec::new());
+    let meter = Meter::of(s);
+    for k in 0..s.bodies.len() {
+        let b = s.bodies[k];
+        let own = b.entry.unwrap_or(-1);
+        let changes = false;
+        for block in b.func.blocks {
+            for i in block.insts {
+                if let Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } = i.op {
+                    changes = changes || sites.contains(target) && !reach.goes(target, own);
+                }
+            }
+        }
+        if !changes || b.func.flags.debug_keep || b.func.flags.keep_lines {
+            continue;
+        }
+        let f = b.func;
+        let from = Origins::of(f);
+        let changed = false;
+        for x in 0..f.blocks.len() {
+            let out: Vec<Inst> = [];
+            for i in f.blocks[x].insts {
+                if let Op::Call { hi, more, target, args } = i.op {
+                    if sites.contains(target) && !reach.goes(target, own) {
+                        if let Option::Some(d) = depth(f, from, meter, target, args) {
+                            let hops = match d {
+                                Depth::Always => constant(f, out, HOPS),
+                                Depth::From(v, k) => {
+                                    let c = f.value(Ty::Bool);
+                                    let least = constant(f, out, k);
+                                    out.push(
+                                        new Inst(
+                                            c,
+                                            Op::Cmp {
+                                                op: CmpOp::Ge,
+                                                ty: Ty::I64,
+                                                lhs: v,
+                                                rhs: least,
+                                            },
+                                        ),
+                                    );
+                                    let yes = constant(f, out, HOPS);
+                                    let no = constant(f, out, 0);
+                                    let h = f.value(Ty::I64);
+                                    out.push(
+                                        new Inst(
+                                            h,
+                                            Op::Select { ty: Ty::I64, cond: c, yes: yes, no: no },
+                                        ),
+                                    );
+                                    h
+                                },
+                            };
+                            out.push(
+                                new Inst(
+                                    i.dest,
+                                    Op::Call {
+                                        hi: hi,
+                                        more: more,
+                                        target: m.worker(target),
+                                        args: with_more(args, [hops]),
+                                    },
+                                ),
+                            );
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                out.push(i);
+            }
+            f.blocks[x].insts = out;
+        }
+        if changed {
+            s.bodies[k].func = f;
+        }
+    }
+    for b in m.made {
+        s.bodies.push(b);
+    }
+}
+
+fn constant(Func f, Vec<Inst> out, int k) -> int {
+    let v = f.value(Ty::I64);
+    out.push(new Inst(v, Op::Const { value: Const::I64(k) }));
+    return v;
+}
+
+/// When a call goes to the worker.
+enum Depth {
+    Always,
+    /// Where this value is at least this number.
+    From(int, int),
+}
+
+fn depth(Func f, Origins from, Meter meter, int target, Vec<int> args) -> Option<Depth> {
+    let known: Vec<Known> = [];
+    let open = -1;
+    for k in 0..args.len() {
+        match from.constant(args[k]) {
+            Option::Some(x) => known.push(Known::Is(x)),
+            Option::None => {
+                known.push(Known::Nothing);
+                if f.ty(args[k]) == Ty::I64 {
+                    if open >= 0 {
+                        return Option::None;
+                    }
+                    open = k;
+                }
+            },
+        }
+    }
+    if let Option::Some(cost) = meter.cost(target, known) {
+        return if cost >= WORTH {
+            Option::Some(Depth::Always)
+        } else {
+            Option::None
+        };
+    }
+    if open < 0 {
+        return Option::None;
+    }
+    for n in 0..TRIED {
+        known[open] = Known::Is(n);
+        if meter.cost(target, known).unwrap_or(0) >= WORTH {
+            return Option::Some(Depth::From(args[open], n));
+        }
+    }
+    return Option::None;
+}
+
+/// What each function may come to call.
+class Reach {
+    s: Section,
+    known: HashMap<int, HashMap<int, bool>>,
+}
+
+impl Reach {
+    /// Whether the function `from` may call `to`, or is it.
+    pub fn goes(int from, int to) -> bool {
+        if let Option::Some(r) = self.known.get(from) {
+            return r.contains(to);
+        }
+        let at: HashMap<int, int> = HashMap::new();
+        for k in 0..self.s.bodies.len() {
+            at.insert(self.s.bodies[k].entry.unwrap_or(-1), k);
+        }
+        let out: HashMap<int, bool> = HashMap::new();
+        out.insert(from, true);
+        let work: Vec<int> = [from];
+        while work.len() > 0 {
+            let x = at.get(work[work.len() - 1]).unwrap_or(-1);
+            work.pop();
+            if x < 0 {
+                continue;
+            }
+            for b in self.s.bodies[x].func.blocks {
+                for i in b.insts {
+                    if let Op::Call {
+                        hi: _,
+                        more: _,
+                        target,
+                        args: _,
+                    } = i.op {
+                        if !out.contains(target) {
+                            out.insert(target, true);
+                            work.push(target);
+                        }
+                    }
+                }
+            }
+        }
+        self.known.insert(from, out);
+        return out.contains(to);
+    }
+}
+
+fn may_be_worker(Func f) -> bool {
+    if !may_fork(f) || f.entry != 0 || f.tail_targets.len() > 0 {
+        return false;
+    }
+    for b in f.blocks {
+        if holds(b.targets(), 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The blocks of `f` with calls that can run at the same time.
+fn sites_of(Func f, Jobs jobs) -> Vec<Site> {
+    let out: Vec<Site> = [];
+    for b in f.blocks {
+        let first = -1;
+        let arms: Vec<Arm> = [];
+        for k in 0..b.insts.len() {
+            if arms.len() + 1 == ARMS || !is_heavy(f, b.insts[k], jobs) {
+                continue;
+            }
+            if first < 0 {
+                first = k;
+            } else if let Option::Some(ahead) = ahead_of(f, b, first, k) {
+                arms.push(new Arm(k, ahead));
+            }
+        }
+        if arms.len() > 0 {
+            out.push(new Site(b.id, first, arms));
+        }
+    }
+    return out;
+}
+
+/// Whether `i` is a call a job can make that has something to do.
+fn is_heavy(Func f, Inst i, Jobs jobs) -> bool {
+    if let Op::Call {
+        hi,
+        more,
+        target,
+        args: _,
+    } = i.op {
+        let ty = f.ty(i.dest);
+        return hi.is_none() &&
+               more.len() == 0 &&
+               (ty == Ty::I64 || ty == Ty::F64 || ty == Ty::Bool || ty == Ty::HeapRef) &&
+               jobs.is_fine(target) &&
+               jobs.cost(target) >= HEAVY;
+    }
+    return false;
+}
+
+/// The instructions of `b` from `first` on that the call at `k` takes what it gets from,
+/// if they can go in front of `first` with it.
+fn ahead_of(Func f, Block b, int first, int k) -> Option<Vec<int>> {
+    let out: Vec<int> = [];
+    let wanted = reads(b.insts[k].op);
+    for v in wanted {
+        if f.ty(v) != Ty::I64 && f.ty(v) != Ty::F64 && f.ty(v) != Ty::Bool {
+            // An object is what it will be if nothing is written in between.
+            for n in first..k {
+                if writes(b.insts[n].op) {
+                    return Option::None;
+                }
+            }
+        }
+    }
+    let n = k - 1;
+    while n >= first {
+        let i = b.insts[n];
+        let named = false;
+        for d in defines(i) {
+            named = named || holds(wanted, d);
+        }
+        if named {
+            if n == first || !is_harmless(i.op) || out.len() == MOST_AHEAD {
+                return Option::None;
+            }
+            out.push(n);
+            for v in reads(i.op) {
+                wanted.push(v);
+            }
+        }
+        n -= 1;
+    }
+    // In their order.
+    let sorted: Vec<int> = [];
+    for n in 0..out.len() {
+        sorted.push(out[out.len() - 1 - n]);
+    }
+    return Option::Some(sorted);
+}
+
+fn writes(Op op) -> bool {
+    return match op {
+        Op::StoreIndex {
+            array: _,
+            index: _,
+            value: _,
+            unchecked: _,
+            scalar: _,
+            owned: _,
+        } => true,
+        Op::ArrayPush { array: _, value: _, owned: _ } => true,
+        Op::HeapFieldStore {
+            object: _,
+            value: _,
+            index: _,
+            scalar: _,
+            owned: _,
+        } => true,
+        Op::LaneStore {
+            array: _,
+            index: _,
+            lo: _,
+            hi: _,
+            more: _,
+            shape: _,
+        } => true,
+        Op::LanePush {
+            array: _,
+            lo: _,
+            hi: _,
+            more: _,
+            shape: _,
+        } => true,
+        Op::HostInvoke {
+            hi: _,
+            id: _,
+            layout: _,
+            args: _,
+        } => true,
+        Op::Cow { src: _, unique: _, field: _ } => true,
+        Op::CowIndex { array: _, index: _ } => true,
+        default => false,
+    };
+}
+
+/// Whether `op` can run where it did not, but for a number out of range.
+fn is_harmless(Op op) -> bool {
+    return match op {
+        Op::Const { value: _ } => true,
+        Op::Bin {
+            op: o,
+            ty,
+            lhs: _,
+            rhs: _,
+        } => ty == Ty::I64 &&
+             (o == BinOp::Add ||
+              o == BinOp::Sub ||
+              o == BinOp::Mul ||
+              o == BinOp::BitAnd ||
+              o == BinOp::BitOr ||
+              o == BinOp::Xor),
+        Op::Cmp {
+            op: _,
+            ty,
+            lhs: _,
+            rhs: _,
+        } => ty == Ty::I64,
+        Op::Select {
+            ty: _,
+            cond: _,
+            yes: _,
+            no: _,
+        } => true,
+        default => false,
+    };
+}
+
+/// `op` that gives some number where its own is out of range.
+fn wrapping(Op op) -> Op {
+    if let Op::Bin {
+        op: o,
+        ty: _,
+        lhs,
+        rhs,
+    } = op {
+        let name = match o {
+            BinOp::Add => "num_wrapping_add",
+            BinOp::Sub => "num_wrapping_sub",
+            BinOp::Mul => "num_wrapping_mul",
+            default => "",
+        };
+        if name != "" {
+            return Op::HostInvoke {
+                hi: Option::None,
+                id: host_id(name),
+                layout: 0,
+                args: [lhs, rhs],
+            };
+        }
+    }
+    return op;
+}
+
+/// The functions made so far.
+class Workers {
+    s: Section,
+    sites: HashMap<int, Vec<Site>>,
+    of: HashMap<int, int>,
+    jobs: HashMap<int, int>,
+    free: int,
+    pub made: Vec<Body>,
+}
+
+impl Workers {
+    fn next() -> int {
+        self.free += 1;
+        return self.free - 1;
+    }
+
+    fn body(int label) -> Body {
+        for b in self.s.bodies {
+            if b.entry.unwrap_or(-1) == label {
+                return b;
+            }
+        }
+        panic "no function";
+    }
+
+    /// The label of the worker of the function `label`, which has sites.
+    pub fn worker(int label) -> int {
+        if let Option::Some(w) = self.of.get(label) {
+            return w;
+        }
+        let w = self.next();
+        self.of.insert(label, w);
+        let b = self.body(label);
+        let g = self.make(b.func, label, self.sites.get(label).unwrap_or(Vec::new()));
+        g.name = MADE + b.name;
+        self.made.push(new Body(g.name, Option::Some(w), Option::Some(w), g));
+        return w;
+    }
+
+    /// The label of the function that a job calls for a call of `label`: it gives the
+    /// result in an array.
+    fn job(int label, Ty ty) -> int {
+        if let Option::Some(j) = self.jobs.get(label) {
+            return j;
+        }
+        let j = self.next();
+        self.jobs.insert(label, j);
+        let b = self.body(label);
+        let o = Pen::on(Func::named(MADE + b.name + "_job"));
+        o.f.ret = Option::Some(Ty::HeapRef);
+        o.f.flags = b.func.flags;
+        let params: Vec<int> = [];
+        for p in b.func.params {
+            params.push(o.f.value(passed(b.func.ty(p))));
+        }
+        params.push(o.f.value(Ty::I64));
+        o.f.params = params;
+        o.to(o.block());
+        let args: Vec<int> = [];
+        for k in 0..b.func.params.len() {
+            args.push(o.word(params[k], b.func.ty(b.func.params[k])));
+        }
+        let r = o.add(ty, self.call_of(label, args, params[params.len() - 1]));
+        let out = if ty == Ty::HeapRef {
+            let array = o.array(OF_OBJECTS, [r]);
+            o.keep(array);
+            array
+        } else {
+            let array = o.array(OF_NUMBERS, [o.word(r, Ty::I64)]);
+            o.keep(array);
+            array
+        };
+        o.end(Term::Return { lo: Option::Some(out), hi: Option::None, more: Vec::new() });
+        self.made.push(new Body(o.f.name, Option::Some(j), Option::Some(j), o.f));
+        return j;
+    }
+
+    /// A call of the function `label`, or of its worker with `hops`.
+    fn call_of(int label, Vec<int> args, int hops) -> Op {
+        if !self.sites.contains(label) {
+            return Op::Call { hi: Option::None, more: Vec::new(), target: label, args: args };
+        }
+        return Op::Call {
+            hi: Option::None,
+            more: Vec::new(),
+            target: self.worker(label),
+            args: with_more(args, [hops]),
+        };
+    }
+
+    /// The worker of `f`, whose label is `label`.
+    fn make(Func f, int label, Vec<Site> sites) -> Func {
+        let o = Pen::on(f);
+        let hops = o.f.value(Ty::I64);
+        let fewer = o.f.value(Ty::I64);
+        o.f.params = with_more(f.params, [hops]);
+        // What was its first block comes after a look at how deep it may go.
+        let start = o.block();
+        for x in f.blocks[0].targets() {
+            other_pred(o.f, x, 0, start);
+        }
+        let plain = o.block();
+        let begin = o.block();
+        o.f.blocks[start] = new Block(start, f.blocks[0].insts, f.blocks[0].term);
+        o.f.blocks[0] = new Block(0, Vec::new(), Option::None);
+        o.to(0);
+        o.branch(o.is(CmpOp::Gt, hops, 0), begin, plain);
+        o.to(begin);
+        o.put(
+            new Inst(fewer, Op::Bin { op: BinOp::Sub, ty: Ty::I64, lhs: hops, rhs: o.number(1) }),
+        );
+        o.jump(start);
+        o.to(plain);
+        let lo: Option<int> = Option::None;
+        let hi: Option<int> = Option::None;
+        let more: Vec<int> = [];
+        if let Option::Some(t) = f.ret {
+            lo = Option::Some(o.f.value(t));
+        }
+        if let Option::Some(t) = f.ret_hi {
+            hi = Option::Some(o.f.value(t));
+        }
+        for t in f.ret_more {
+            more.push(o.f.value(t));
+        }
+        o.put(
+            new Inst(
+                lo.unwrap_or(-1),
+                Op::Call { hi: hi, more: more, target: label, args: f.params },
+            ),
+        );
+        o.end(Term::Return { lo: lo, hi: hi, more: more });
+        for s in sites {
+            self.share(
+                o,
+                s,
+                if s.block == 0 {
+                    start
+                } else {
+                    s.block
+                },
+                fewer,
+            );
+        }
+        // All other calls may go on so too.
+        for b in 0..o.f.blocks.len() {
+            for k in 0..o.f.blocks[b].insts.len() {
+                let i = o.f.blocks[b].insts[k];
+                if b == plain {
+                    continue;
+                }
+                if let Op::Call {
+                    hi: h,
+                    more: m,
+                    target,
+                    args,
+                } = i.op {
+                    if self.sites.contains(target) {
+                        o.f.blocks[b].insts[k] = new Inst(
+                            i.dest,
+                            Op::Call {
+                                hi: h,
+                                more: m,
+                                target: self.worker(target),
+                                args: with_more(args, [fewer]),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let g = o.f;
+        settle(g, themselves(g));
+        return g;
+    }
+
+    /// Has block `b` make the calls of the site `s` at the same time.
+    fn share(Pen o, Site s, int b, int fewer) {
+        let old = o.f.blocks[b].insts;
+        let end = o.f.blocks[b].end();
+        let next = o.f.blocks[b].targets();
+        let home = more_homes(o.f, s.arms.len());
+        o.f.blocks[b] = new Block(b, Vec::new(), Option::None);
+        o.to(b);
+        for k in 0..s.first {
+            o.put(old[k]);
+        }
+        let room = o.block();
+        let go = o.block();
+        let free = o.host(Ty::I64, "thread_par_room", 0, Vec::new());
+        o.branch(o.is(CmpOp::Ne, free, 0), room, go);
+        o.to(room);
+        for n in 0..s.arms.len() {
+            let to = themselves(o.f);
+            for k in s.arms[n].ahead {
+                let v = o.f.value(o.f.ty(old[k].dest));
+                o.put(new Inst(v, renamed(wrapping(old[k].op), to)));
+                to[old[k].dest] = v;
+            }
+            if let Op::Call {
+                hi: _,
+                more: _,
+                target,
+                args,
+            } = old[s.arms[n].at].op {
+                let words: Vec<int> = [];
+                for a in args {
+                    words.push(o.word(to[a], passed(o.f.ty(a))));
+                }
+                // A function with no worker does not look at how deep it may go.
+                let r = o.job(
+                    self.job(target, o.f.ty(old[s.arms[n].at].dest)),
+                    with_more(words, [fewer]),
+                );
+                let yes = o.block();
+                let no = o.block();
+                let on = o.block();
+                o.branch(o.is_ok(r), yes, no);
+                o.to(yes);
+                o.hold(home + n, r);
+                o.jump(on);
+                o.to(no);
+                o.let_go(r);
+                o.jump(on);
+                o.to(on);
+            }
+        }
+        o.jump(go);
+        o.to(go);
+        let n = 0;
+        let last = go;
+        for k in s.first..old.len() {
+            if n == s.arms.len() || k != s.arms[n].at {
+                o.put(old[k]);
+                continue;
+            }
+            last = self.taken(o, old[k], home + n);
+            n += 1;
+        }
+        o.end(end);
+        for x in next {
+            other_pred(o.f, x, b, last);
+        }
+    }
+
+    /// Writes what comes in place of the call `i`, whose job the frame word `home` holds if
+    /// there is one. The block it goes on in.
+    fn taken(Pen o, Inst i, int home) -> int {
+        let ty = o.f.ty(i.dest);
+        let join = o.block();
+        let good = o.block();
+        let bad = o.block();
+        let call = o.block();
+        let on = o.block();
+        let job = o.add(Ty::I64, Op::HomeLoad { home: home });
+        o.branch(o.is(CmpOp::Ne, job, 0), join, call);
+        o.to(join);
+        let r = o.host(Ty::NicheRes, "thread_join", ONE_WORD, [o.word(job, Ty::HeapRef)]);
+        o.keep(r);
+        o.empty(home);
+        o.let_go(job);
+        o.branch(o.is_ok(r), good, bad);
+        o.to(good);
+        let array = o.word(r, Ty::HeapRef);
+        let first = o.number(0);
+        let v = o.element(passed(ty), array, first);
+        if ty == Ty::HeapRef {
+            o.keep(v);
+        }
+        let given = o.word(v, ty);
+        o.let_go(r);
+        o.jump(on);
+        o.to(bad);
+        o.let_go(r);
+        o.jump(call);
+        o.to(call);
+        let own = o.add(ty, i.op);
+        o.jump(on);
+        o.to(on);
+        o.put(
+            new Inst(
+                i.dest,
+                Op::Phi { ty: ty, args: [new PhiArg(good, given), new PhiArg(call, own)] },
+            ),
+        );
+        return on;
+    }
+}

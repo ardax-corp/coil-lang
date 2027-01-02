@@ -318,6 +318,64 @@ fn last(int s) {
                 store8(wrapping_add(h, LAYOUT_HEAP_FREED_EARLY), 1);
                 return;
             }
+        } else if (s & 6) == 0 &&
+                  a >= load64(wrapping_add(h, LAYOUT_HEAP_SLAB_LO)) &&
+                  a < load64(wrapping_add(h, LAYOUT_HEAP_SLAB_HI)) &&
+                  (head & LAYOUT_STRING_HEADER_MASK) == LAYOUT_INSTANCE_HEADER_WANT &&
+                  load8(wrapping_add(a, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_SPILL_TAG {
+            // The same for one whose 5 to 8 words are in its slot's tail.
+            let t = load32(wrapping_add(a, LAYOUT_INSTANCE_TYPE_ID_AT));
+            let x = wrapping_mul(t, 2);
+            if t >= LAYOUT_RECORD_TYPE_BASE && t < LAYOUT_RECORD_TYPE_END {
+                x = wrapping_add(wrapping_mul(wrapping_sub(t, LAYOUT_RECORD_TYPE_BASE), 2), 1);
+            }
+            let plan = 0;
+            if x < load64(wrapping_add(h, LAYOUT_HEAP_CLASS_PLAIN_LEN)) {
+                plan = load32(
+                    wrapping_add(
+                        load64(wrapping_add(h, LAYOUT_HEAP_CLASS_WIDE)),
+                        wrapping_mul(x, 4),
+                    ),
+                );
+            }
+            let kinds = plan & 0xffff;
+            let apart = LAYOUT_WIDE_EXCLUDED_FLAGS | LAYOUT_FLAG_XHEAP;
+            // What `tree` asks of a wide instance, and no word that is an
+            // owned pointer.
+            if kinds != 0 &&
+               (kinds & 0xaaaaaaaa & ((kinds << 1) ^ -1)) == 0 &&
+               (load8(wrapping_add(a, LAYOUT_HEADER_FLAGS)) & apart) == 0 &&
+               load64(wrapping_add(a, LAYOUT_STORE_SPILL_LEN_AT)) == (plan >> 16) &&
+               load64(wrapping_add(a, LAYOUT_STORE_SPILL_CAP_AT)) == 0 &&
+               load64(wrapping_add(a, LAYOUT_STORE_SPILL_PTR_AT)) ==
+               wrapping_add(a, LAYOUT_WIDE_TAIL_AT) {
+                store32(wrapping_add(a, LAYOUT_STORE_SPILL_KINDS_AT), kinds);
+                store32(wrapping_add(a, LAYOUT_INSTANCE_TYPE_ID_AT), 0);
+                store64(a, head & LAYOUT_HEADER_KEEP);
+                let cursor = wrapping_add(
+                    bumps(),
+                    wrapping_mul(LAYOUT_WIDE_CLASS, LAYOUT_BUMP_BYTES),
+                );
+                store64(
+                    wrapping_add(a, LAYOUT_BUMP_FREE_LINK),
+                    load64(wrapping_add(cursor, LAYOUT_BUMP_FREE)),
+                );
+                store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), a);
+                let counts = counters();
+                store64(
+                    wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES),
+                    wrapping_sub(
+                        load64(wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES)),
+                        LAYOUT_WIDE_SIZE,
+                    ),
+                );
+                store64(
+                    wrapping_add(counts, LAYOUT_COUNTS_LIVE),
+                    wrapping_sub(load64(wrapping_add(counts, LAYOUT_COUNTS_LIVE)), 1),
+                );
+                store8(wrapping_add(h, LAYOUT_HEAP_FREED_EARLY), 1);
+                return;
+            }
         }
         release_tree(s);
     } else {

@@ -35,6 +35,8 @@ use compiler::types::Ty;
 use compiler::types::is_borrow;
 use compiler::types::is_rank;
 use compiler::writes::IN_SHARED;
+use compiler::writes::bit_of;
+use compiler::writes::does;
 use compiler::writes::given_again;
 use compiler::writes::has;
 use compiler::writes::name_at;
@@ -704,7 +706,7 @@ impl Finder {
                 },
             );
         } else if l >= 0 && l < b.params && !self.other[f].contains(name_at(b, place)) {
-            self.now.writes = self.now.writes | 1 << l;
+            self.now.writes = self.now.writes | bit_of(l);
             self.tell(n, MUTATE, what, -1, "");
             self.mark(true, false);
         }
@@ -802,13 +804,13 @@ impl Finder {
         };
         let change = 0;
         for i in 0..args.len() {
-            if has(s.writes, i) {
+            if does(s.writes, i, b, args[i]) {
                 let l = root(b, args[i]);
                 if l < -1 {
                     self.now.bits = self.now.bits | MUTATE;
                     change = MUTATE;
                 } else if l >= 0 && l < b.params && !self.other[f].contains(name_at(b, args[i])) {
-                    self.now.writes = self.now.writes | 1 << l;
+                    self.now.writes = self.now.writes | bit_of(l);
                     change = MUTATE;
                 }
             }

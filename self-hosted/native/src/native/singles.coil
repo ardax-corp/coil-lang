@@ -1,0 +1,156 @@
+// Which floats of a function stay in registers of 32 bits. A `float32` is a float that one of
+// 32 bits is, rounded after each operation. An operation on two of them rounded once is the
+// same as that operation of 32 bits, so neither needs the float of 64 bits.
+use mir::func::Func;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::Op;
+use mir::inst::Ty;
+use mir::inst::UnaryOp;
+use mir::inst::reads;
+use native::names::VIEW_LOAD;
+use opt::values::fits_single;
+
+/// The bits of 32 that the float with `bits` has, which fits.
+fn single_bits(int bits) -> int {
+    let sign = (bits >> 32) & 0x80000000;
+    if bits << 1 == 0 {
+        return sign;
+    }
+    let power = ((bits >> 52) & 2047) - 896;
+    return sign | (power << 23) | ((bits >> 29) & 0x7fffff);
+}
+
+/// Which values of `f` are one of 32 bits: what was rounded, and what only comes from such.
+/// With `loads`, so is an element that is only read to be rounded. `has` and `is` say which
+/// values are numbers.
+fn singles_of(Func f, Vec<bool> has, Vec<int> is, bool loads) -> Vec<bool> {
+    let out: Vec<bool> = [];
+    for _ in f.types {
+        out.push(false);
+    }
+    let some = false;
+    for b in f.blocks {
+        for x in b.insts {
+            if let Op::Cast { kind, to: _, src: _ } = x.op {
+                if kind == CastKind::RoundF32 {
+                    out[x.dest] = true;
+                    some = true;
+                }
+            }
+        }
+    }
+    if !some {
+        return out;
+    }
+    // Those made of others, which are taken for such until one they are made of is not.
+    let made: Vec<(int, Vec<int>)> = [];
+    for b in f.blocks {
+        for x in b.insts {
+            if f.ty(x.dest) != Ty::F64 || has[x.dest] {
+                continue;
+            }
+            let from: Vec<int> = [];
+            match x.op {
+                Op::Phi { ty: _, args } => {
+                    for a in args {
+                        from.push(a.value);
+                    }
+                },
+                Op::Select {
+                    ty: _,
+                    cond: _,
+                    yes,
+                    no,
+                } => {
+                    from.push(yes);
+                    from.push(no);
+                },
+                Op::Unary { op, src } => {
+                    if op == UnaryOp::Neg {
+                        from.push(src);
+                    }
+                },
+                default => {},
+            }
+            if from.len() > 0 {
+                out[x.dest] = true;
+                made.push((x.dest, from));
+            }
+        }
+    }
+    let again = true;
+    while again {
+        again = false;
+        for (v, from) in made {
+            if !out[v] {
+                continue;
+            }
+            for w in from {
+                if !out[w] && !(has[w] && fits_single(is[w])) {
+                    out[v] = false;
+                    again = true;
+                    break;
+                }
+            }
+        }
+    }
+    if loads {
+        for v in only_rounded(f) {
+            out[v] = true;
+        }
+    }
+    return out;
+}
+
+/// The elements that nothing reads but a rounding.
+fn only_rounded(Func f) -> Vec<int> {
+    let rounded: Vec<bool> = [];
+    let other: Vec<bool> = [];
+    for _ in f.types {
+        rounded.push(false);
+        other.push(false);
+    }
+    for b in f.blocks {
+        for x in b.insts {
+            let round = false;
+            if let Op::Cast { kind, to: _, src: _ } = x.op {
+                round = kind == CastKind::RoundF32;
+            }
+            for v in reads(x.op) {
+                if round {
+                    rounded[v] = true;
+                } else {
+                    other[v] = true;
+                }
+            }
+        }
+        if let Option::Some(t) = b.term {
+            for v in t.uses() {
+                other[v] = true;
+            }
+        }
+    }
+    let out: Vec<int> = [];
+    for b in f.blocks {
+        for x in b.insts {
+            if f.ty(x.dest) == Ty::F64 && rounded[x.dest] && !other[x.dest] && is_element(x.op) {
+                out.push(x.dest);
+            }
+        }
+    }
+    return out;
+}
+
+fn is_element(Op op) -> bool {
+    return match op {
+        Op::Index { array: _, index: _, unchecked: _ } => true,
+        Op::HostInvoke {
+            hi: _,
+            id,
+            layout: _,
+            args: _,
+        } => id == VIEW_LOAD,
+        default => false,
+    };
+}

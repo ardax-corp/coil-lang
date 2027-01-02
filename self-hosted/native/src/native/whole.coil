@@ -1,6 +1,9 @@
 // What the code of each function asks of the program it is in.
 use armature::graph::Graph;
+use armature::ir::Prototype;
 use armature::ir::Width;
+use armature::tail_calls::tail_fits;
+use armature::targets::TargetSpec;
 use collections::map::HashMap;
 use link::link::Linked;
 use mir::func::Func;
@@ -8,6 +11,7 @@ use mir::func::Loc;
 use mir::host::HOSTS;
 use mir::host::host_id;
 use mir::inst::Op;
+use mir::inst::Term;
 use mir::inst::Ty;
 use native::calls::Callback;
 use native::calls::Outside;
@@ -19,11 +23,16 @@ use native::names::VIEW;
 use native::plain::Around;
 use native::plain::Kit;
 use native::plain::is_memory;
+use native::steps::is_generator;
 use native::tables::Facts;
 use native::tables::calls_host;
 use native::tables::label_places;
 use native::trail::Trail;
-use opt::host::{LEAF, MAKES, PURE, host_effects};
+use opt::host::LEAF;
+use opt::host::MAKES;
+use opt::host::PURE;
+use opt::host::host_effects;
+use opt::shape::holds;
 use string::format;
 use text::{Searchable, Text};
 
@@ -35,17 +44,76 @@ static let NEXT_FRAME: int = host_id("task_next_frame");
 
 static let SPAWN_SHARED: int = host_id("thread_spawn_shared");
 
+/// The most parameters that a function gets each as an argument of its own.
+const PASSED: int = 60;
+
+/// More than the registers that pass arguments on any machine.
+const REGISTERS: int = 17;
+
+/// Whether a function with so many parameters gets them as words in memory, which are its
+/// second argument.
+fn is_packed(int params) -> bool {
+    return params > PASSED;
+}
+
 /// What a call of a body needs to know of it.
 class Callee {
     pub params: Vec<Ty>,
     pub width: Width,
-    /// Whether its result has more than two words.
-    pub more: bool,
+    /// How many words its result has past the second.
+    pub more: int,
     /// How many of its first parameters it reads, and whether its call makes a generator.
     pub reads: int,
     pub generator: bool,
     /// The number of the body that gives its two words in registers, or -1.
     pub twin: int,
+    /// How many words it gets last that it does not read: with them it has received what a
+    /// function takes that it ends with a call of.
+    pub spare: int,
+}
+
+impl Callee {
+    /// Whether it gets its parameters as words in memory, which are its second argument.
+    pub fn is_packed() -> bool {
+        return is_packed(self.params.len());
+    }
+
+    /// How its code is called.
+    pub fn prototype() -> Prototype {
+        let all: Vec<Width> = [Width::I64];
+        if self.is_packed() {
+            all.push(Width::I64);
+        } else {
+            for ty in self.params {
+                all.push(
+                    if ty == Ty::F64 {
+                        Width::F64
+                    } else {
+                        Width::I64
+                    },
+                );
+            }
+        }
+        if self.more > 0 {
+            all.push(Width::I64);
+        }
+        for _ in 0..self.spare {
+            all.push(Width::I64);
+        }
+        return new Prototype(all, self.width);
+    }
+
+    /// Whether a call of `to` may take the place of this one.
+    pub fn may_end_with(Callee to, Option<TargetSpec> spec) -> bool {
+        if self.more != to.more || self.is_packed() || to.is_packed() {
+            return false;
+        }
+        return match spec {
+            Option::Some(s) => tail_fits(s, self.prototype(), to.prototype()),
+            // A module of WebAssembly only asks for the same result.
+            Option::None => self.width == to.width,
+        };
+    }
 }
 
 /// What the code of each function depends on: the same for all of one program, whatever
@@ -75,6 +143,8 @@ class Program {
     /// The types with a `drop`.
     pub dropped: HashMap<int, bool>,
     pub kit: Kit,
+    /// Whether it counts what it copies.
+    pub copies: bool,
 }
 
 /// What the code of one function turned out to need.
@@ -87,6 +157,8 @@ class Needs {
     pub ways: Vec<int>,
     pub callbacks: Vec<Callback>,
     pub open: Vec<int>,
+    /// As `Whole` has it.
+    pub record: int,
 }
 
 /// A program as one thread sees it that makes the code of its functions.
@@ -120,6 +192,9 @@ shared class Whole {
     pub trail: Option<Trail>,
     /// The places those functions are for.
     pub origins: Vec<Option<Loc>>,
+    /// For a generator, how many words its record has past the parameters, -1 for one with
+    /// a stack; -2 for any other.
+    pub record: int,
     /// Those of them that are the code of a function value, by what it is made of.
     entrances: HashMap<string, string>,
 }
@@ -151,16 +226,17 @@ impl Program {
                     new Callee(
                         params,
                         result_width(f),
-                        f.ret_more.len() > 0,
+                        f.ret_more.len(),
                         e.reads,
                         e.generator != 0,
                         twin,
+                        0,
                     ),
                 );
         }
         let p = new Program(
             places,
-            callees,
+            spared(l, places, callees, is_drop, outside.machine.spec),
             drops,
             is_drop,
             Vec::new(),
@@ -173,6 +249,7 @@ impl Program {
             outside.calls_back,
             facts.dropped,
             kit,
+            facts.copies,
         );
         let (reach, makes, waits) = settled(l, Whole::seen(p));
         p.reach = reach;
@@ -180,6 +257,72 @@ impl Program {
         p.waits = waits;
         return p;
     }
+}
+
+/// The function that `f` may end with a call of in block `b`, by its label: the call is the
+/// last operation there, its result is the one of `f`, and nothing is left to do after it, so
+/// the homes of `f` are empty.
+fn ends_with(Func f, int b) -> Option<int> {
+    let block = f.blocks[b];
+    if f.tail_targets.len() == 0 || block.insts.len() == 0 {
+        return Option::None;
+    }
+    let x = block.insts[block.insts.len() - 1];
+    return match x.op {
+        Op::Call {
+            hi,
+            more,
+            target,
+            args: _,
+        } => if holds(f.tail_targets, target) &&
+                block.end() == Term::Return { lo: Option::Some(x.dest), hi: hi, more: more } {
+            Option::Some(target)
+        } else {
+            Option::None
+        },
+        default => Option::None,
+    };
+}
+
+/// The functions of `l` with the words each gets to spare.
+fn spared(
+    Linked l,
+    HashMap<int, int> places,
+    Vec<Callee> callees,
+    Vec<bool> is_drop,
+    Option<TargetSpec> spec,
+) -> Vec<Callee> {
+    let ends: Vec<(int, int)> = [];
+    let i = 0;
+    for b in l.section.bodies {
+        if b.func.tail_targets.len() > 0 && !is_drop[i] && !is_generator(b.func) {
+            for k in 0..b.func.blocks.len() {
+                if let Option::Some(label) = ends_with(b.func, k) {
+                    if let Option::Some(to) = places.get(label) {
+                        ends.push((i, to));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    // What one gets more of, those that end with a call of it may have to get too.
+    let again = ends.len() > 0;
+    while again {
+        again = false;
+        for (from, to) in ends {
+            let own = callees[from];
+            let most = callees[to].params.len() + callees[to].spare + REGISTERS;
+            while own.spare < most && !own.may_end_with(callees[to], spec) {
+                own.spare += 1;
+            }
+            if own.spare > callees[from].spare && own.may_end_with(callees[to], spec) {
+                callees[from] = own;
+                again = true;
+            }
+        }
+    }
+    return callees;
 }
 
 /// Which functions may come back, which may make objects, and which may leave to wait.
@@ -271,6 +414,7 @@ impl Whole {
             [],
             Option::None,
             [],
+            -2,
             HashMap::new(),
         );
     }
@@ -284,13 +428,14 @@ impl Whole {
         self.sites = Vec::new();
         self.graphs = Vec::new();
         self.origins = Vec::new();
+        self.record = -2;
         self.entrances = HashMap::new();
     }
 
     /// What that one needs.
     pub fn needs() -> Needs {
         let o = self.outside;
-        return new Needs(self.lanes_of, self.sites, o.ways, o.callbacks, o.open);
+        return new Needs(self.lanes_of, self.sites, o.ways, o.callbacks, o.open, self.record);
     }
 
     /// The number of the body with entry `label`, -1 for none.

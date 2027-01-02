@@ -11,6 +11,7 @@ use armature::ir::FloatOp;
 use armature::ir::Node;
 use armature::ir::Unary;
 use armature::ir::Width;
+use collections::map::HashMap;
 use collections::sort_by;
 use mir::func::Func;
 use mir::host::host_id;
@@ -31,11 +32,18 @@ use native::counters::count_one;
 use native::homes::Due;
 use native::homes::Homes;
 use native::names::LAYOUT_VALUES;
+use native::names::VIEW;
+use native::singles::single_bits;
+use native::singles::singles_of;
+use opt::values::fits_single;
 use native::names::{VIEW_LOAD, VIEW_STORE};
 use prelude::num::{wrapping_add, wrapping_mul, wrapping_sub};
 
 /// Where a value is that has no place in memory yet, but gets one.
 const IN_MEMORY: int = -2;
+
+/// From here on a place is a word of the record of a generator (`native::steps`).
+const IN_RECORD: int = 1 << 20;
 
 const LEAST: int = 1 << 63;
 
@@ -84,13 +92,17 @@ shared class Frame {
     /// Whether a value is the number in `ints`.
     fixed: Vec<bool>,
     ints: Vec<int>,
+    /// Whether a value is a float of 32 bits (`native::singles`), and its number one of those.
+    singles: Vec<bool>,
     /// Whether something reads a value but a branch or a `Not`.
     worded: Vec<bool>,
     /// The way a branch on a value goes where the code says it: 1, 0, or -1.
     known: Vec<int>,
     /// Where a value is on the stack, in words, -1 for one that is not; and the
-    /// address of the first, some bytes after `stack`.
+    /// address of the first, some bytes after `stack`. Those from `IN_RECORD` are in the
+    /// record of a generator, whose words are at `record`.
     homes: Vec<int>,
+    record: int,
     stack: int,
     shift: int,
     /// The block each value on the stack was last read or made in.
@@ -100,6 +112,8 @@ shared class Frame {
     /// What the homes hold, and the address of the first.
     pub held: Option<Homes>,
     pub homes_at: int,
+    /// What makes each float that an operation does which there is one of 32 bits for.
+    sums: HashMap<int, Op>,
 }
 
 impl Frame {
@@ -167,15 +181,18 @@ impl Frame {
             filled(n, -1),
             numbers.has,
             numbers.is,
+            singles_of(f, numbers.has, numbers.is, c.trail.is_none()),
             worded,
             known,
             filled(n, -1),
+            -1,
             -1,
             0,
             filled(n, -1),
             0,
             Option::None,
             -1,
+            HashMap::new(),
         );
     }
 
@@ -316,7 +333,7 @@ impl Frame {
         }
         let all: Vec<int> = [];
         for v in 0..n {
-            if from[v] >= 0 && to[v] > from[v] + 1 && !self.fixed[v] {
+            if from[v] >= 0 && to[v] > from[v] + 1 && !self.fixed[v] && self.homes[v] < 0 {
                 all.push(v);
             }
         }
@@ -392,6 +409,45 @@ impl Frame {
         self.shift = shift;
     }
 
+    /// Each value with a word in `places` is in that one of the record at `record` from now
+    /// on. Goes before `spread`.
+    pub fn keep(int record, Vec<int> places) {
+        self.record = record;
+        for v in 0..places.len() {
+            if places[v] >= 0 && !self.fixed[v] {
+                self.homes[v] = IN_RECORD + places[v];
+            }
+        }
+    }
+
+    /// Whether the record holds value `v`, a parameter, as it came in.
+    pub fn stays(int v) -> bool {
+        return self.homes[v] >= IN_RECORD && !self.singles[v] && self.f.ty(v) != Ty::Bool;
+    }
+
+    /// Writes `id` to place `home`.
+    fn write_home(int home, int id) {
+        if home >= IN_RECORD {
+            self.c.store(self.record, 8 * (home - IN_RECORD), id);
+        } else {
+            self.c.store(self.stack, self.shift + 8 * home, id);
+        }
+    }
+
+    /// Value `v` from its place.
+    fn read_home(int v) -> int {
+        let home = self.homes[v];
+        return self
+            .c
+            .push(
+                if home >= IN_RECORD {
+                    Node::LoadAt(self.width(v), self.record, 8 * (home - IN_RECORD))
+                } else {
+                    Node::LoadAt(self.width(v), self.stack, self.shift + 8 * home)
+                },
+            );
+    }
+
     /// Goes on in another block of a function with values in memory: what is in registers
     /// does not get there, so that a long block does not need too many.
     pub fn cut() {
@@ -414,7 +470,7 @@ impl Frame {
         self.block += 1;
         for p in self.phis[b] {
             if self.homes[p.dest] < 0 {
-                self.set(p.dest, first);
+                self.hold_as(p.dest, first);
                 first += 1;
             }
         }
@@ -427,7 +483,9 @@ impl Frame {
     }
 
     pub fn width(int v) -> Width {
-        return if self.f.ty(v) == Ty::F64 {
+        return if self.singles[v] {
+            Width::F32
+        } else if self.f.ty(v) == Ty::F64 {
             Width::F64
         } else {
             Width::I64
@@ -436,10 +494,22 @@ impl Frame {
 
     /// Value `v` is `id` from here.
     pub fn set(int v, int id) {
+        self.hold_as(
+            v,
+            if self.singles[v] {
+                self.c.push(Node::Convert(Conversion::Demote, id))
+            } else {
+                id
+            },
+        );
+    }
+
+    /// Value `v` is `id` from here, which has the width of `v`.
+    pub fn hold_as(int v, int id) {
         self.ids[v] = id;
         self.conds[v] = -1;
         if self.homes[v] >= 0 {
-            self.c.store(self.stack, self.shift + 8 * self.homes[v], id);
+            self.write_home(self.homes[v], id);
             self.seen[v] = self.block;
         }
     }
@@ -478,14 +548,51 @@ impl Frame {
                 n
             };
         }
+        return self.wide(v, self.fetch(v));
+    }
+
+    /// The number of `v`, which is no number the code says, in the width of its own.
+    fn fetch(int v) -> int {
         if !self.near(v) {
-            self.ids[v] = self
-                .c
-                .push(Node::LoadAt(self.width(v), self.stack, self.shift + 8 * self.homes[v]));
+            self.ids[v] = self.read_home(v);
             self.seen[v] = self.block;
             self.conds[v] = -1;
         }
         return self.ids[v];
+    }
+
+    /// The float of 64 bits that `id` is, where value `v` is one of 32.
+    fn wide(int v, int id) -> int {
+        return if self.singles[v] {
+            self.c.push(Node::Convert(Conversion::Promote, id))
+        } else {
+            id
+        };
+    }
+
+    /// Whether value `v` is a float of 32 bits.
+    pub fn is_single(int v) -> bool {
+        return if self.fixed[v] {
+            self.f.ty(v) == Ty::F64 && fits_single(self.ints[v])
+        } else {
+            self.singles[v]
+        };
+    }
+
+    /// The 32 bits of a float, or the float of them.
+    fn half(int id) -> int {
+        return self.c.push(Node::Convert(Conversion::Bitcast, id));
+    }
+
+    /// Value `v` rounded to one of 32 bits.
+    pub fn single(int v) -> int {
+        if self.is_single(v) {
+            if self.fixed[v] {
+                return self.half(self.c.push(Node::Const(Width::I32, single_bits(self.ints[v]))));
+            }
+            return self.fetch(v);
+        }
+        return self.c.push(Node::Convert(Conversion::Demote, self.float(v)));
     }
 
     /// Value `v` as a word, the bits of a float.
@@ -517,6 +624,15 @@ impl Frame {
             self.float(v)
         } else {
             self.word(v)
+        };
+    }
+
+    /// Value `v`, as the `Phi` that makes `dest` has it.
+    fn for_phi(int v, int dest) -> int {
+        return if self.singles[dest] {
+            self.single(v)
+        } else {
+            self.as_of(v, dest)
         };
     }
 
@@ -584,12 +700,12 @@ impl Frame {
             return self.c.int(self.ints[v]);
         }
         let id = if self.homes[v] >= 0 {
-            self.c.push(Node::LoadAt(self.width(v), self.stack, self.shift + 8 * self.homes[v]))
+            self.read_home(v)
         } else {
             self.ids[v]
         };
         return if self.f.ty(v) == Ty::F64 {
-            self.c.bits(id)
+            self.c.bits(self.wide(v, id))
         } else {
             id
         };
@@ -618,13 +734,13 @@ impl Frame {
             let v = self.taken(p, from);
             let home = self.homes[p.dest];
             if home < 0 {
-                out.push(self.as_of(v, p.dest));
+                out.push(self.for_phi(v, p.dest));
             } else if self.fixed[v] || self.homes[v] != home {
-                put.push((home, self.as_of(v, p.dest)));
+                put.push((home, self.for_phi(v, p.dest)));
             }
         }
         for (home, id) in put {
-            self.c.store(self.stack, self.shift + 8 * home, id);
+            self.write_home(home, id);
         }
         return out;
     }
@@ -718,7 +834,11 @@ impl Frame {
             },
             Op::Cmp { op, ty, lhs, rhs } => {
                 if ty == Ty::F64 {
-                    let id = self.c.floats(relation(op), self.float(lhs), self.float(rhs));
+                    let id = if self.is_single(lhs) && self.is_single(rhs) {
+                        self.c.floats(relation(op), self.single(lhs), self.single(rhs))
+                    } else {
+                        self.c.floats(relation(op), self.float(lhs), self.float(rhs))
+                    };
                     self.flag(x.dest, id);
                 } else {
                     self.flag(x.dest, self.c.op(comparison(op), self.word(lhs), self.word(rhs)));
@@ -737,7 +857,12 @@ impl Frame {
                         }
                         return false;
                     }
-                    self.set(x.dest, self.c.push(Node::Unary(Unary::FloatNeg, self.get(src))));
+                    if self.singles[x.dest] {
+                        let low = self.single(src);
+                        self.hold_as(x.dest, self.c.push(Node::Unary(Unary::FloatNeg, low)));
+                    } else {
+                        self.set(x.dest, self.c.push(Node::Unary(Unary::FloatNeg, self.get(src))));
+                    }
                     return true;
                 }
                 if let Option::Some(n) = self.number(src) {
@@ -776,8 +901,14 @@ impl Frame {
                     if let Option::Some(k) = self.number(from) {
                         self.fix(x.dest, k);
                     } else {
-                        self.set(x.dest, self.as_of(from, x.dest));
+                        self.hold_as(x.dest, self.for_phi(from, x.dest));
                     }
+                    return true;
+                }
+                if self.singles[x.dest] {
+                    let one = self.half(self.single(yes));
+                    let other = self.half(self.single(no));
+                    self.hold_as(x.dest, self.half(self.c.pick(self.cond(cond), one, other)));
                     return true;
                 }
                 let id = self.c.pick(self.cond(cond), self.word(yes), self.word(no));
@@ -815,6 +946,7 @@ impl Frame {
                     let low = self.c.op(Binary::Mul, a, b);
                     self.flag(x.dest, self.fits(a, b, low));
                 } else if id == SQRT {
+                    self.sums.insert(x.dest, x.op);
                     self.set(x.dest, self.c.push(Node::Unary(Unary::Sqrt, self.float(args[0]))));
                 } else {
                     return false;
@@ -834,17 +966,59 @@ impl Frame {
     }
 
     fn of_floats(int dest, BinOp op, int lhs, int rhs) -> bool {
-        let by = match op {
-            BinOp::Add => FloatOp::Add,
-            BinOp::Sub => FloatOp::Sub,
-            BinOp::Mul => FloatOp::Mul,
-            BinOp::Div => FloatOp::Div,
-            default => {
+        let by = match float_op(op) {
+            Option::Some(by) => by,
+            Option::None => {
                 return false;
             },
         };
+        self.sums.insert(dest, Op::Bin { op: op, ty: Ty::F64, lhs: lhs, rhs: rhs });
         self.set(dest, self.c.push(Node::Float(by, self.float(lhs), self.float(rhs))));
         return true;
+    }
+
+    /// Value `v` rounded to a float of 32 bits. An operation on two of those is one of 32
+    /// bits: rounded once more, that of 64 bits is the same.
+    fn rounded(int v) -> int {
+        if self.fixed[v] || self.singles[v] {
+            return self.single(v);
+        }
+        match self.sums.get(v) {
+            Option::Some(
+                Op::Bin {
+                    op,
+                    ty: _,
+                    lhs,
+                    rhs,
+                },
+            ) => {
+                if self.is_at_hand(lhs) && self.is_at_hand(rhs) {
+                    if let Option::Some(by) = float_op(op) {
+                        return self.c.push(Node::Float(by, self.single(lhs), self.single(rhs)));
+                    }
+                }
+            },
+            Option::Some(
+                Op::HostInvoke {
+                    hi: _,
+                    id: _,
+                    layout: _,
+                    args,
+                },
+            ) => {
+                if self.is_at_hand(args[0]) {
+                    return self.c.push(Node::Unary(Unary::Sqrt, self.single(args[0])));
+                }
+            },
+            default => {},
+        }
+        return self.single(v);
+    }
+
+    /// Whether value `v` is a float of 32 bits whose place in memory, where it has one, is no
+    /// other value's yet.
+    fn is_at_hand(int v) -> bool {
+        return self.is_single(v) && (self.fixed[v] || self.near(v));
     }
 
     fn cast(int dest, CastKind kind, int src) {
@@ -862,8 +1036,7 @@ impl Frame {
                     ),
             ),
             CastKind::RoundF32 => {
-                let low = self.c.push(Node::Convert(Conversion::Demote, self.float(src)));
-                self.set(dest, self.c.push(Node::Convert(Conversion::Promote, low)));
+                self.hold_as(dest, self.rounded(src));
             },
             CastKind::Word => {
                 if let Option::Some(n) = self.number(src) {
@@ -890,6 +1063,16 @@ fn in_view(Op op) -> int {
             -1
         },
         default => -1,
+    };
+}
+
+fn float_op(BinOp op) -> Option<FloatOp> {
+    return match op {
+        BinOp::Add => Option::Some(FloatOp::Add),
+        BinOp::Sub => Option::Some(FloatOp::Sub),
+        BinOp::Mul => Option::Some(FloatOp::Mul),
+        BinOp::Div => Option::Some(FloatOp::Div),
+        default => Option::None,
     };
 }
 

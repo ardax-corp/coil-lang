@@ -2,6 +2,8 @@
 // together at its end. The code made here leaves them to their counts, as a program
 // may; the runtime opens and closes the region all the same.
 use compiler::grants::Permits;
+use compiler::memory::Strategy;
+use compiler::memory::TYPES;
 use compiler::strategy::is_own;
 use compiler::strategy::named;
 use compiler::strategy::unknown;
@@ -14,8 +16,12 @@ use syntax::diagnostic::Diagnostic;
 use syntax::walk::Node;
 use syntax::walk::children;
 
-/// Whether it is a region of its own in a counting program.
-fn is_arena(Region r) -> bool {
+/// Whether it is a region of its own in a program of strategy `memory`: where nothing
+/// goes early it is a block.
+fn is_arena(Region r, Strategy memory) -> bool {
+    if memory != Strategy::Counting {
+        return false;
+    }
     for a in r.attrs {
         if a.name.text == "memory" && named(a) == "Arena" {
             return true;
@@ -25,7 +31,9 @@ fn is_arena(Region r) -> bool {
 }
 
 /// What is wrong with region `r`, the statement `s` of the module `path`.
-fn region_mistakes(Region r, Stmt s, string path, Permits may) -> Vec<Diagnostic> {
+fn region_mistakes(Region r, Stmt s, string path, Permits may, Strategy memory) -> Vec<Diagnostic> {
+    let code: int = memory;
+    let program = TYPES[code];
     let out: Vec<Diagnostic> = [];
     for a in r.attrs {
         let name = a.name.text;
@@ -60,7 +68,7 @@ fn region_mistakes(Region r, Stmt s, string path, Permits may) -> Vec<Diagnostic
             out.push(wrong("`#[memory(Strategy)]` names one memory strategy", s));
         } else if !is_own(of) {
             out.push(Diagnostic::error("E0416", unknown(of), s.start, s.end));
-        } else if of == "Arena" {
+        } else if is_arena(r, memory) {
             if let Option::Some(way) = way_out(Node::Block(r.body), false) {
                 out.push(
                     Diagnostic::error(
@@ -71,11 +79,12 @@ fn region_mistakes(Region r, Stmt s, string path, Permits may) -> Vec<Diagnostic
                     ),
                 );
             }
-        } else if of != "Counting" {
+        } else if of != program && of != "Arena" {
             out.push(
                 Diagnostic::error(
                     "E0416",
-                    "`#[memory(" + of + ")]` on a region cannot run in a program of strategy `Counting`: only an `Arena` region runs beside the program's",
+                    "`#[memory(" + of + ")]` on a region cannot run in a program of strategy `" +
+                    program + "`: only an `Arena` region runs beside the program's",
                     s.start,
                     s.end,
                 ),

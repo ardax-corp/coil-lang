@@ -1,0 +1,139 @@
+// A call whose result a function returns as its own, to a function that may call it back,
+// takes the place of its frame: the chains here are deeper than any stack.
+// @skip wasm-codegen recurses deeper than a wasm package's stack
+use tests::assert;
+
+const DEEP: int = 3000000;
+
+#[inline(never)]
+fn even(int n) -> bool {
+    if n == 0 {
+        return true;
+    }
+    return odd(n - 1);
+}
+
+#[inline(never)]
+fn odd(int n) -> bool {
+    if n == 0 {
+        return false;
+    }
+    return even(n - 1);
+}
+
+test("two functions call each other") {
+    assert!(even(DEEP));
+    assert!(!even(DEEP + 1));
+}
+
+/// Takes fewer arguments than registers hold, `many` more.
+#[inline(never)]
+fn few(int n, int a) -> int {
+    if n == 0 {
+        return a;
+    }
+    return many(n - 1, a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+}
+
+#[inline(never)]
+fn many(int n, int a, int b, int c, int d, int e, int f, int g, int h, int i, int j, int k) -> int {
+    if n == 0 {
+        return a + k;
+    }
+    return few(n - 1, a + b + c + d + e + f + g + h + i + j + k - 54);
+}
+
+test("a call with more arguments than the caller has") {
+    assert!(few(2000, 0) == 1000);
+    assert!(few(2001, 0) == 1010);
+}
+
+#[inline(never)]
+fn half(float x, int n, float y) -> float {
+    if n == 0 {
+        return x - y;
+    }
+    return other_half(n - 1, y, x + 0.5);
+}
+
+#[inline(never)]
+fn other_half(int n, float y, float x) -> float {
+    if n == 0 {
+        return x + y;
+    }
+    return half(x, n - 1, y + 0.25);
+}
+
+test("floats change places") {
+    assert!(half(1.0, DEEP, 2.0) == 1.0 + 750000.0 - 2.0 - 375000.0);
+    assert!(half(1.0, 1, 2.0) == 3.5);
+}
+
+#[inline(never)]
+fn find(int n, int at) -> Result<int, string> {
+    if n == 0 {
+        return Result::Ok(at);
+    }
+    return seek(at + 1, n - 1);
+}
+
+#[inline(never)]
+fn seek(int at, int n) -> Result<int, string> {
+    if n == 0 {
+        return Result::Err("ended in seek");
+    }
+    return find(n - 1, at + 1);
+}
+
+test("results of two words") {
+    assert!(find(DEEP, 0) == Result::Ok(DEEP));
+    assert!(find(DEEP + 1, 0) == Result::Err("ended in seek"));
+}
+
+#[inline(never)]
+fn spin(int n, (int, int, int, int) t) -> (int, int, int, int) {
+    if n == 0 {
+        return t;
+    }
+    return turn((t[1], t[2], t[3], t[0]), n - 1);
+}
+
+#[inline(never)]
+fn turn((int, int, int, int) t, int n) -> (int, int, int, int) {
+    if n == 0 {
+        return (t[0] + 10, t[1], t[2], t[3]);
+    }
+    return spin(n - 1, (t[0] + 1, t[1], t[2], t[3]));
+}
+
+test("results of four words") {
+    assert!(spin(4, (1, 2, 3, 4)) == (4, 4, 1, 3));
+    assert!(spin(3, (1, 2, 3, 4)) == (13, 4, 1, 3));
+    let t = spin(DEEP, (1, 2, 3, 4));
+    assert!(t[0] + t[1] + t[2] + t[3] == 10 + DEEP / 2);
+}
+
+class Box {
+    pub n: int,
+}
+
+#[inline(never)]
+fn heaps(int n, Box x, Box y) -> int {
+    if n == 0 {
+        return x.n + y.n;
+    }
+    return of_boxes(y, new Box(x.n + 1), n - 1);
+}
+
+#[inline(never)]
+fn of_boxes(Box y, Box x, int n) -> int {
+    if n == 0 {
+        return x.n - y.n;
+    }
+    return heaps(n - 1, new Box(x.n + 1), y);
+}
+
+test("objects made on the way") {
+    assert!(heaps(20000, new Box(0), new Box(5)) == 20005);
+    assert!(heaps(20001, new Box(0), new Box(5)) == 19996);
+}

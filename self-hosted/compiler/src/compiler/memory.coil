@@ -1,0 +1,82 @@
+// How the memory of a program is managed: by counting, or as its `main` or the
+// command line says (`docs/internals/memory.md`). Which one it is, `compiler::strategy`
+// finds.
+use text::Searchable;
+
+/// By their numbers in an archive.
+enum Strategy {
+    /// Every object is counted.
+    Counting = 0,
+    /// Nothing is, and nothing goes before the end.
+    NoFree = 1,
+    /// Only objects with a `drop` and the runtime's own. The others go with their heap.
+    Arena = 2,
+    /// The same, and a collector finds the others.
+    MarkSweep = 3,
+}
+
+/// The names of the strategies in a program, and on the command line.
+static let TYPES: Vec<string> = ["Counting", "NoFree", "Arena", "MarkSweep"];
+
+static let FLAGS: Vec<string> = ["rc", "none", "arena", "gc"];
+
+class Memory {
+    pub strategy: Strategy,
+    /// The most bytes of a heap, what it holds before the first collection, how it
+    /// grows until the next, and how deep a cycle is looked for. 0 is the runtime's own.
+    pub options: Vec<int>,
+    /// The class of the strategy, `a::b::C`.
+    pub name: string,
+    /// The functions of the runtime that it replaces, and its own.
+    pub hooks: Vec<(string, string)>,
+}
+
+impl Memory {
+    pub static fn counting() -> Memory {
+        return builtin(0);
+    }
+
+    /// The module of the runtime that has the functions for a count and a new object.
+    pub fn module() -> string {
+        return match self.strategy {
+            Strategy::Arena => "mem_arena",
+            Strategy::MarkSweep => "mem_gc",
+            default => "mem_rc",
+        };
+    }
+
+    /// Whether the program has its own hook with this name.
+    pub fn has(string name) -> bool {
+        for (of, _) in self.hooks {
+            if of.ends_with("::" + name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The function of the program that is there for `hook` of the runtime.
+    pub fn replaced(string hook) -> Option<string> {
+        for (of, by) in self.hooks {
+            if of == hook {
+                return Option::Some(by);
+            }
+        }
+        return Option::None;
+    }
+}
+
+/// The strategy of the compiler with this number, as it is where nothing else is said.
+fn builtin(int code) -> Memory {
+    return new Memory(
+        match code {
+            1 => Strategy::NoFree,
+            2 => Strategy::Arena,
+            3 => Strategy::MarkSweep,
+            default => Strategy::Counting,
+        },
+        [0, 0, 0, 0],
+        "mem::" + TYPES[code],
+        [],
+    );
+}

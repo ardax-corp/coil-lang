@@ -1,0 +1,386 @@
+// What another thread may do ahead of time: code that only computes, so that running it
+// early, late or not at all changes nothing but the time it takes.
+use collections::map::HashMap;
+use mir::func::Body;
+use mir::func::Func;
+use mir::func::Section;
+use mir::host::host_id;
+use mir::inst::AllocKind;
+use mir::inst::CastKind;
+use mir::inst::Op;
+use mir::inst::Ty;
+use opt::effects::World;
+use opt::effects::only_releases;
+use opt::inline::cost_of;
+use opt::shape::Shape;
+use opt::shape::filled;
+use text::Searchable;
+
+/// The names of the functions this makes begin with it. Backtraces know it.
+const MADE: string = "__coil_par_";
+
+/// What a function costs that calls itself, which depends on what it gets.
+const AGAIN: int = 2000;
+
+/// How often a loop goes around, where nothing says it.
+const TURNS: int = 16;
+
+const MOST: int = 1000000000000;
+
+/// Functions of the runtime that only change the array they get first.
+static let FILLS: Vec<string> = ["vec_reserve", "vec_extend_range", "vec_fill"];
+
+/// And those that only make one.
+static let MAKERS: Vec<string> = ["vec_with_capacity", "vec_capacity"];
+
+/// What is known of the functions of a program, by their labels.
+class Jobs {
+    pub world: World,
+    /// Those that only compute.
+    fine: HashMap<int, bool>,
+    costs: HashMap<int, int>,
+    some: Vec<Body>,
+    at: HashMap<int, int>,
+    fills: HashMap<int, bool>,
+    makers: HashMap<int, bool>,
+}
+
+impl Jobs {
+    pub static fn of(Section s, World world) -> Jobs {
+        let j = new Jobs(
+            world,
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        for name in FILLS {
+            j.fills.insert(host_id(name), true);
+        }
+        for name in MAKERS {
+            j.makers.insert(host_id(name), true);
+        }
+        if !world.quiet {
+            // Letting go of an object may run anything.
+            return j;
+        }
+        let some: Vec<Body> = [];
+        for b in s.bodies {
+            if let Option::Some(label) = b.entry {
+                if j.alone(b.func) {
+                    j.fine.insert(label, true);
+                    some.push(b);
+                }
+            }
+        }
+        let again = true;
+        while again {
+            again = false;
+            for b in some {
+                let label = b.entry.unwrap_or(-1);
+                if j.fine.contains(label) && !j.calls_fine(b.func) {
+                    j.fine.remove(label);
+                    again = true;
+                }
+            }
+        }
+        for k in 0..some.len() {
+            j.at.insert(some[k].entry.unwrap_or(-1), k);
+        }
+        j.some = some;
+        return j;
+    }
+
+    pub fn is_fine(int label) -> bool {
+        return self.fine.contains(label);
+    }
+
+    /// About how many instructions a call of it runs.
+    pub fn cost(int label) -> int {
+        if let Option::Some(n) = self.costs.get(label) {
+            return n;
+        }
+        // What it is while it is not known: a call of itself.
+        self.costs.insert(label, AGAIN);
+        if let Option::Some(k) = self.at.get(label) {
+            let f = self.some[k].func;
+            self.costs.insert(label, self.sum(f, Shape::of(f), all_of(f), 0));
+        }
+        return self.costs.get(label).unwrap_or(AGAIN);
+    }
+
+    /// The same of the `blocks` of `f`, which are `outer` loops deep.
+    pub fn sum(Func f, Shape shape, Vec<int> blocks, int outer) -> int {
+        let out = 0;
+        for b in blocks {
+            let n = cost_of(f.blocks[b]);
+            for i in f.blocks[b].insts {
+                if let Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } = i.op {
+                    n += self.cost(target);
+                }
+            }
+            for _ in outer..shape.depth[b] {
+                n = less(n * TURNS, MOST);
+            }
+            out = less(out + n, MOST);
+        }
+        return out;
+    }
+
+    /// Whether `f` only computes, but for what it calls. What this makes does, with jobs.
+    fn alone(Func f) -> bool {
+        if f.refusal.is_some() || f.home_base.is_some() || f.tail_targets.len() > 0 {
+            return false;
+        }
+        if let Option::Some(pad) = f.cleanup {
+            if !only_releases(pad) {
+                return false;
+            }
+        }
+        return f.name.starts_with(MADE) || self.only_computes(f, all_of(f), true);
+    }
+
+    fn calls_fine(Func f) -> bool {
+        for b in f.blocks {
+            for i in b.insts {
+                if let Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } = i.op {
+                    if !self.fine.contains(target) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Whether these blocks of `f` only compute: they change no object but those they
+    /// made. With `calls`, whatever they call.
+    pub fn only_computes(Func f, Vec<int> blocks, bool calls) -> bool {
+        let own = own_objects(f, blocks);
+        for b in blocks {
+            for i in f.blocks[b].insts {
+                if !self.computes(f, i.dest, i.op, own, calls) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    fn computes(Func f, int dest, Op op, Vec<int> own, bool calls) -> bool {
+        return match op {
+            Op::Const { value: _ } => true,
+            Op::Bin {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } => true,
+            Op::Cmp {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } => true,
+            Op::Unary { op: _, src: _ } => true,
+            Op::Cast { kind: _, to: _, src: _ } => true,
+            Op::Phi { ty: _, args: _ } => true,
+            Op::Select {
+                ty: _,
+                cond: _,
+                yes: _,
+                no: _,
+            } => true,
+            Op::Call {
+                hi: _,
+                more: _,
+                target,
+                args: _,
+            } => calls || self.fine.contains(target),
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args,
+            } => if self.fills.contains(id) {
+                own[args[0]] != 0
+            } else {
+                self.makers.contains(id) || self.world.changed_by(op) == 0
+            },
+            Op::Index { array: _, index: _, unchecked: _ } => true,
+            Op::LaneIndex {
+                hi: _,
+                more: _,
+                array: _,
+                index: _,
+                shape: _,
+            } => true,
+            Op::ArrayLen { array: _ } => true,
+            Op::ProductLoad { object: _, slot: _ } => true,
+            Op::MatchPayload { scrutinee: _, index: _ } => true,
+            Op::String { index: _ } => true,
+            Op::StrEq {
+                lhs: _,
+                rhs: _,
+                ne: _,
+                strings: _,
+            } => true,
+            Op::StoreIndex {
+                array,
+                index: _,
+                value: _,
+                unchecked: _,
+                scalar: _,
+                owned: _,
+            } => own[array] != 0,
+            Op::ArrayPush { array, value: _, owned: _ } => own[array] != 0,
+            Op::LaneStore {
+                array,
+                index: _,
+                lo: _,
+                hi: _,
+                more: _,
+                shape: _,
+            } => own[array] != 0,
+            Op::LanePush {
+                array,
+                lo: _,
+                hi: _,
+                more: _,
+                shape: _,
+            } => own[array] != 0,
+            Op::HeapFieldStore {
+                object,
+                value: _,
+                index: _,
+                scalar: _,
+                owned: _,
+            } => own[object] != 0,
+            Op::Cow { src, unique, field } => own[src] != 0 || !unique && field.is_none(),
+            Op::CowIndex { array, index: _ } => own[array] != 0,
+            Op::Alloc { kind, elems: _, kinds: _ } => is_plain(kind),
+            Op::AllocAt {
+                slot: _,
+                owned: _,
+                kind,
+                elems: _,
+                kinds: _,
+            } => is_plain(kind),
+            Op::RcInc { src: _, guard: _ } => true,
+            Op::RcDec { src: _, guard: _ } => true,
+            Op::RcReuse { src: _, moved: _ } => true,
+            Op::FreeEarly { value: _, deep: _ } => true,
+            Op::GcBarrier { object: _ } => true,
+            Op::ClearWord { value: _ } => true,
+            Op::KeepAlive { value: _ } => true,
+            Op::HomeStore { home: _, value: _ } => true,
+            // Each thread has words of its own for these, copied when its job starts.
+            Op::LoadStatic { slot: _ } => is_number(f.ty(dest)),
+            Op::Panic { msg: _, explicit: _ } => true,
+            default => false,
+        };
+    }
+}
+
+fn is_number(Ty t) -> bool {
+    return t == Ty::I64 || t == Ty::F64 || t == Ty::Bool;
+}
+
+fn is_plain(AllocKind kind) -> bool {
+    return match kind {
+        AllocKind::Coro(_) => false,
+        AllocKind::DropEnum(_, _) => false,
+        default => true,
+    };
+}
+
+fn less(int a, int b) -> int {
+    return if a < b {
+        a
+    } else {
+        b
+    };
+}
+
+fn all_of(Func f) -> Vec<int> {
+    let out: Vec<int> = [];
+    for b in f.blocks {
+        out.push(b.id);
+    }
+    return out;
+}
+
+/// 1 for each value that is an object made in these blocks of `f`, whichever way control
+/// came.
+fn own_objects(Func f, Vec<int> blocks) -> Vec<int> {
+    let own = filled(f.types.len(), 0);
+    for b in blocks {
+        for i in f.blocks[b].insts {
+            own[i.dest] = match i.op {
+                Op::Alloc { kind: _, elems: _, kinds: _ } => 1,
+                Op::AllocAt {
+                    slot: _,
+                    owned: _,
+                    kind: _,
+                    elems: _,
+                    kinds: _,
+                } => 1,
+                Op::Phi { ty, args: _ } => if ty == Ty::HeapRef {
+                    1
+                } else {
+                    0
+                },
+                Op::Cow { src: _, unique: _, field: _ } => 1,
+                Op::Cast { kind, to: _, src: _ } => if kind == CastKind::Word {
+                    1
+                } else {
+                    0
+                },
+                default => 0,
+            };
+        }
+    }
+    let again = true;
+    while again {
+        again = false;
+        for b in blocks {
+            for i in f.blocks[b].insts {
+                if own[i.dest] == 0 {
+                    continue;
+                }
+                let still = true;
+                match i.op {
+                    Op::Phi { ty: _, args } => {
+                        for a in args {
+                            still = still && own[a.value] != 0;
+                        }
+                    },
+                    Op::Cow { src, unique: _, field: _ } => {
+                        still = own[src] != 0;
+                    },
+                    Op::Cast { kind: _, to: _, src } => {
+                        still = own[src] != 0;
+                    },
+                    default => {},
+                }
+                if !still {
+                    own[i.dest] = 0;
+                    again = true;
+                }
+            }
+        }
+    }
+    return own;
+}
