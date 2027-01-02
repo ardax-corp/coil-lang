@@ -1,0 +1,26 @@
+// A constant of the module is no local: a closure reads it without `use`, and it may
+// stand below what reads it (#3933).
+use tests::assert;
+
+fn first() -> string {
+    return LATE;
+}
+
+const EARLY: string = "x";
+
+test("a constant in a closure without `use`") {
+    let f = fn () => [EARLY, LATE];
+    assert!(f()[0] == "x");
+    assert!(f()[1] == "late 3");
+}
+
+test("a constant below the function that reads it") {
+    assert!(first() == "late 3");
+    assert!(DOUBLE == 6);
+}
+
+const DOUBLE: int = THREE * 2;
+
+const LATE: string = "late " + THREE.show();
+
+const THREE: int = 3;

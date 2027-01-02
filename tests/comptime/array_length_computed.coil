@@ -1,0 +1,66 @@
+// The length of an array may be a constant that only running code says (#3905).
+use tests::assert;
+
+enum Side {
+    Of(int),
+    None,
+}
+
+fn six() -> int {
+    let n = 0;
+    for i in 0..4 {
+        n += i;
+    }
+    return n;
+}
+
+fn side(Side s) -> int {
+    return match s {
+        Side::Of(n) => n,
+        Side::None => 0,
+    };
+}
+
+const CALLED = six();
+
+const CHOSEN = if CALLED > 5 {
+    CALLED * 2
+} else {
+    3
+};
+
+const MATCHED: int = side(Side::Of(3)) + 1;
+
+const PLAIN = if true {
+    2
+} else {
+    3
+};
+
+class Grid {
+    pub cells: [int; MATCHED],
+}
+
+fn sum([int; CHOSEN] v) -> int {
+    let t = 0;
+    for x in v {
+        t += x;
+    }
+    return t;
+}
+
+test("a length that a call gives") {
+    let a: [int; CALLED] = [1, 2, 3, 4, 5, 6];
+    assert!(a.len() == 6);
+    assert!(a[CALLED - 1] == 6);
+}
+
+test("a length that an `if` gives") {
+    let a: [int; PLAIN] = [1, 2];
+    assert!(a.len() == 2);
+    assert!(sum([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]) == 12);
+}
+
+test("a length in the type of a field") {
+    assert!(new Grid([1, 2, 3, 4]).cells[3] == 4);
+}

@@ -205,6 +205,21 @@ class Modules {
     /// What the program may do when it runs.
     pub may: Permits,
     pub packages: Packages,
+    /// What the constants are that only the program's code says and that an array has as
+    /// its length, by `Length::key`. Of those that are none, nothing.
+    pub lengths: HashMap<string, Option<int>>,
+}
+
+/// A constant that is the length of an array.
+class Length {
+    pub module: int,
+    pub name: string,
+}
+
+impl Length {
+    pub fn key() -> string {
+        return self.module.show() + " " + self.name;
+    }
 }
 
 /// How far `find_cycles` is with a module.

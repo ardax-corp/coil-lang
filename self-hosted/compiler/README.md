@@ -70,8 +70,8 @@ Functions, enums and constants may stand in other modules. A `const`, or a
 `static let` that nothing writes, is its value where it is used where that value can be told. One that must be
 computed is made at its first use, as is a `static let` that changes. `test` blocks
 are functions, `assert!` is what the macro of `tests` expands to, and `raise e`
-is `return Err(e)`. A constant may stand below its first use, which the Rust
-compiler refuses.
+is `return Err(e)`. A constant of a module is one everywhere in it: it may stand below its first use, and a
+closure reads it without `use`, which the Rust compiler refuses (#3933). A `const` in a function is a local.
 
 `compiler::builtin` holds the functions of `string`, `string::formatting`, `io`,
 `io::fs`, `io::tty`, `io::net::tcp`, `io::net::udp`, `clock`, `entropy`, `env`, `gc` and what the
@@ -295,7 +295,8 @@ that leaves arguments out is a function of those (`mono.partial`), and one with 
 takes calls the result. `int -> int -> int` is one type for a function of two and for one that
 gives a function: the runtime sees which it has. A function with `... xs` of any types is
 copied for each list of types that calls give it (`f__va0`, `compiler::packs`), 64 at most, until a round of the checker wants no
-new one.
+new one. In a call from a generic function the list may have that one's type parameters: the copy is generic in those, with
+their bounds.
 What the same call also writes to is no part of what a lambda holds (#3816, #3818) or a method gave (#3817),
 and the pin ends with the call (#3819).
 
@@ -335,6 +336,26 @@ lines are counted (`--coverage`) no call is computed.
 A construct the checker does not know refuses its function (`Checker.refuse`),
 and errors found in a refused function are dropped: they may come from what it
 did not understand.
+
+The length of an array is a number, a constant, or an operator over those. A constant that only running code says
+(`const N = k();`) is compiled and computed first, with what it needs, and the types are checked again
+(`compiler::lengths`).
+
+## What it refuses on purpose
+
+The Rust compiler takes these, and no program of the libraries or the examples has one. Here they are
+errors of the language (#3905).
+
+| What | Error | Why |
+|------|-------|-----|
+| A type parameter that grows with each recursive call, in a `shared class` or a class with `drop` | E0804 | The function would be made for types without end. Made once for all of them, it would copy a shared object or run `drop` at other times |
+| A recursive function over an enum whose payload has a larger type of the same enum | E0804 | The same |
+| `T::f()`, a trait's function without a value, at a type that grows | E0804 | Nothing that is there when the program runs says which `f` it is |
+| One local that is assigned two generic functions and called with two types | E0102 | A local has one function of one type. `let f = id;` alone is another name of `id`, with any types |
+| `Vec::from` in a local, called with arrays of two lengths | E0102 | The same: the length is part of the type |
+| `never` as the type of a field, a payload or a constant | E0119 | There is no value to put there |
+| A static field whose type has the type parameter of its class | E0119 | There is one value for every `T` |
+| `impl Vec<T> { … }`, `impl int { … }` and others of a built-in type, without a trait | E0119 | A program adds methods to those through a trait of its own (#3876) |
 
 ## Working on it
 

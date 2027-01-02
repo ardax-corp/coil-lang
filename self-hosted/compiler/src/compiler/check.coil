@@ -35,6 +35,8 @@ use compiler::packs::Copy;
 use compiler::packs::MOST_COPIES;
 use compiler::packs::MOST_ROUNDS;
 use compiler::packs::add_copy;
+use compiler::load::Length;
+use compiler::packs::general;
 use compiler::packs::in_copy;
 use compiler::packs::takes_any;
 use compiler::constant::value;
@@ -560,6 +562,8 @@ const VALUE: int = -2;
 class Checked {
     /// The copies of functions with a `... xs` that calls want and are not there.
     pub wanted: Vec<Copy>,
+    /// The constants that are lengths of arrays and that only the program's code says.
+    pub unmeasured: Vec<Length>,
     pub functions: Vec<Signature>,
     /// The locals of each function, in the order they are declared.
     pub locals: Vec<Vec<Local>>,
@@ -843,6 +847,9 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
         Names::empty(),
         0,
         Option::None,
+        Vec::new(),
+        program.lengths,
+        Vec::new(),
         HashMap::new(),
         Option::None,
         ends,
@@ -1297,6 +1304,7 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
     }
     return new Checked(
         c.wanted,
+        c.unmeasured,
         c.functions,
         locals,
         refusals,
@@ -2276,6 +2284,12 @@ class Checker {
     pub language: int,
     /// The type whose function of a trait the next call is.
     pub own_type: Option<Ty>,
+    /// The last type parameters of the copy of a function that is called next.
+    pub own_last: Vec<Ty>,
+    /// What is known of the constants that only the program's code says, and those an
+    /// array has as its length of which nothing is.
+    pub lengths: HashMap<string, Option<int>>,
+    pub unmeasured: Vec<Length>,
     /// The case that locals are known to be of, in the arm for it.
     pub narrow: HashMap<int, int>,
     /// The names the function assigns to, once something asked.
@@ -4557,6 +4571,8 @@ impl Checker {
                             name + "` instead",
                         ),
                     );
+                } else if x.of.is_none() && !self.native {
+                    self.no_owner(x, path, item);
                 }
             }
             if self.module == 0 {
@@ -5938,6 +5954,64 @@ impl Checker {
         }
     }
 
+    /// Reports the `impl` of methods `x`, whose `path` names no class and no enum that
+    /// it gives them to.
+    fn no_owner(Impl x, Path path, Item item) {
+        let name = path.text();
+        let want = -1;
+        let is_built = false;
+        if let Option::Some(i) = self.class_at(path, path.segments.len()) {
+            if self.classes[i].refusal.is_some() {
+                return;
+            }
+            is_built = self.classes[i].native;
+            want = self.classes[i].params.len();
+        } else if let Option::Some(i) = self.enum_at(path, path.segments.len()) {
+            if self.enums[i].refusal.is_some() {
+                return;
+            }
+            want = self.enums[i].params.len();
+        } else if self.names.others.contains(path.segments[0].text) {
+            // The `use` of it is wrong.
+            return;
+        } else {
+            is_built = name == "string" ||
+                       name == "Vec" ||
+                       name == "Range" ||
+                       name == "RangeInclusive" ||
+                       scalar(name).is_some();
+            if !is_built && self.wrong_type(name, Vec::new(), x.target) {
+                return;
+            }
+        }
+        if is_built {
+            self.report(
+                "E0119",
+                "Cannot add inherent methods to the built-in type `" + name + "`",
+                item.start,
+                item.end,
+                Option::Some("declare a trait and implement it for `" + name + "` instead"),
+            );
+        } else if want < 0 {
+            self.report(
+                "E0119",
+                "Cannot add inherent methods to `" + name + "`: it is no class and no enum",
+                item.start,
+                item.end,
+                Option::Some("name the class or the enum, or declare a trait and implement it"),
+            );
+        } else {
+            self.report(
+                "E0119",
+                "`" + name + "` has " + number_of(want, "type parameter") +
+                ", and this `impl` names " + x.type_params.len().show(),
+                item.start,
+                item.end,
+                Option::Some("an `impl` names every type parameter: `impl Pair<A, B>`"),
+            );
+        }
+    }
+
     /// The type of `impl Name<params>`, unknown for one whose methods the
     /// compiler leaves out.
     fn target_of(Path path, Vec<string> params) -> Ty {
@@ -7053,6 +7127,15 @@ impl Checker {
         for b in own.unwrap_or(Vec::new()) {
             bounds.push(b);
         }
+        if let Option::Some(c) = self.copy_of(f) {
+            for b in c.bounds {
+                let more: Vec<Ty> = [];
+                for t in b.more {
+                    more.push(c.placed(t, sig.type_params.len() - c.params));
+                }
+                bounds.push(new Bound(sig.type_params.len() - c.params + b.param, b.of, more));
+            }
+        }
         self.functions[at].bounds = bounds;
         self.enter_params(self.functions[at].type_params);
         self.enter_types(at);
@@ -7083,7 +7166,7 @@ impl Checker {
             };
             if p.rest && ty.is_none() {
                 if let Option::Some(c) = self.copy_of(f) {
-                    params.push(c.takes);
+                    params.push(c.placed(c.takes, sig.type_params.len() - c.params));
                     continue;
                 }
                 if self.any_at.contains(at) {
@@ -7694,14 +7777,7 @@ impl Checker {
                         default => Option::None,
                     };
                 }
-                let c = self.constants[self.names.constants.get(name)?];
-                match c.decl.kind {
-                    BindingKind::StaticLet => Option::None,
-                    default => match c.value {
-                        Option::Some(Known::Int(n)) => Option::Some(n),
-                        default => self.length(c.decl.init, depth + 1),
-                    },
-                }
+                self.length_of(self.names.constants.get(name)?, depth)
             },
             ExprKind::Binary(op, l, r) => {
                 let a = self.length(l, depth + 1)?;
@@ -7746,6 +7822,38 @@ impl Checker {
             },
             default => Option::None,
         };
+    }
+
+    /// The number that constant `i` is, if it is known before the program's code runs.
+    fn length_of(int i, int depth) -> Option<int> {
+        let c = self.constants[i];
+        if let BindingKind::StaticLet = c.decl.kind {
+            return Option::None;
+        }
+        if let Option::Some(Known::Int(n)) = c.value {
+            return Option::Some(n);
+        }
+        let of = new Length(c.module, c.name);
+        if let Option::Some(known) = self.lengths.get(of.key()) {
+            return known;
+        }
+        // Its names are those of its module.
+        let module = self.module;
+        let scope = self.scope;
+        self.scope = Vec::new();
+        self.enter(c.module);
+        let n = self.length(c.decl.init, depth + 1);
+        self.enter(module);
+        self.scope = scope;
+        if n.is_none() {
+            for x in self.unmeasured {
+                if x.key() == of.key() {
+                    return n;
+                }
+            }
+            self.unmeasured.push(of);
+        }
+        return n;
     }
 
     /// Reports `e`, which is no length of an array: it is `n`, or nobody knows.
@@ -15813,6 +15921,10 @@ impl Checker {
                 self.types.unify(given[0], own);
                 self.own_type = Option::None;
             }
+            for i in 0..self.own_last.len() {
+                self.types.unify(given[given.len() - self.own_last.len() + i], self.own_last[i]);
+            }
+            self.own_last = Vec::new();
             takes = Vec::new();
             for p in sig.params {
                 takes.push(self.put(p, given));
@@ -16009,7 +16121,8 @@ impl Checker {
         } else {
             Ty::Tuple(items)
         };
-        if is_open(takes) || is_generic(takes) {
+        let (general_takes, bounds, last) = general(takes, self.functions[self.at].bounds);
+        if is_open(takes) || has_assoc(takes) || !self.are_types(last) {
             return self.report(
                 "E0119",
                 "cannot tell the types of the arguments `" + name +
@@ -16032,13 +16145,14 @@ impl Checker {
             for c in list {
                 if c.module != sig.module ||
                    c.start != start ||
-                   c.takes != takes ||
+                   !c.is_for(general_takes, bounds) ||
                    !c.name.contains(mark) {
                     continue;
                 }
                 for f in 0..self.functions.len() {
                     if self.functions[f].module == c.module &&
                        self.functions[f].decl.name.text == c.name {
+                        self.own_last = last;
                         return self.call_with(e, name, f, of, own, Vec::new());
                     }
                 }
@@ -16069,8 +16183,30 @@ impl Checker {
         }
         self
             .wanted
-            .push(new Copy(sig.module, start, sig.decl.name.text + mark + count.show(), takes));
+            .push(
+                new Copy(
+                    sig.module,
+                    start,
+                    sig.decl.name.text + mark + count.show(),
+                    general_takes,
+                    last.len(),
+                    bounds,
+                ),
+            );
         return self.refuse("a call of a copy that is not there");
+    }
+
+    /// Whether each of the type parameters `all` stands for a type, not for one that takes
+    /// others, and is one of the function that is checked.
+    fn are_types(Vec<Ty> all) -> bool {
+        for t in all {
+            if let Ty::Param(i, name) = t {
+                if i >= RIGID || self.arities.contains(name) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /// Reports the argument `a`, a `...` of a type without a known number of values.

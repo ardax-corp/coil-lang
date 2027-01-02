@@ -30,6 +30,7 @@ use compiler::hir::literal;
 use compiler::mono::Instances;
 use compiler::mono::instances;
 use compiler::load::Module;
+use compiler::load::Length;
 use compiler::load::Modules;
 use compiler::load::imported_first;
 use compiler::load::read;
@@ -59,6 +60,7 @@ use compiler::fold::fold;
 use compiler::outside::for_module;
 use compiler::escape::escape_mistakes;
 use compiler::later::Later;
+use compiler::lengths::computed;
 use compiler::later::lost_to_c;
 use compiler::lower::Tables;
 use compiler::externs::Externs;
@@ -170,8 +172,12 @@ fn expanded(string source, string -> Option<string> find, Target target) -> (Mod
 /// The same for a program that may be one that runs the macros of another. `macros`
 /// is what they know.
 fn compile_in(string source, string -> Option<string> find, Macros macros) -> Program {
+    return compile_examined(examine(source, find, macros, false), macros);
+}
+
+/// Compiles what was read and checked.
+fn compile_examined(Examined examined, Macros macros) -> Program {
     let grants = macros.target.grants;
-    let examined = examine(source, find, macros, false);
     let program = examined.modules;
     let found = examined.found;
     let checked = match examined.checked {
@@ -571,6 +577,7 @@ fn examine(string source, string -> Option<string> find, Macros macros, bool any
             macros.target.may
         },
         macros.target.packages,
+        HashMap::new(),
     );
     let found = mistakes(program.modules);
     let broken = any_error(found);
@@ -579,12 +586,38 @@ fn examine(string source, string -> Option<string> find, Macros macros, bool any
     }
     let options = choose(program.modules, program.may);
     program.next_id = inherit(program.modules, program.next_id);
-    let inherited = mistakes(program.modules);
-    let checked = check(program);
+    let examined = examine_modules(program, options, macros);
     if broken {
-        return new Examined(program, options, found, Option::Some(checked));
+        examined.found = found;
     }
-    found = inherited;
+    return examined;
+}
+
+/// What the constant `x` of `program` is, if it may be a length.
+fn length_in(Modules program, Length x, Vec<int> options, Macros macros) -> Option<int> {
+    let build = fn (Modules m) use (options, macros) => compile_examined(
+        examine_modules(m, options, macros),
+        macros,
+    );
+    return computed(program, x, macros.target, build);
+}
+
+/// Checks modules that are read and whole.
+fn examine_modules(Modules program, Vec<int> options, Macros macros) -> Examined {
+    let found = mistakes(program.modules);
+    // To check is to add to it.
+    let before = program;
+    let checked = check(program);
+    // Another one may need such a length for its own.
+    while checked.unmeasured.len() > 0 {
+        for x in checked.unmeasured {
+            before.lengths.insert(x.key(), Option::None);
+            let n = length_in(before, x, options, macros);
+            before.lengths.insert(x.key(), n);
+        }
+        program = before;
+        checked = check(program);
+    }
     let m = 0;
     for list in checked.diagnostics {
         for d in list {

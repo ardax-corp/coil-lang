@@ -2,13 +2,21 @@
 // is of a copy of the function, whose `xs` is a tuple of these. What a call passes
 // is known once it is checked, so the program is checked again with the copies
 // that the calls wanted, until none is missing.
+//
+// A call in a generic function may pass what is of its type parameters. The copy is
+// generic then: it has a type parameter for each of those, with the same bounds.
 use compiler::load::Modules;
+use compiler::traits::Bound;
 use compiler::types::Ty;
+use compiler::types::parts;
 use compiler::types::ty_text;
+use compiler::types::with;
 use syntax::ast::Function;
+use syntax::ast::Ident;
 use syntax::ast::Impl;
 use syntax::ast::Item;
 use syntax::ast::ItemKind;
+use syntax::ast::TypeParam;
 use syntax::diagnostic::Diagnostic;
 use syntax::parser::parse_at;
 use text::{Searchable, Text};
@@ -27,6 +35,120 @@ class Copy {
     /// `name__va0`
     pub name: string,
     pub takes: Ty,
+    /// How many type parameters it has for those of who calls it. In `takes` and `bounds`
+    /// they are the first, by their letters.
+    pub params: int,
+    pub bounds: Vec<Bound>,
+}
+
+impl Copy {
+    /// Whether it is for arguments of the types `takes`, of type parameters with `bounds`.
+    pub fn is_for(Ty takes, Vec<Bound> bounds) -> bool {
+        if self.takes != takes || self.bounds.len() != bounds.len() {
+            return false;
+        }
+        for i in 0..bounds.len() {
+            let (a, b) = (self.bounds[i], bounds[i]);
+            if a.param != b.param || a.of != b.of || a.more != b.more {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// What `t` of `takes` or `bounds` is in the copy, which has `own` type parameters
+    /// besides.
+    pub fn placed(Ty t, int own) -> Ty {
+        let to: Vec<Ty> = [];
+        for i in 0..self.params {
+            to.push(Ty::Param(own + i, self.param(i)));
+        }
+        return with(t, to);
+    }
+
+    /// The name of its type parameter `i`, which no other name in the function is.
+    pub fn param(int i) -> string {
+        return letter(i) + copy_mark(self.name);
+    }
+}
+
+/// What a type parameter of a copy is called.
+fn letter(int i) -> string {
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(i % 26, i % 26 + 1).unwrap_or("A") + if i < 26 {
+        ""
+    } else {
+        (i / 26).show()
+    };
+}
+
+/// Of the types `all`, which have type parameters with the bounds `bounds`,
+/// what the copy for them takes: those with its own in place, its bounds, and which of
+/// the caller's each of its own is.
+fn general(Ty all, Vec<Bound> bounds) -> (Ty, Vec<Bound>, Vec<Ty>) {
+    let own: Vec<Ty> = [];
+    add_params(all, own);
+    let n = -1;
+    while n != own.len() {
+        n = own.len();
+        for b in bounds {
+            if place(own, b.param) >= 0 {
+                for t in b.more {
+                    add_params(t, own);
+                }
+            }
+        }
+    }
+    let most = 0;
+    for t in own {
+        if let Ty::Param(i, _) = t {
+            most = if i >= most {
+                i + 1
+            } else {
+                most
+            };
+        }
+    }
+    let to: Vec<Ty> = [];
+    for i in 0..most {
+        let at = place(own, i);
+        to.push(Ty::Param(at, letter(at)));
+    }
+    let kept: Vec<Bound> = [];
+    for b in bounds {
+        let at = place(own, b.param);
+        if at >= 0 {
+            let more: Vec<Ty> = [];
+            for t in b.more {
+                more.push(with(t, to));
+            }
+            kept.push(new Bound(at, b.of, more));
+        }
+    }
+    return (with(all, to), kept, own);
+}
+
+/// Adds the type parameters in `t` that are not in `to`.
+fn add_params(Ty t, Vec<Ty> to) {
+    if let Ty::Param(i, _) = t {
+        if place(to, i) < 0 {
+            to.push(t);
+        }
+    }
+    for x in parts(t) {
+        add_params(x, to);
+    }
+}
+
+/// Where type parameter `i` is in `all`, or -1.
+fn place(Vec<Ty> all, int i) -> int {
+    for k in 0..all.len() {
+        if let Ty::Param(at, _) = all[k] {
+            if at == i {
+                return k;
+            }
+        }
+    }
+    return -1;
 }
 
 /// Whether the last parameter takes any values, each of a type of its own.
@@ -63,8 +185,7 @@ fn add_copy(Modules program, Copy c) -> bool {
 fn copy_in(Item item, Copy c) -> Option<Item> {
     return match item.kind {
         ItemKind::Function(f) => {
-            f.name.text = c.name;
-            item.kind = ItemKind::Function(f);
+            item.kind = ItemKind::Function(as_copy(f, c));
             Option::Some(item)
         },
         ItemKind::Impl(x) => {
@@ -72,8 +193,7 @@ fn copy_in(Item item, Copy c) -> Option<Item> {
             for m in x.members {
                 if m.start == c.start {
                     if let ItemKind::Function(f) = m.kind {
-                        f.name.text = c.name;
-                        m.kind = ItemKind::Function(f);
+                        m.kind = ItemKind::Function(as_copy(f, c));
                         own.push(m);
                     }
                 }
@@ -87,6 +207,15 @@ fn copy_in(Item item, Copy c) -> Option<Item> {
         },
         default => Option::None,
     };
+}
+
+fn as_copy(Function f, Copy c) -> Function {
+    f.name.text = c.name;
+    for i in 0..c.params {
+        let name = new Ident(f.name.start, f.name.end, c.param(i));
+        f.type_params.push(new TypeParam(name, Option::None, Vec::new()));
+    }
+    return f;
 }
 
 /// What is wrong in the copy `f` of a function, which the program knows as `name`:
@@ -120,11 +249,16 @@ fn copy_suffix(Function f) -> string {
     if !takes_any(f) {
         return "";
     }
-    let mark = if f.name.text.contains("__va") {
+    return copy_mark(f.name.text);
+}
+
+/// What the name of a copy has behind that of the function.
+fn copy_mark(string name) -> string {
+    let mark = if name.contains("__va") {
         "__va"
     } else {
         "__vx"
     };
-    let parts = f.name.text.split(mark);
-    return mark + parts[parts.len() - 1];
+    let all = name.split(mark);
+    return mark + all[all.len() - 1];
 }

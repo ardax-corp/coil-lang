@@ -1,0 +1,18 @@
+// @expected E0119
+// There is one `n` for every `T` (#3905).
+use io::sync::print;
+
+fn none<T>() -> Vec<T> {
+    let v: Vec<T> = Vec::new();
+    return v;
+}
+
+class G<T> {
+    pub v: T,
+    static n: Vec<T> = none(),
+}
+
+fn main() {
+    let g = new G(1);
+    let _ = print(g.v.show());
+}

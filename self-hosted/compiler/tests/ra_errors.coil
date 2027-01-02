@@ -230,7 +230,12 @@ test("lengths of arrays that types do not know") {
     );
     assert!(
         errors("fn k() -> int { return 2; } const N = k(); fn main() { let a: [int; N] = [1, 2]; }") ==
-        "E0119 `N` cannot be the length of an array: types do not know its value",
+        "",
+    );
+    assert!(
+        errors(
+            "fn k() -> string { return \"\"; } const N = k(); fn main() { let a: [int; N] = [1, 2]; }",
+        ) == "E0119 `N` cannot be the length of an array: types do not know its value",
     );
     assert!(
         errors("static let N = 2; fn f([int; N] a) { }") ==

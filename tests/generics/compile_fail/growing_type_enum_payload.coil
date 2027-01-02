@@ -1,0 +1,21 @@
+// @expected E0804
+// The payload of `Succ` is a larger type at each level, so no list of types is whole
+// (#3905).
+use io::sync::print;
+
+enum P<T> {
+    Zero(T),
+    Succ(P<(T, T)>),
+}
+
+fn depth<T>(P<T> p) -> int {
+    return match p {
+        P::Zero(_) => 0,
+        P::Succ(q) => 1 + depth(q),
+    };
+}
+
+fn main() {
+    let p: P<int> = P::Succ(P::Zero((1, 2)));
+    let _ = print(depth(p).show());
+}

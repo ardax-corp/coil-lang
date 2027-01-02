@@ -1,0 +1,7 @@
+// @expected E0100
+// A `const` in a function is a local, which a closure names in `use` (#3933).
+fn main() {
+    const a: string = "x";
+    let f = fn () => a;
+    let _ = f();
+}

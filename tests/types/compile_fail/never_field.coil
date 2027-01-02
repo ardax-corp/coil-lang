@@ -1,0 +1,11 @@
+// @expected E0119
+// There is no value to put into such a field (#3905).
+use io::sync::print;
+
+class D {
+    pub n: never,
+}
+
+fn main() {
+    let _ = print("a");
+}

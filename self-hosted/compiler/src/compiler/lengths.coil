@@ -1,0 +1,161 @@
+// The lengths of arrays that the program's own code says: `const N = k();`.
+//
+// Types are checked before constants are computed. So such an `N` is compiled first, with
+// nothing but what its value needs, and the types are checked again with what it is.
+use collections::map::HashMap;
+use compiler::load::Import;
+use compiler::load::Length;
+use compiler::load::Modules;
+use compiler::program::Program;
+use compiler::run::machine_for;
+use compiler::target::Target;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::TypeKind;
+use syntax::diagnostic::Severity;
+use string::to_bytes;
+use syntax::parser::parse_at;
+use text::{Searchable, Text};
+
+/// What the function that asks for the constant is called.
+const ASKS: string = "__coil_length";
+
+/// The value of the constant `of`, if it is a number that code can have while compiling.
+/// `build` compiles a program.
+fn computed(Modules program, Length of, Target target, Modules -> Program build) -> Option<int> {
+    let small = needed(program, of);
+    let asks = parse_at("fn " + ASKS + "() -> int { return " + of.name + "; }", 0, small.next_id);
+    small.next_id = asks.next_id;
+    for item in asks.tree.items {
+        small.modules[of.module].tree.items.push(item);
+    }
+    let made = build(small);
+    for m in made.found {
+        for d in m.diagnostics {
+            if d.severity == Severity::Error {
+                return Option::None;
+            }
+        }
+    }
+    let m = machine_for(made, target);
+    for f in 0..made.functions.len() {
+        if last_of(made.functions[f].name) == ASKS {
+            let words = m.call(f, Vec::new()).ok()?;
+            return Option::Some(words[0]);
+        }
+    }
+    return Option::None;
+}
+
+fn last_of(string path) -> string {
+    let all = path.split("::");
+    return all[all.len() - 1];
+}
+
+/// The program with no more than what the constant `of` may need: what has a name that is
+/// in it, in what has such a name, and so on.
+fn needed(Modules program, Length of) -> Modules {
+    let names: HashMap<string, bool> = HashMap::new();
+    names.insert(of.name, true);
+    let kept: HashMap<int, bool> = HashMap::new();
+    let again = true;
+    while again {
+        again = false;
+        for m in program.modules {
+            if m.native {
+                continue;
+            }
+            for item in m.tree.items {
+                if kept.contains(item.id) {
+                    continue;
+                }
+                let text = m.whole.slice(item.start, item.end).unwrap_or("");
+                let own = words(text);
+                let wanted = match item.kind {
+                    // What it names has to be there then, as `k` of `use a::k as n`.
+                    ItemKind::Use(_) => text.contains("*") || has_any(own, names),
+                    default => is_needed(item, names),
+                };
+                if wanted {
+                    kept.insert(item.id, true);
+                    again = true;
+                    for w in own {
+                        names.insert(w, true);
+                    }
+                }
+            }
+        }
+    }
+    let out = program;
+    for i in 0..out.modules.len() {
+        if out.modules[i].native {
+            continue;
+        }
+        let items: Vec<Item> = [];
+        for item in program.modules[i].tree.items {
+            if kept.contains(item.id) {
+                items.push(item);
+            }
+        }
+        out.modules[i].tree.items = items;
+        let imports: Vec<Import> = [];
+        for x in program.modules[i].imports {
+            for item in items {
+                if x.start >= item.start && x.end <= item.end {
+                    imports.push(x);
+                    break;
+                }
+            }
+        }
+        out.modules[i].imports = imports;
+    }
+    return out;
+}
+
+fn is_needed(Item item, HashMap<string, bool> names) -> bool {
+    return match item.kind {
+        ItemKind::Function(f) => names.contains(f.name.text),
+        ItemKind::Class(c) => names.contains(c.name.text),
+        ItemKind::Enum(e) => names.contains(e.name.text),
+        ItemKind::Trait(t) => names.contains(t.name.text),
+        ItemKind::TypeAlias(a) => names.contains(a.name.text),
+        ItemKind::Binding(b) => names.contains(b.name.text),
+        ItemKind::Impl(x) => match x.target.kind {
+            TypeKind::Named(path, _) => names.contains(path.leaf().text),
+            default => true,
+        },
+        ItemKind::Test(_, _) => false,
+        ItemKind::Stmt(_) => false,
+        default => true,
+    };
+}
+
+fn has_any(Vec<string> words, HashMap<string, bool> names) -> bool {
+    for w in words {
+        if w != "use" && w != "pub" && w != "as" && names.contains(w) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The words of `text`.
+fn words(string text) -> Vec<string> {
+    let out: Vec<string> = [];
+    let from = 0;
+    let bytes = to_bytes(text);
+    for i in 0..bytes.len() + 1 {
+        if i < bytes.len() && is_word(bytes[i] as int) {
+            continue;
+        }
+        if i > from {
+            out.push(text.slice(from, i).unwrap_or(""));
+        }
+        from = i + 1;
+    }
+    return out;
+}
+
+fn is_word(int c) -> bool {
+    return c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95 || c >= 128;
+}

@@ -1,0 +1,11 @@
+// Constants for the lengths of arrays in other modules.
+// `tests/modules/array_length_from_module.coil` reads them.
+const SIDE = 3;
+
+const AREA = SIDE * SIDE;
+
+fn grown(int n) -> int {
+    return n + SIDE;
+}
+
+const GROWN = grown(1);

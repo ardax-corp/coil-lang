@@ -1,0 +1,13 @@
+// @expected E0119
+// An `impl` names each type parameter of its class (#3876).
+class Cell<T> {
+    pub v: T,
+}
+
+impl Cell {
+    pub fn one() -> int {
+        return 1;
+    }
+}
+
+fn main() {}

@@ -1,0 +1,18 @@
+// @expected E0102
+// A local that is assigned again has one function of one type (#3905).
+use io::sync::print;
+
+fn id<T>(T x) -> T {
+    return x;
+}
+
+fn id2<T>(T x) -> T {
+    return x;
+}
+
+fn main() {
+    let f = id;
+    f = id2;
+    let _ = print(f(1).show());
+    let _ = print(f("a"));
+}
