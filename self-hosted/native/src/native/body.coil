@@ -574,12 +574,12 @@ impl Maker {
             }
             if t.at >= 0 {
                 for k in t.slots_of(v) {
-                    self.m.c.store(self.base, t.at + 8 * k, self.m.word(v));
+                    self.m.c.store(self.base, t.at + 8 * k, self.m.made(v));
                 }
             }
             if self.note >= 0 {
                 for k in t.slots_of(v) {
-                    self.m.c.store(self.note, 8 * (k + 1), self.m.word(v));
+                    self.m.c.store(self.note, 8 * (k + 1), self.m.made(v));
                 }
             }
         }

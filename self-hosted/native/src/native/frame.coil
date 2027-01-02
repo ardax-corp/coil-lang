@@ -518,6 +518,15 @@ impl Frame {
         };
     }
 
+    /// Value `v`, which was just made, as a word. Nothing else may want it as one.
+    pub fn made(int v) -> int {
+        return if !self.fixed[v] && self.ids[v] < 0 && self.conds[v] >= 0 {
+            self.c.word(self.conds[v])
+        } else {
+            self.word(v)
+        };
+    }
+
     /// Value `v` as a float.
     pub fn float(int v) -> int {
         let id = self.get(v);
