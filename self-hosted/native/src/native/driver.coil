@@ -2,6 +2,7 @@
 // it from memory, `debug` runs it so under a debugger, `test` runs files of tests so, and
 // `mutate` tests the tests.
 
+use compiler::outside::slashed;
 use io::fs::is_dir;
 use text::{Joined, Searchable, Text};
 
@@ -202,6 +203,7 @@ fn asked(Vec<string> argv) -> Result<Package, string> {
             out.batch = true;
         }
         if string::slice_bytes(a, 0, 1).unwrap_or("") != "-" {
+            a = slashed(a);
             out.paths.push(a);
             if out.file != "" && !test {
                 raise "two files: `" + out.file + "` and `" + a + "`";

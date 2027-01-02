@@ -2,6 +2,7 @@
 // work of a copy of this process, and each test one of a copy of that, so a crash ends one
 // test, and what the runtime's code takes to make or read is spent once.
 use clock::{mono_nanos, wall_nanos};
+use compiler::outside::is_absolute;
 use env::var;
 use io::file::read_bytes;
 use io::file::write_bytes;
@@ -823,7 +824,7 @@ impl Suite {
         if !used {
             for i in 0..l.files.len() {
                 let f = l.files[i];
-                if f == file || f.starts_with("/") || f.starts_with("../") || f.starts_with("<") {
+                if f == file || is_absolute(f) || f.starts_with("../") || f.starts_with("<") {
                     continue;
                 }
                 let known = f.starts_with(".deps/") || f.contains("/.deps/") || !self.is_used(f);
