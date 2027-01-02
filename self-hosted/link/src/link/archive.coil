@@ -103,7 +103,13 @@ impl Archive {
         let section = w.raw(self.section);
         let given: Vec<(Far, Far, Far)> = [];
         for x in self.exports {
-            given.push((w.text(x.symbol), w.text(x.function), w.list(0, 4)));
+            let symbol = w.text(x.symbol);
+            let function = w.text(x.function);
+            let structs = w.list(x.structs.len(), 4);
+            for id in x.structs {
+                w.u32(id);
+            }
+            given.push((symbol, function, structs));
         }
         let exports = w.list(self.exports.len(), 8);
         i = 0;

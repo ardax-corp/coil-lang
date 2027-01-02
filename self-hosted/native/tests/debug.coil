@@ -10,7 +10,7 @@ use armature::ir::Width;
 use compiler::compile::compile_for;
 use compiler::target::this_target;
 use compiler::types::Ty;
-use link::locals::Named;
+use link::locals::{Locals, Named};
 use mir::func::{Bind, Loc};
 use native::code::Code;
 use native::crew::passes;
@@ -19,6 +19,7 @@ use native::machine::Machine;
 use native::marked::marked;
 use native::out::Module;
 use native::places::followed;
+use native::stops::kept;
 use native::trail::Trail;
 use native::trail::fits;
 use armature::dwarf::Line;
@@ -157,7 +158,7 @@ fn pair(Trail t) -> Graph {
 
 test("the code with places is the code without") {
     for name in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
-        let machine = Machine::asked(["--target", name])?;
+        let machine = Machine::asked(["--target", name], "")?;
         for k in 0..2 {
             let t = Trail::new();
             let g = if k == 0 {
@@ -243,7 +244,7 @@ fn has(Vec<byte> bytes, string text) -> bool {
 }
 
 test("an object with names of its own") {
-    let machine = Machine::asked(["--target", "aarch64-unknown-linux-gnu"])?;
+    let machine = Machine::asked(["--target", "aarch64-unknown-linux-gnu"], "")?;
     let name = fn (string symbol) => if symbol == "coil_aot_0" {
         "coil::two"
     } else {
@@ -257,7 +258,7 @@ test("an object with names of its own") {
         assert!(has(bytes, part));
     }
     assert!(!has(bytes, "coil_aot_0"));
-    let windows = Machine::asked(["--target", "x86_64-pc-windows-gnu"])?;
+    let windows = Machine::asked(["--target", "x86_64-pc-windows-gnu"], "")?;
     assert!(Module::debugged(windows, name).is_err());
 }
 
@@ -286,4 +287,13 @@ test("each operation has the place of its statement") {
             assert!(code.term_locs[0].loc.start == 44);
         }
     }
+}
+
+test("the record of a function has hundreds of locals") {
+    let names: Vec<Named> = [];
+    for i in 0..3000 {
+        names.push(local("x", i, 0, 100));
+    }
+    let some = kept(new Locals("main", names, 0, [], [])) ?? panic "none";
+    assert!(some.names.len() >= 1000 && some.names.len() < 3000);
 }

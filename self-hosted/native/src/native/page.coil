@@ -84,9 +84,13 @@ fn host_value(Code c, Width w, int v) -> int {
     };
 }
 
-/// The function for `x`, which runs body `body`: its arguments as words on the stack for
+/// The function for `x`, which runs its body: its arguments as words on the stack for
 /// `coil_rt::wasi_export`.
-fn export_graph(Export x, int body) -> Result<Graph, string> {
+fn export_graph(Export x) -> Result<Graph, string> {
+    if x.structs.len() > 0 {
+        raise "`extern fn " + x.symbol +
+              "` takes or gives a struct, which a module of WebAssembly cannot do yet";
+    }
     let n = x.sig >> 3 & 31;
     let codes: Vec<int> = [];
     let widths: Vec<Width> = [];
@@ -100,7 +104,7 @@ fn export_graph(Export x, int body) -> Result<Graph, string> {
         c.store(words, 8 * i, word_of(c, codes[i], i));
     }
     let ctx = c.push(Node::Address("coil_rt_ctx"));
-    let r = c.call(SHIM + "export", [ctx, c.int(body), c.int(x.sig), words, c.int(n)]);
+    let r = c.call(SHIM + "export", [ctx, c.int(x.body), c.int(x.sig), words, c.int(n)]);
     let gives = host_width(x.sig & 7);
     c.ret(host_value(c, gives, r));
     return c.finish(gives);
@@ -156,7 +160,7 @@ fn put_page(Module m, Linked l, Page page) -> Result<unit, string> {
                       "` has the name of one of the module's own functions: rename it";
             }
         }
-        all.push((l.exports[i].symbol, export_graph(l.exports[i], l.exported[i])?));
+        all.push((l.exports[i].symbol, export_graph(l.exports[i])?));
     }
     for (name, g) in all {
         done(name, m.graph(name, g))?;

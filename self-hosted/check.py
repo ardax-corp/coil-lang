@@ -42,7 +42,7 @@ def packages(coil, roots):
     failed = []
     for part in reversed(PARTS):
         before = time.time()
-        done = subprocess.run([coil, "test", *GRANTS, "--allow-ffi-exec", *roots, "tests"],
+        done = subprocess.run([coil, "test", "-O0", *GRANTS, "--allow-ffi-exec", *roots, "tests"],
                               cwd=HERE / part, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, errors="replace")
         last = [line for line in done.stdout.splitlines() if line.startswith("test result")]
@@ -58,7 +58,7 @@ def corpus(coil, stdlib, paths, wasm):
     lists = [KNOWN, WASM] if wasm else [KNOWN]
     listed, files, failed, summary, trouble = known(lists), set(), set(), None, False
     target = ["--target", "wasm32-wasip1", "--host", NODE] if wasm else []
-    run = subprocess.Popen([coil, "test", "--json", "--allow-read", "--allow-write", "--allow-net", "--allow-env", "--opt", *target,
+    run = subprocess.Popen([coil, "test", "--json", "--allow-read", "--allow-write", "--allow-net", "--allow-env", *target,
                             "--root", stdlib / "src", "--root", "examples/src", *paths],
                            cwd=REPO, stdout=subprocess.PIPE, text=True, errors="replace")
     for line in run.stdout:

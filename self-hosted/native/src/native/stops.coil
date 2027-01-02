@@ -154,7 +154,7 @@ shared class Stops {
 }
 
 /// The most words of locals in a record.
-const MOST: int = 120;
+const MOST: int = 2000;
 
 impl Stops {
     /// Numbers them: those of each block, then its end.

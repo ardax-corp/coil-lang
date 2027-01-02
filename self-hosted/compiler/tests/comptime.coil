@@ -4,6 +4,7 @@ use compiler::compile::compile_for;
 use compiler::outside::Grant;
 use compiler::outside::allowed;
 use compiler::outside::grant;
+use compiler::outside::no_keeping;
 use compiler::outside::is_under;
 use compiler::program::Program;
 use compiler::run::machine;
@@ -178,9 +179,9 @@ test("what may be read") {
     assert!(one.map_or("", fn (Grant g) => g.module + "|" + g.what) == "gen::api|tests");
     assert!(two.map_or("", fn (Grant g) => g.module + "|" + g.what) == "A|B");
     if let Option::Some(g) = one {
-        assert!(allowed([g], "gen::api::x", 300).reads.len() == 1);
-        assert!(allowed([g], "gen", 300).reads.len() == 0);
-        let roots = allowed([g], "gen::api", 300).reads;
+        assert!(allowed([g], "gen::api::x", 300, no_keeping()).reads.len() == 1);
+        assert!(allowed([g], "gen", 300, no_keeping()).reads.len() == 0);
+        let roots = allowed([g], "gen::api", 300, no_keeping()).reads;
         assert!(is_under("tests/a/none.txt", roots));
         assert!(!is_under("tests/../src", roots));
         assert!(!is_under("tests/none/../../src/none", roots));

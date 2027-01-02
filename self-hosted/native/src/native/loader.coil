@@ -1,0 +1,259 @@
+// The library with which a program in C loads what `coil compile` makes: `coil loader` writes it
+// with a header. It is `compiler/src/prelude/load.coil`, whose functions have no runtime.
+use compiler::compile::compile_for;
+use compiler::grants::anything;
+use compiler::target::Target;
+use collections::map::HashMap;
+use io::file::read_text;
+use link::link::Piece;
+use link::link::link;
+use link::memory::Memory;
+use mir::func::Section;
+use native::crew::tidied;
+use native::host::RUNTIME_API;
+use native::host::static_library;
+use native::host::write_all;
+use native::machine::Machine;
+use native::module::entries;
+use native::module::numbers;
+use native::out::Module;
+use native::plain::Around;
+use native::plain::Kit;
+use native::plain::plain_graph;
+use native::runtime::RUNTIME_PATH;
+use native::start::passing_graph;
+use native::stubs::put_stubs;
+use native::tables::Data;
+use native::tables::done;
+use string::to_bytes;
+use text::{Joined, Searchable, Text};
+
+/// The C functions of the library, each with the one of the file that it is and how many words
+/// that takes.
+static let CALLS: Vec<(string, string, int)> = [
+    ("coil_runtime_load", "runtime_load", 1),
+    ("coil_runtime_reload", "runtime_reload", 2),
+    ("coil_runtime_free", "runtime_free", 1),
+    ("coil_runtime_set_heap_limit", "runtime_set_heap_limit", 2),
+    ("coil_runtime_panicked", "runtime_panicked", 1),
+    ("coil_runtime_clear_panic", "runtime_clear_panic", 1),
+    ("coil_runtime_stats", "runtime_stats", 2),
+    ("coil_runtime_collect", "runtime_collect", 1),
+    ("coil_runtime_set_auto_collect", "runtime_set_auto_collect", 2),
+    ("coil_runtime_lookup", "runtime_lookup", 2),
+    ("coil_export_lookup", "export_lookup", 1),
+    ("coil_thread_attach", "thread_attach", 1),
+    ("coil_thread_detach", "thread_detach", 0),
+    ("coil_last_error", "last_error", 0),
+    ("coil_handle_release", "handle_release", 1),
+    ("coil_set_buffer_allocator", "set_buffer_allocator", 4),
+    ("coil_set_chunk_allocator", "set_chunk_allocator", 3),
+    ("coil_set_thread_starter", "set_thread_starter", 2),
+    ("coil_set_worker_threads", "set_worker_threads", 1),
+    ("coil_signal_forward", "signal_forward", 1),
+    ("coil_signal_deliver", "signal_deliver", 1),
+    ("coil_signal_stop_status", "signal_stop_status", 0),
+];
+
+/// Its texts. The one named `MACHINE` is the triple of the machine it is for.
+static let SAID: Vec<(string, string)> = [
+    ("MACHINE", ""),
+    ("READ", "rb"),
+    ("QUOTE", "`"),
+    ("NO_PATH", "no path"),
+    ("CANNOT_READ", "cannot read `"),
+    (
+        "NO_PROGRAM",
+        "` is not a compiled program, or is from another coil: rebuild it with `coil compile`",
+    ),
+    ("NOT_WHOLE", "` is not whole: rebuild it with `coil compile`"),
+    (
+        "IS_FOR",
+        "` was not compiled for this machine: rebuild it with `coil compile --target`, as it is for ",
+    ),
+    ("NO_EXPORTS", "` has no `extern fn` for a host to call"),
+    ("NO_MEMORY", "`: no memory for the program's code"),
+    ("NO_CODE", "`: this system lets no program run code it has loaded"),
+    (
+        "MISSING",
+        "` calls C functions that are not in this process, and a loaded program opens no library: ",
+    ),
+    ("TOO_MANY", "too many runtimes"),
+    ("NO_START", "` does not start: "),
+    ("NO_RUNTIME", "no runtime"),
+    ("HANDLE", "coil_handle "),
+    ("NOT_LIVE", " is not a live handle"),
+    ("BUFFERS_NEED", "coil_set_buffer_allocator needs all three callbacks"),
+    ("BUFFERS_LATE", "coil_set_buffer_allocator: allocator already in use"),
+    ("CHUNKS_NEED", "coil_set_chunk_allocator needs both functions"),
+    (
+        "CHUNKS_LATE",
+        "coil_set_chunk_allocator: a heap chunk was already mapped, or an allocator was set",
+    ),
+    ("STARTER_NEEDS", "coil_set_thread_starter needs a function"),
+    ("STARTER_LATE", "coil_set_thread_starter: a thread starter was set already"),
+    ("WORKERS_LATE", "coil_set_worker_threads: a runtime already started, or it was set"),
+    ("FORWARD", "coil_signal_forward: no handler may take this signal here"),
+    ("ATEXIT", "atexit"),
+    ("ON_EXIT", "on_exit"),
+    ("CXA_ATEXIT", "__cxa_atexit"),
+    ("CRT_ATEXIT", "_crt_atexit"),
+    ("MSVCRT", "msvcrt.dll"),
+    ("UCRT", "ucrtbase.dll"),
+    ("KERNEL32", "kernel32.dll"),
+    ("WS2", "ws2_32.dll"),
+    ("ADVAPI32", "advapi32.dll"),
+];
+
+/// The bytes of its own block (`G_*`).
+const OWN_BYTES: int = 256;
+
+/// The text of `load.coil` with the constants that come from here before it.
+fn loader_text(string source) -> string {
+    let out: Vec<string> = [];
+    for (name, n) in numbers() {
+        out.push("const H_" + name + " = " + n.show() + ";\n");
+    }
+    let list = entries();
+    for i in 0..list.len() {
+        let name = if list[i].starts_with("coil_") {
+            list[i].slice(5, list[i].len()).unwrap_or("")
+        } else {
+            list[i]
+        };
+        out.push("const E_" + name.to_upper() + " = " + i.show() + ";\n");
+    }
+    for i in 0..SAID.len() {
+        out.push("const SAID_" + SAID[i][0] + " = " + i.show() + ";\n");
+    }
+    // `use` comes first in a file.
+    let parts = source.split("\nextern \"c\" {");
+    let first = parts.remove(0) ?? "";
+    return first + "\n" + out.join("") + "\nextern \"c\" {" + parts.join("\nextern \"c\" {");
+}
+
+fn loader_section(string source, Target machine) -> Result<Section, string> {
+    let trusted = machine;
+    trusted.may = anything();
+    let program = compile_for(loader_text(source), fn (string path) => Option::None, trusted);
+    if program.functions.len() == 0 {
+        raise program.errors("<coil>/load.coil");
+    }
+    let outside: Vec<string> = ["from_runtime", "leave"];
+    for (_, body, _) in CALLS {
+        outside.push(body);
+    }
+    let l = link(
+        [new Piece(program, "", ["<coil>/load.coil"], false, outside)],
+        false,
+        Memory::counting(),
+    )?;
+    for k in 0..l.section.bodies.len() {
+        let name = RUNTIME_PATH + l.section.bodies[k].name;
+        l.section.bodies[k].name = name;
+        l.section.bodies[k].func.name = name;
+    }
+    return Result::Ok(l.section);
+}
+
+/// The object file of the library for `machine`, whose text is in the folder `prelude`.
+fn loader_object(Machine machine, string prelude) -> Result<Vec<byte>, string> {
+    let source = match read_text(prelude + "/load.coil") {
+        Result::Ok(text) => text,
+        Result::Err(_) => {
+            raise "cannot read " + prelude + "/load.coil";
+        },
+    };
+    let section = loader_section(source, machine.facts)?;
+    let m = Module::object(machine)?;
+    put_stubs(m)?;
+    done("coil_rt_global", m.zeroed("coil_rt_global", OWN_BYTES, 16))?;
+    let bytes: Vec<byte> = [];
+    let table = Data::new();
+    for (name, text) in SAID {
+        table.address("coil_load_said", bytes.len());
+        for b in to_bytes(
+            if name == "MACHINE" {
+                machine.facts.triple
+            } else {
+                text
+            },
+        ) {
+            bytes.push(b);
+        }
+        bytes.push(0 as byte);
+    }
+    done("coil_load_said", m.data("coil_load_said", bytes, 1, false))?;
+    table.define(m, "coil_rt_texts", 8)?;
+    let kit = new Kit(HashMap::new(), true, false, "", HashMap::new(), 0);
+    for b in section.bodies {
+        kit.symbols.insert(b.entry.unwrap_or(-1), b.name);
+    }
+    let around = Around::of(kit);
+    for b in section.bodies {
+        // What a program does before `main` is not for a library without statics.
+        if b.name.starts_with(RUNTIME_PATH + "__") {
+            continue;
+        }
+        done(b.name, m.graph(b.name, tidied(plain_graph(b.func, false, around)?)))?;
+    }
+    for (symbol, body, words) in CALLS {
+        done(symbol, m.graph(symbol, passing_graph(RUNTIME_PATH + body, words)?))?;
+    }
+    return m.finish();
+}
+
+/// The library itself.
+fn loader_library(Machine machine, string prelude) -> Result<Vec<byte>, string> {
+    let t = machine.facts;
+    if t.os == "ios" || t.described.is_some() {
+        raise "a program for " + t.triple +
+              " loads no code: link what `coil package --emit lib` makes instead";
+    }
+    let names: Vec<string> = [];
+    for (symbol, _, _) in CALLS {
+        names.push(symbol);
+    }
+    return Result::Ok(static_library(loader_object(machine, prelude)?, names, t.os));
+}
+
+/// Its header: that of a program which is linked, with the functions that load one in place of
+/// the one that starts it.
+fn loader_header() -> string {
+    let start = "coil_runtime *coil_runtime_new(void);\n";
+    let out = RUNTIME_API
+        .replace_all(
+            start,
+            "coil_runtime *coil_runtime_load(const char *path);
+/* A new build takes the place of the program in rt, which ends: 1, or 0
+ * when it cannot start and rt goes on. Look its functions up again. */
+int coil_runtime_reload(coil_runtime *rt, const char *path);
+",
+        )
+        .replace_all(
+            "coil_runtime_new runs the program's startup and
+ * attaches the runtime to the calling thread;",
+            "coil_runtime_load starts what `coil compile` made,
+ * and attaches its runtime to the calling thread;",
+        );
+    return "/* Written by `coil loader`: what loads the programs of `coil compile`. */
+#ifndef COIL_LOAD_H
+#define COIL_LOAD_H
+
+" + out + "
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* COIL_LOAD_H */
+";
+}
+
+/// Writes both for `machine`: the library to `path`, and the header beside it.
+fn write_loader(string path, Machine machine, string prelude) -> Result<unit, string> {
+    write_all(path, loader_library(machine, prelude)?)?;
+    let parts = path.split("/");
+    let _ = parts.pop();
+    parts.push("coil_load.h");
+    return write_all(parts.join("/"), to_bytes(loader_header()));
+}

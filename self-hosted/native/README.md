@@ -2,7 +2,7 @@
 
 Makes a machine code object of a program that [`link`](../link) made, with
 [Armature](https://github.com/ardax-corp/armature) as the backend: no Cranelift and nothing of the
-Rust compiler is in it. `tools/coil.coil` is the command: `package` makes a program, `run` runs it
+Rust compiler is in it. `tools/coil.coil` is the command `coil`: `package` makes a program, `run` runs it
 from memory, `debug` runs it so under a debugger, `test` runs files of tests so, and `mutate` tests
 the tests.
 
@@ -37,11 +37,17 @@ the tests.
 - `native::runtimes` and `native::kept` keep the optimized runtime and its machine code in a folder.
 - `native::machine` is what the program is made for, `native::stubs` the machine code no graph can
   say, for each processor, and `native::conventions` how C functions get their arguments.
+- `native::processor` is what the processor of `--target-cpu` can do beyond the plainest one.
+- `native::linker` makes the command that links a program, with the C compiler of this machine or
+  lld and a kit (`native::kits`). `native::host` makes what a program in C links or loads
+  (`--emit obj|lib|shared`), with its header, and `native::natives` looks for C libraries.
 - `native::out` is what they all write to: an object file, or an image of a program for memory.
 - `native::debug` tells Armature's DWARF writer what the code came from. `native::trail` keeps
   the place in the source of each operation while `native::code` writes a graph, `native::places`
   carries the places through the passes, which know nothing of them, and `native::marked` makes
   the machine code and says where each place starts in it.
+- `native::module` is the file of a compiled program (`.ccoil`), and `native::loader` makes the
+  library that loads one into a program in C. `native::hosts` lists what a host may call.
 - `native::jit` puts an image in memory and runs it. It needs no code but the C library's, and no
   compiler or linker on the machine that runs it. `native::system` is what differs between the
   systems there: pages, threads' stacks, libraries.
@@ -58,7 +64,8 @@ the tests.
 - `native::coverage` adds up which lines the tests ran, from the probes that `link::probes` puts
   in a program and that count in memory all copies of the process share (`native::counters`).
 - `native::mutate` is `coil mutate`, and `native::sites` finds what it changes in a source.
-- `native::driver` reads the command line of `tools/coil.coil`.
+- `native::driver` makes of the command line, which [`command`](../command) reads, what
+  `tools/coil.coil` does.
 
 `../bootstrap.py` makes the command `coil` from all this, with the revision of Armature that it
 names, and no Rust compiler. To make the smaller tool that writes an object, with that Armature
@@ -86,12 +93,15 @@ place in the program, so one more function at the front makes most of them new.
 
 The command itself makes and maps code, so it needs two more grants:
 
-    coil package -A --allow-libc --allow-memory (the roots above) -o coil tools/coil.coil
-    ./coil run --root ../../../coil-stdlib/src --prelude ../../compiler/src/prelude --opt \
+    coil package -A --allow-libc --allow-memory (the roots above) --root ../command/src \
+        -o coil tools/coil.coil
+    ./coil run --root ../../../coil-stdlib/src --prelude ../../compiler/src/prelude \
         --runtime DIR hello.coil -- its arguments
 
 Without `--prelude` it takes the folder `prelude` beside itself, and then a folder `runtime`
-there, if it is one, for `--runtime`.
+there, if it is one, for `--runtime`. It makes faster code unless `-O0` says not to: its profiles
+(`native::driver::settled`) become the flags `--opt`, `--contracts` and `-g 0` that the parts of
+the compiler read.
 
 `tools/compare.py` builds the corpus as archives, which `coil run` runs, and as objects, runs
 both, and compares what they print and how they end. With `--jit COIL` it takes `COIL run`, the
@@ -107,11 +117,11 @@ ever. gdb, `addr2line` and `objdump -l` then know the functions, files and lines
 the optimizer put in place show as frames of their own, and the tables for the unwinder let a
 debugger go up the stack. The runtime's functions have their names and nothing else.
 
-gdb can print the locals of a program made without `--opt`: numbers and `bool` as they are, and
-everything else as the word that it is. A value that takes more than one word is not there. With
-`--opt` there are none.
+gdb can print the locals of a program made with `-O0`: numbers and `bool` as they are, and
+everything else as the word that it is. A value that takes more than one word is not there. In
+faster code there are none.
 
-    ./coil package --prelude ../../compiler/src/prelude --strip-symbols none hello.coil -o hello
+    ./coil package --prelude ../../compiler/src/prelude --strip-symbols none -O0 hello.coil -o hello
     gdb -ex 'break hello.coil:3' -ex run -ex bt -ex 'info locals' hello
 
 ## `coil debug`
@@ -165,6 +175,43 @@ the line where that begins or the one above, stays as it is with `// coil:no-mut
 
 It does not have `// @spills`, and contract tests of a function that an attribute macro wrote.
 
+## For a program in C
+
+`--emit obj`, `lib` or `shared` makes an object, a static library or a shared one of the
+`extern fn`s of a program, and a header for C (`docs/internals/embedding.md`). Only those functions
+can be seen from outside, and `coil_start` and `coil_stop`. The machine code is that of the
+program otherwise, and the runtime is inside.
+
+## A compiled program
+
+    coil compile game.coil -o game.ccoil
+    coil run game.ccoil -- its arguments
+    coil loader -o libcoil_load.a
+
+`coil compile` writes the program and its runtime as an image for one machine, this one or that of
+`--target` (`native::module` says what is in the file). `coil run` only has to put it in memory: no
+compiler takes part, and a small program starts in about 10 ms. The file says which C libraries the
+program wants. Those that `--dload-pin` or `--dload-trusted` allowed while compiling may be opened;
+for another one `coil run` needs the flag. An image for another machine, a file that is cut off and
+one from a coil whose files look different are refused.
+
+`coil loader` writes the library with which a program in C loads such files, and its header
+`coil_load.h` beside it: `coil_runtime_load`, `coil_runtime_reload`, and what a linked program has
+(`docs/internals/embedding.md`, phase 4). It is written in Coil (`compiler/src/prelude/load.coil`)
+in the plain form that the runtime is written in, needs no runtime, and has about 40 KB. So there
+is none to ship for each system: `--target` makes that of another one.
+
+Different from what the Rust compiler makes:
+
+- gdb does not see the functions of a program that a host loaded (#3949).
+- On macOS and Windows neither is there yet, as `coil run` is not. The library is made for both, but
+  was only run on Linux.
+- There is no cache of compiled programs yet: `coil FILE` compiles each time (#3907).
+
+`--target-cpu NAME` makes a program for that processor and later ones. Without it a program for
+x86-64 runs on those of `x86-64-v3`, as before, and one for another machine everywhere.
+`coil run`, `test` and `debug` use what this processor can do.
+
 ## Other machines
 
 `--target TRIPLE` of both tools makes a program for another machine, on any that runs them:
@@ -188,6 +235,8 @@ with the same programs for this machine. `tests/host/process_unix.coil` and
 `process_spawn.coil` fail now and then under qemu, whose `posix_spawn` does not say that there is
 no such program.
 
+`coil targets` lists the machines and the kits that are there. `--target FILE` takes a machine
+that a file describes.
 ### WebAssembly
 
 `package --target wasm32-wasip1` writes a module that imports WASI preview 1 and nothing else.

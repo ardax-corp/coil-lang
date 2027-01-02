@@ -1,93 +1,14 @@
 // The functions of a program that a host calls through the C ABI: each `extern fn` of its
 // file (`docs/internals/embedding.md`).
-use compiler::hir::Body;
-use compiler::types::Ty;
-use compiler::types::is_pointer;
-use string::slice_bytes;
-use syntax::ast::ItemKind;
-use syntax::parser::parse;
-use text::Searchable;
-
-/// The most parameters one takes.
-const MOST: int = 16;
 
 /// A function for C.
 class Export {
     pub symbol: string,
-    /// The name of its body.
+    /// The name of its body, and its place among those of the program.
     pub function: string,
+    pub body: int,
     /// What it takes and gives, as `ExportSig::encode` has it in `common/src/ffi.rs`.
     pub sig: int,
-}
-
-/// The names of the functions of `source` that are for C, and it without what says so:
-/// to the program itself they are as any other.
-fn exported(string source) -> (string, Vec<string>) {
-    let names: Vec<string> = [];
-    if !source.contains("extern") {
-        return (source, names);
-    }
-    for item in parse(source).tree.items {
-        if let ItemKind::Function(f) = item.kind {
-            if !f.exported {
-                continue;
-            }
-            names.push(f.name.text);
-            let before = slice_bytes(source, item.start, f.name.start)
-                .unwrap_or("")
-                .split("extern");
-            let at = f.name.start - before[before.len() - 1].len() - "extern".len();
-            source = slice_bytes(source, 0, at).unwrap_or("") + "      " +
-                     slice_bytes(source, at + "extern".len(), source.len()).unwrap_or("");
-        }
-    }
-    return (source, names);
-}
-
-/// The signature of `f` for C, or why it has none.
-fn signature(Body f) -> Result<int, string> {
-    let fail = "`extern fn " + f.name + "` cannot be called from C: ";
-    if f.generic > 0 {
-        return Result::Err(fail + "it is generic");
-    }
-    if f.params > MOST {
-        return Result::Err(fail + "it takes " + f.params.show() + " parameters");
-    }
-    let out = f.params << 3;
-    for i in 0..f.params {
-        let code = code_of(f.locals[i].ty);
-        if code <= 0 {
-            return Result::Err(fail + "a parameter's type has no C form an export takes");
-        }
-        out |= code << 8 + 3 * i;
-    }
-    let gives = code_of(f.returns);
-    if gives < 0 {
-        return Result::Err(fail + "its result type has no C form an export returns");
-    }
-    return Result::Ok(out | gives);
-}
-
-/// The number of a type in a signature, or -1.
-fn code_of(Ty t) -> int {
-    return match t {
-        Ty::Unit => 0,
-        Ty::Int => 1,
-        Ty::Float => 2,
-        Ty::Bool => 3,
-        Ty::String => 5,
-        Ty::Handle(name) => if is_pointer(name) {
-            4
-        } else {
-            -1
-        },
-        // A handle, which the host holds. An `extern struct` is a record, which goes by its
-        // value: that is not made here.
-        Ty::Class(_, name, _) => if name.starts_with("{") {
-            -1
-        } else {
-            6
-        },
-        default => -1,
-    };
+    /// The structs it takes and then the one it gives, by their places in `Externs.shapes`.
+    pub structs: Vec<int>,
 }

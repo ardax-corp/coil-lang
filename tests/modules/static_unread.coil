@@ -1,0 +1,32 @@
+// A static is made before `main` though nobody reads it, when that can be told: what makes it
+// may write something, and its value may have a `drop`, which runs in the end.
+// @output made\nmain\ndropped 2\ndropped 1\n
+use io::{stdout, write};
+use string::to_bytes;
+
+fn say(string s) -> int {
+    let _ = write(stdout(), to_bytes(s + "\n"));
+    return 1;
+}
+
+class Res {
+    pub n: int,
+}
+
+impl Res {
+    fn drop() {
+        let _ = say("dropped " + self.n.show());
+    }
+}
+
+static let first: Res = new Res(1);
+
+static let all: Vec<Res> = [new Res(2)];
+
+static let none: Vec<Res> = [];
+
+static let code: int = say("made");
+
+fn main() {
+    let _ = say("main");
+}

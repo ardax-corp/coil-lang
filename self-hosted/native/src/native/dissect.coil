@@ -1,0 +1,83 @@
+// What `coil dissect` prints: the functions of a program as the compiler has them, from the tree
+// of the file to the MIR that native code is made of.
+use collections::sort_by;
+use command::parse::Parsed;
+use compiler::print::body_text;
+use link::build::{Builder, load};
+use mir::func::Body;
+use mir::text::func_text;
+use syntax::dump::item;
+use syntax::parser::parse;
+use text::{Joined, Searchable, Text};
+
+/// Whether the function `name` is one that `--fn PAT` asks for.
+fn is_asked(string name, string pat) -> bool {
+    return pat == "" || name.to_lower().contains(pat.to_lower());
+}
+
+/// The sections that `asked` names, of the program of `file`, or what is wrong with it.
+fn dissected(Builder make, string file, Parsed asked) -> Result<string, string> {
+    if asked.has("expand") {
+        return make.expanded(file);
+    }
+    let pat = asked.get("fn").unwrap_or("");
+    let out: Vec<string> = [";; symbols"];
+    let l = make.linked(file)?;
+    let bodies: Vec<Body> = [];
+    for b in l.section.bodies {
+        if is_asked(b.name, pat) {
+            bodies.push(b);
+        }
+    }
+    for b in sort_by(bodies, fn (Body b) => b.name) {
+        let id = b.id.unwrap_or(0).show();
+        out.push(" ".repeat(6 - id.len()) + id + "  " + b.name);
+    }
+    // One that stands in place of its calls has no MIR of its own, but a tree.
+    let found = bodies.len();
+    if asked.has("hir") || asked.has("effects") {
+        let program = make.program(file)?;
+        if asked.has("hir") {
+            out.push("\n=== hir ===");
+            for f in program.functions {
+                if !is_asked(f.name, pat) {
+                    continue;
+                }
+                found += 1;
+                if f.types != "" {
+                    out.push("// for " + f.types);
+                }
+                if let Option::Some(tree) = f.tree {
+                    out.push(body_text(tree));
+                } else if let Result::Ok(made) = f.code {
+                    out.push(body_text(made.hir));
+                }
+            }
+        }
+        if asked.has("effects") {
+            out.push("\n=== effects ===");
+            for (name, text) in program.facts {
+                if is_asked(name, pat) {
+                    found += 1;
+                    out.push(text);
+                }
+            }
+        }
+    }
+    if found == 0 {
+        raise "no function has `" + pat +
+              "` in its name; one that stands in place of its calls shows with `--hir` or `-O0`";
+    }
+    out.push("\n=== mir ===");
+    for b in bodies {
+        out.push(";; fn " + b.name);
+        out.push(func_text(b.func));
+    }
+    if asked.has("ast") {
+        out.push("\n=== ast ===");
+        for x in parse(load(file)?).tree.items {
+            out.push(item(x));
+        }
+    }
+    return Result::Ok(out.join("\n") + "\n");
+}

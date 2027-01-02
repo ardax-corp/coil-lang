@@ -33,7 +33,7 @@ fn run(Vec<string> argv) -> Result<unit, string> {
     }
     let list = argv[argv.len() - 2];
     let out = argv[argv.len() - 1];
-    let runtimes = Runtimes::asked(argv, Machine::asked(argv)?)?;
+    let runtimes = Runtimes::asked(argv, Machine::asked(argv, "baseline")?)?;
     let made = Builder::of(argv);
     if list.ends_with(".coil") {
         return save(out, object(made, runtimes, list)?);
