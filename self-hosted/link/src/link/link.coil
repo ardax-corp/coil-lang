@@ -13,7 +13,8 @@ use link::archive::Place;
 use link::archive::Row;
 use link::archive::Symbol;
 use link::exports::Export;
-use link::exports::signature;
+use link::idle::Idle;
+use link::idle::idle;
 use link::locals::Locals;
 use link::locals::named;
 use link::memory::Memory;
@@ -49,8 +50,8 @@ class Piece {
     pub files: Vec<string>,
     /// Whether they are the functions native code puts in place, which nothing calls.
     pub hooks: bool,
-    /// The names of its functions for C.
-    pub exports: Vec<string>,
+    /// The names of functions that something else than the program calls, besides those for C.
+    pub called: Vec<string>,
 }
 
 /// A program whose functions call each other by their labels, and all that its
@@ -76,9 +77,9 @@ class Linked {
     pub memory: Memory,
     /// The numbers of the types with a `drop`.
     pub dropped: Vec<int>,
+    /// What C calls, and the bodies of all that something outside the program calls.
     pub exports: Vec<Export>,
-    /// The bodies of those.
-    pub exported: Vec<int>,
+    pub called: Vec<int>,
     /// What a debugger calls the values of each function.
     pub locals: Vec<Locals>,
     pub externs: Externs,
@@ -88,6 +89,15 @@ class Linked {
     pub idle: Vec<Line>,
     /// What the compiler warns of.
     pub warnings: string,
+    /// Whether the program is to have no names, files and lines for a backtrace.
+    pub bare: bool,
+    /// The names of the libraries whose functions are there, but for those of the system. Who
+    /// makes the program finds them (`native::libraries`).
+    pub libraries: Vec<string>,
+    /// What the executable says of those that come with it (`native::natives`), or "".
+    pub natives: string,
+    /// Whether it is for a file that a host loads (`native::module`), also with a `main`.
+    pub loads: bool,
 }
 
 /// What runs before `main`: it tells the runtime of the classes, and makes the
@@ -264,7 +274,7 @@ impl Linker {
         let outside: Vec<int> = [];
         let i = 0;
         for f in self.parts[last].program.functions {
-            for name in self.parts[last].exports {
+            for name in self.parts[last].called {
                 if f.module == 0 && f.name == name {
                     outside.push(i);
                     self.take(self.firsts[last] + i);
@@ -272,6 +282,11 @@ impl Linker {
             }
             i += 1;
         }
+        for x in self.parts[last].program.exports {
+            outside.push(x.function);
+            self.take(self.firsts[last] + x.function);
+        }
+        self.take_busy();
         let at = 0;
         while at < self.taken.len() {
             self.reach(self.taken[at])?;
@@ -396,14 +411,13 @@ impl Linker {
             statics.push(self.kind_of(p, slot));
         }
         let exports: Vec<Export> = [];
-        let exported: Vec<int> = [];
+        for x in self.parts[last].program.exports {
+            let place = self.places[self.firsts[last] + x.function];
+            exports.push(new Export(x.symbol, bodies[place].name, place, x.sig, x.structs));
+        }
+        let called: Vec<int> = [];
         for i in outside {
-            let f = self.parts[last].program.functions[i];
-            if let Result::Ok(code) = f.code {
-                let place = self.places[self.firsts[last] + i];
-                exports.push(new Export(f.name, bodies[place].name, signature(code.hir)?));
-                exported.push(place);
-            }
+            called.push(self.places[self.firsts[last] + i]);
         }
         let starts: Vec<int> = [];
         for f in each {
@@ -429,12 +443,16 @@ impl Linker {
                 self.memory,
                 dropped,
                 exports,
-                exported,
+                called,
                 locals,
                 self.parts[last].program.externs,
                 [],
                 [],
                 "",
+                false,
+                [],
+                "",
+                false,
             ),
         );
     }
@@ -629,6 +647,58 @@ impl Linker {
             Option::Some(f) => Result::Ok(f),
             Option::None => Result::Err("the runtime has no `" + name + "`"),
         };
+    }
+
+    /// The statics that are made in any case, whoever reads them: what makes one may write
+    /// something or panic, and its value may have a `drop` that runs in the end.
+    fn take_busy() {
+        let known: HashMap<int, bool> = HashMap::new();
+        for p in 0..self.parts.len() {
+            if self.parts[p].hooks {
+                continue;
+            }
+            for x in self.parts[p].program.made {
+                // A constant that was computed has no code.
+                let gone = x.constant && self.parts[p].program.functions[x.made_by].code.is_err();
+                if !gone && !self.is_idle(self.firsts[p] + x.made_by, known) {
+                    self.keep(p, x.slot);
+                }
+            }
+        }
+    }
+
+    /// Whether function `f` does nothing but make its value (`link::idle`). `known` has the
+    /// answers so far.
+    fn is_idle(int f, HashMap<int, bool> known) -> bool {
+        if let Option::Some(yes) = known.get(f) {
+            return yes;
+        }
+        // For one that calls itself.
+        known.insert(f, false);
+        let p = self.part_of(f);
+        if p < 0 {
+            return false;
+        }
+        let program = self.parts[p].program;
+        let out = match program.functions[f - self.firsts[p]].code {
+            Result::Ok(code) => match idle(code.mir, program.drops) {
+                Idle::No => false,
+                Idle::If(calls) => {
+                    let all = true;
+                    for t in calls {
+                        all = all &&
+                              match self.number(p, t) {
+                            Result::Ok(g) => self.is_idle(g, known),
+                            Result::Err(_) => false,
+                        };
+                    }
+                    all
+                },
+            },
+            Result::Err(_) => false,
+        };
+        known.insert(f, out);
+        return out;
     }
 
     /// The static with word `slot` of part `p` is one of the program.
@@ -1148,6 +1218,16 @@ fn one_case(string name, int f, int strings) -> Func {
 }
 
 impl Linked {
+    /// Whether it has no `main`: a host starts it and calls its `extern fn`s.
+    pub fn is_library() -> bool {
+        return self.main.is_none();
+    }
+
+    /// Whether the runtime in it is one that a host starts.
+    pub fn has_host() -> bool {
+        return self.loads || self.is_library();
+    }
+
     /// The labels of the functions the runtime or a host calls.
     pub fn roots() -> Vec<int> {
         let out = self.startup;
@@ -1157,7 +1237,7 @@ impl Linked {
         for label in self.cases {
             out.push(label);
         }
-        for label in self.exported {
+        for label in self.called {
             out.push(label);
         }
         return out;

@@ -43,6 +43,17 @@ use compiler::target::this_target;
 use compiler::lower::OUTSIDE;
 use compiler::derive::in_file;
 use compiler::effects::effect_mistakes;
+use compiler::results::Entry;
+use compiler::results::keep;
+use compiler::results::key_of;
+use compiler::results::looks;
+use compiler::results::sources_of;
+use compiler::results::value_text;
+use compiler::load::Loader;
+use compiler::expand::changed;
+use compiler::levels::keep_level;
+use compiler::effects::effects_told;
+use compiler::escape::escapes_told;
 use compiler::outside::Grant;
 use compiler::effects::pure_among;
 use compiler::fold::fold;
@@ -125,6 +136,53 @@ fn compile_behind(
     return compile_in(source, find, no_macros(target), behind);
 }
 
+/// What each function made for the program does and keeps, for `Program.facts`.
+fn facts_of(Checked checked, Instances made, Vec<string> natives) -> Vec<(string, string)> {
+    let own: Vec<int> = [];
+    for i in 0..made.bodies.len() {
+        let sig = checked.functions[made.from[i]];
+        if made.bodies[i].is_some() &&
+           sig.native == "" &&
+           !made.names.contains(i) &&
+           !checked.is_spare(made.from[i]) &&
+           (sig.type_params.len() == 0 || i != made.from[i]) {
+            own.push(i);
+        }
+    }
+    let out = effects_told(checked, made, natives, own);
+    for x in escapes_told(made, own) {
+        out.push(x);
+    }
+    return out;
+}
+
+/// The modules of a program after their macros are done.
+fn loaded(
+    string source,
+    string -> Option<string> find,
+    Macros macros,
+    Option<Behind> behind,
+) -> Loader {
+    let loader = read(source, find, macros.target, macros.owner, behind);
+    let cyclic = loader.cycles();
+    if loader.is_open() && !cyclic && !any_error(mistakes(loader.modules)) {
+        expand(
+            loader,
+            find,
+            fn (string text) use (find, macros) => compile_in(text, find, macros, Option::None),
+            macros,
+        );
+        loader.cycles();
+    }
+    return loader;
+}
+
+/// The program's file after its macros are done, and the mistakes until then.
+fn expanded(string source, string -> Option<string> find, Target target) -> (Module, Vec<Found>) {
+    let loader = loaded(source, find, no_macros(target), Option::None);
+    return (loader.modules[0], mistakes(loader.modules));
+}
+
 /// The same for a program that may be one that runs the macros of another. `macros`
 /// is what they know.
 fn compile_in(
@@ -146,6 +204,7 @@ fn compile_in(
     if any_error(found) {
         return nothing_of(found, checked.skipped, grants);
     }
+    keep_level(checked, macros.target.contracts);
     let inside = match look_inside(checked, program, found, grants) {
         Option::Some(x) => x,
         Option::None => {
@@ -443,6 +502,11 @@ fn compile_in(
         externs,
         checked.exports,
         inside.calm,
+        if macros.target.facts {
+            facts_of(checked, made, natives)
+        } else {
+            Vec::new()
+        },
     );
     // What runs a macro makes the constants it reads.
     if macros.open.len() == 0 {
@@ -529,17 +593,7 @@ fn examine_behind(
     bool anyway,
     Option<Behind> behind,
 ) -> Examined {
-    let loader = read(source, find, macros.target, behind);
-    let cyclic = loader.cycles();
-    if loader.is_open() && !cyclic && !any_error(mistakes(loader.modules)) {
-        expand(
-            loader,
-            find,
-            fn (string text) use (find, macros) => compile_in(text, find, macros, Option::None),
-            macros,
-        );
-        loader.cycles();
-    }
+    let loader = loaded(source, find, macros, behind);
     let program = new Modules(
         loader.modules,
         loader.next_id,
@@ -548,6 +602,7 @@ fn examine_behind(
         } else {
             macros.target.may
         },
+        macros.target.packages,
     );
     let found = mistakes(program.modules);
     let broken = any_error(found);
@@ -787,6 +842,7 @@ fn nothing_of(Vec<Found> found, Vec<string> skipped, Vec<Grant> grants) -> Progr
         no_externs(),
         Vec::new(),
         Vec::new(),
+        Vec::new(),
     );
 }
 
@@ -846,6 +902,38 @@ fn empty_body(string name, Vec<EnumDef> enums, Vec<ClassDef> classes) -> Body {
 /// computed there again, unless that needs what only the compiler was given.
 const PARTS: int = 4096;
 
+/// By its place in `program.made`, the name that the value of each constant which may look at
+/// something is kept by.
+fn keys_of(
+    Program program,
+    Vec<Constant> constants,
+    Vec<Module> modules,
+    Target target,
+) -> HashMap<int, string> {
+    let out: HashMap<int, string> = HashMap::new();
+    if target.grants.len() == 0 {
+        return out;
+    }
+    let known: HashMap<string, string> = HashMap::new();
+    let of: HashMap<int, int> = HashMap::new();
+    for i in 0..program.made.len() {
+        of.insert(program.made[i].made_by, i);
+    }
+    for c in constants {
+        let path = modules[c.module].path;
+        if let Option::Some(i) = of.get(c.made_by) {
+            let may = for_module(target.grants, path);
+            if program.made[i].constant && looks(may, target) {
+                out.insert(
+                    i,
+                    key_of("const", c.name, may, "", sources_of(modules, c.module, known), target),
+                );
+            }
+        }
+    }
+    return out;
+}
+
 /// Computes the constants. Adds to `values` the functions that make them, with the
 /// value in place of what computes it, and reports the constants that have none.
 /// Whether there are any.
@@ -858,7 +946,9 @@ fn compute(
 ) -> bool {
     let wrong = false;
     let told: Vec<string> = [];
+    let keys = keys_of(program, constants, modules, target);
     let m = machine_for(program, target);
+    m.keys = keys;
     // By the function that makes it, which constant it is. `program.made` has those of
     // imported modules first, as they are made, and not in the order of `constants`.
     let numbers: HashMap<int, int> = HashMap::new();
@@ -883,9 +973,11 @@ fn compute(
         if let Result::Err(why) = m.make(at) {
             // Something only a running program has is made there.
             let refused = why.contains("while compiling needs `--comptime-");
+            let offline = why.contains("with `--comptime-offline`");
             let text = why + m.told_place();
             m.shut();
             m = machine_for(program, target);
+            m.keys = keys;
             known = HashMap::new();
             if why.starts_with("not yet: ") || why.starts_with("needs ") || is_in(told, text) {
                 continue;
@@ -901,6 +993,8 @@ fn compute(
             d.help = Option::Some(
                 if refused {
                     "the build decides which files, environment variables and programs compile-time code may use"
+                } else if offline {
+                    "an offline build uses the results kept in the compile-time cache (`--comptime-cache`)"
                 } else if is_comptime(short(c.name)) {
                     "a `comptime` expression is computed while compiling; without `comptime` it is computed when the program runs"
                 } else {
@@ -933,8 +1027,28 @@ fn compute(
         }
         changes = changes || c.changes;
         match made {
-            Result::Ok(body) => {
-                values.push((c.made_by, body));
+            Result::Ok(b) => {
+                values.push((c.made_by, b.body));
+                let key = keys.get(at).unwrap_or("");
+                let log = m.logs.get(at).unwrap_or(Vec::new());
+                if key != "" && log.len() > 0 {
+                    let text = value_text(words, m.heap, b.cells, program);
+                    keep(target.keeps, key, new Entry("const `" + c.name + "`", log, text));
+                    if m.old.get(at).unwrap_or(text) != text {
+                        program.found[c.module]
+                            .diagnostics
+                            .push(
+                                placed(
+                                    changed(
+                                        const_name(short(c.name)) + " has a new value: computed again with `--comptime-refresh`, it differs from the cached one",
+                                        c.start,
+                                        c.end,
+                                    ),
+                                    modules[c.module],
+                                ),
+                            );
+                    }
+                }
             },
             Result::Err(Left::Function(path)) => {
                 why = "`" + path + "` is a function value, which exists only while a program runs";

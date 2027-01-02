@@ -27,7 +27,7 @@ Windows one) declares the table and defines the POSIX names in Coil.
 
 ## The table
 
-`src/coil_platform.h` (version 1) is the reference. In short:
+`compiler/src/prelude/coil_platform.h` (version 1) is the reference. In short:
 
 | Group | Functions |
 |-------|-----------|

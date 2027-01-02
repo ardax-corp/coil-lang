@@ -133,7 +133,7 @@ def main():
                 return i, "no program", ""
             if args.jit:
                 program = [args.jit.resolve(), "run", "--runtime", tmp / "o", "--jobs", "1", *GRANTS, "--file-flags", "--root", args.stdlib, "--root", REPO / "examples/src",
-                           *(["--opt"] if args.opt else []), *(["--memory", args.memory] if args.memory else []), "--prelude", REPO / "compiler/src/prelude", f]
+                           *([] if args.opt else ["-O0"]), *(["--memory", args.memory] if args.memory else []), "--prelude", REPO / "compiler/src/prelude", f]
                 told = judged(i, f, archive, program)
                 # Its flag names a folder from where the archives are made.
                 if told[1] != "same run" and "--comptime-read" in f.read_text(errors="replace"):

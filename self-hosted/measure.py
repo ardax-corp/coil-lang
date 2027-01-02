@@ -177,11 +177,12 @@ class Perf:
             return [self.stock, "package", "--release", "--no-build-cache", "--fold-calls", "off", "--auto-par", "off",
                     *roots, source, "-o", to]
         if name == "same":
-            return [self.archives, *roots, "--opt", "--prelude", PRELUDE, source, to]
-        return [self.coils[name], "package", "--opt", *roots, source, "-o", to]
+            return [self.archives, *roots, "--opt", "--fold-calls", "off", "--prelude", PRELUDE, source, to]
+        return [self.coils[name], "package", "--opt", "--fold-calls", "off", *roots, source, "-o", to]
 
     def kept(self, what, name, source):
-        return self.out / f"{digest(what, self.ids[name], source.read_bytes())}.json"
+        how = self.command(name, "", "")[1:]
+        return self.out / f"{digest(what, self.ids[name], *how, source.read_bytes())}.json"
 
     def compiled(self, name, source, tmp):
         """Time and memory of the compiler, each the least of some runs. One at a time, or they slow each other."""

@@ -1,0 +1,245 @@
+// What a command line can hold: commands in commands, each with flags and words.
+use collections::vec::VecEq;
+use text::{Searchable, Text};
+
+/// A flag, like `--root DIR`.
+class Flag {
+    /// Without its dashes, or "".
+    pub long: string,
+    /// One letter, or "".
+    pub short: string,
+    /// What stands for its value in the help, or "" where it takes none.
+    pub value: string,
+    /// What the value is, for a shell: "", `file`, `dir`, `exe` or `values:a,b`.
+    pub hint: string,
+    pub help: string,
+    /// Whether it may be there more than once.
+    pub many: bool,
+    /// Whether neither the help nor a shell names it.
+    pub hidden: bool,
+    /// Whether the value may be left out, and stands behind a `=` otherwise.
+    pub joined: bool,
+    /// The names of the flags that it cannot be with.
+    pub against: Vec<string>,
+}
+
+/// A flag without a value.
+fn switch(string long, string short, string help) -> Flag {
+    return new Flag(long, short, "", "", help, false, false, false, Vec::new());
+}
+
+/// A flag with one.
+fn valued(string long, string short, string value, string hint, string help) -> Flag {
+    return new Flag(long, short, value, hint, help, false, false, false, Vec::new());
+}
+
+impl Flag {
+    pub fn repeated() -> Flag {
+        let f = self;
+        f.many = true;
+        return f;
+    }
+
+    pub fn unseen() -> Flag {
+        let f = self;
+        f.hidden = true;
+        return f;
+    }
+
+    pub fn optional() -> Flag {
+        let f = self;
+        f.joined = true;
+        return f;
+    }
+
+    pub fn not_with(Vec<string> names) -> Flag {
+        let f = self;
+        f.against = names;
+        return f;
+    }
+
+    /// What a command line that has it is asked by: the long name, or the short one.
+    pub fn name() -> string {
+        return if self.long != "" {
+            self.long
+        } else {
+            self.short
+        };
+    }
+
+    /// Each way to write it.
+    pub fn spellings() -> Vec<string> {
+        let out: Vec<string> = [];
+        if self.long != "" {
+            out.push("--" + self.long);
+        }
+        if self.short != "" {
+            out.push("-" + self.short);
+        }
+        return out;
+    }
+
+    /// As an error names it: `--root <DIR>`.
+    pub fn shown() -> string {
+        let first = self.spellings()[0];
+        if self.value == "" {
+            return first;
+        }
+        return if self.joined {
+            first + "[=<" + self.value + ">]"
+        } else {
+            first + " <" + self.value + ">"
+        };
+    }
+
+    /// The values there are, or none where any will do.
+    pub fn values() -> Vec<string> {
+        return values_of(self.hint);
+    }
+}
+
+/// A word that is no flag, like the file of `coil run`.
+class Word {
+    pub name: string,
+    pub hint: string,
+    pub help: string,
+    /// Whether it takes all that are left.
+    pub many: bool,
+    pub needed: bool,
+}
+
+impl Word {
+    /// As with a flag.
+    pub fn values() -> Vec<string> {
+        return values_of(self.hint);
+    }
+}
+
+/// The values that the hint of a flag or a word lists.
+fn values_of(string hint) -> Vec<string> {
+    if !hint.starts_with("values:") {
+        return [];
+    }
+    return hint.slice(7, hint.len()).unwrap_or("").split(",");
+}
+
+class Command {
+    pub name: string,
+    pub about: string,
+    /// Its other names.
+    pub aliases: Vec<string>,
+    pub flags: Vec<Flag>,
+    pub words: Vec<Word>,
+    pub commands: Vec<Command>,
+    /// What the help ends with.
+    pub after: string,
+    pub hidden: bool,
+    /// Whether another program gets all that follows, and reads it.
+    pub forwards: bool,
+    /// Whether what follows a `--` is for the program it runs.
+    pub runs: bool,
+}
+
+/// `--help`, which every command has.
+fn help_flag() -> Flag {
+    return switch("help", "h", "Print help");
+}
+
+impl Command {
+    pub static fn new(string name, string about) -> Command {
+        return new Command(
+            name,
+            about,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            "",
+            false,
+            false,
+            false,
+        );
+    }
+
+    /// Where the command `name` is among its commands, by any of its names.
+    pub fn index(string name) -> Option<int> {
+        for i in 0..self.commands.len() {
+            let c = self.commands[i];
+            if c.names().contains(name) {
+                return Option::Some(i);
+            }
+        }
+        return Option::None;
+    }
+
+    /// The command at `path` below this one.
+    pub fn at(Vec<string> path) -> Option<Command> {
+        let c = self;
+        for name in path {
+            let i = c.index(name)?;
+            c = c.commands[i];
+        }
+        return Option::Some(c);
+    }
+
+    /// Its flag `--name`, or `-name` where it is not `long`.
+    pub fn spelled(string name, bool long) -> Option<Flag> {
+        for f in self.all_flags() {
+            if name != "" &&
+               name == if long {
+                f.long
+            } else {
+                f.short
+            } {
+                return Option::Some(f);
+            }
+        }
+        return Option::None;
+    }
+
+    /// Its flags with `--help`, which it may have itself.
+    pub fn all_flags() -> Vec<Flag> {
+        let out = self.flags;
+        let help = help_flag();
+        for f in out {
+            if f.long == help.long {
+                return out;
+            }
+            if f.short == help.short {
+                help.short = "";
+            }
+        }
+        out.push(help);
+        return out;
+    }
+
+    /// Those that the help and a shell name.
+    pub fn seen_flags() -> Vec<Flag> {
+        let out: Vec<Flag> = [];
+        for f in self.all_flags() {
+            if !f.hidden {
+                out.push(f);
+            }
+        }
+        return out;
+    }
+
+    pub fn seen_commands() -> Vec<Command> {
+        let out: Vec<Command> = [];
+        for c in self.commands {
+            if !c.hidden {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+
+    /// Its name and the other ones.
+    pub fn names() -> Vec<string> {
+        let out: Vec<string> = [self.name];
+        for a in self.aliases {
+            out.push(a);
+        }
+        return out;
+    }
+}

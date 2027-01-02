@@ -1,0 +1,117 @@
+// The programs that are no part of `coil` and that it runs: `coil fmt` is `coil-fmt`.
+use command::model::Command;
+use command::spec::ASK;
+use command::spec::read_spec;
+use command::spec::with_those_of;
+use env::var;
+use io::fs::is_file;
+use process;
+use process::ProcessError;
+use target;
+use text::{Joined, Searchable, Text};
+
+/// Tells a tool which `coil` runs it.
+const PARENT: string = "COIL_PARENT_EXE";
+
+/// What the file of a program ends with on this system.
+fn ending() -> string {
+    comptime if target::os() == "windows" {
+        return ".exe";
+    } else {
+        return "";
+    }
+}
+
+/// The folder of the file `path`.
+fn folder(string path) -> string {
+    let parts = path.replace_all("\\", "/").split("/");
+    parts.pop();
+    return parts.join("/");
+}
+
+/// Where the program `name` is: in the folder `own` of this `coil`, in the folder `bin` of
+/// `home`, where `spool setup` puts it, or in one of `path`.
+fn find(string name, string own, string home, string path) -> Option<string> {
+    let places: Vec<string> = [own, home + "/bin"];
+    let between = if ending() == "" {
+        ":"
+    } else {
+        ";"
+    };
+    for p in path.split(between) {
+        places.push(p);
+    }
+    for p in places {
+        let at = p + "/" + name + ending();
+        if p != "" && is_file(at).unwrap_or(false) {
+            return Option::Some(at);
+        }
+    }
+    return Option::None;
+}
+
+/// `find` with what the environment says. `own` is the file of this `coil`.
+fn installed(string name, string own) -> Option<string> {
+    let home = var("COIL_HOME").unwrap_or("");
+    if home == "" {
+        home = var("HOME").unwrap_or(var("USERPROFILE").unwrap_or("")) + "/.coil";
+    }
+    return find(name, folder(own), home, var("PATH").unwrap_or(""));
+}
+
+/// The program behind `coil NAME`, and what installs it.
+fn program_of(string name) -> (string, string) {
+    if name == "wire" {
+        return (
+            "wire",
+            "`coil wire` runs wire, the build tool, which is not installed:\n`spool setup` installs it into ~/.coil/bin (https://github.com/ardax-corp/wire)",
+        );
+    }
+    return (
+        "coil-" + name,
+        "`coil " + name + "` runs `coil-" + name + "`, which is not installed:\n`spool setup --tools-only` installs it into ~/.coil/bin (https://github.com/ardax-corp/spool)",
+    );
+}
+
+/// Runs the program behind `coil NAME` with `args`, and gives the status it ended with.
+fn run_tool(string name, Vec<string> args, string own) -> Result<int, string> {
+    let (program, missing) = program_of(name);
+    let at = match installed(program, own) {
+        Option::Some(at) => at,
+        Option::None => {
+            raise missing;
+        },
+    };
+    let c = process::Command::new(at);
+    c.args(args);
+    c.env(PARENT, own);
+    return match c.status() {
+        Result::Ok(status) => Result::Ok(status),
+        Result::Err(_) => Result::Err("coil: failed to run `" + at + "`"),
+    };
+}
+
+/// `coil`'s command line `root` with what the tools that read their own say of theirs, where
+/// they are installed.
+fn with_tools(Command root, string own) -> Command {
+    for i in 0..root.commands.len() {
+        let name = root.commands[i].name;
+        if !root.commands[i].forwards || name == "wire" {
+            continue;
+        }
+        let (program, _) = program_of(name);
+        if let Option::Some(at) = installed(program, own) {
+            let c = process::Command::new(at);
+            c.arg(ASK);
+            c.env(PARENT, own);
+            if let Result::Ok(said) = c.output() {
+                if said.status == 0 {
+                    if let Result::Ok(theirs) = read_spec(said.stdout, root) {
+                        root.commands[i] = with_those_of(root.commands[i], theirs);
+                    }
+                }
+            }
+        }
+    }
+    return root;
+}

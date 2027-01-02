@@ -1,0 +1,401 @@
+// What code that runs while compiling came to, kept in a folder for the next build
+// (`--comptime-cache`): the value of a `const` and what a macro or a `comptime` block wrote.
+//
+// Only what looked at files, the environment or another machine is kept, as anything else
+// comes to the same each time, and nothing that wrote files is, as a build that finds it
+// would not write them. `docs/internals/macros.md` has the rules.
+//
+// A file is named after all that decides what is in it: the code, the modules that it uses,
+// and what it may do. In it are also the files that were read, each with a digest of what was
+// there, and the names of environment variables and of hosts, but no value of them.
+use collections::map::HashMap;
+use collections::sort;
+use collections::vec::VecEq;
+use compiler::digest::sha256;
+use compiler::heap::ARRAY;
+use compiler::heap::CASE;
+use compiler::heap::INSTANCE;
+use compiler::heap::TEXT;
+use compiler::heap::Heap;
+use compiler::heap::is_object;
+use compiler::load::Module;
+use compiler::outside::Access;
+use compiler::outside::Keeping;
+use compiler::outside::digest_at;
+use compiler::outside::Grant;
+use compiler::outside::from_here;
+use compiler::outside::whole;
+use compiler::program::Program;
+use compiler::target::Target;
+use compiler::types::ClassDef;
+use clock::wall_nanos;
+use conv::parse_int;
+use env::var;
+use io::file::read_text;
+use io::file::write_text;
+use io::fs::create_dir_all;
+use io::fs::remove_file;
+use io::fs::rename;
+use string::to_bytes;
+use text::{Joined, Searchable, Text};
+
+/// What a file begins with. It changes with what stands in one and with what its name is
+/// made from.
+const MARK: string = "coil result 1\n";
+
+/// What came of something, and what it looked at.
+class Entry {
+    /// As in `const a::B`.
+    pub name: string,
+    pub log: Vec<Access>,
+    pub value: string,
+}
+
+/// The folder, or "" for none.
+fn place_of(Keeping keeps) -> string {
+    if !keeps.on || keeps.folder != "" {
+        return keeps.folder;
+    }
+    for (name, below) in [
+        ("XDG_CACHE_HOME", "/coil/comptime"),
+        ("HOME", "/.cache/coil/comptime"),
+        ("USERPROFILE", "/.cache/coil/comptime"),
+    ] {
+        let at = var(name).unwrap_or("");
+        if at != "" {
+            return at + below;
+        }
+    }
+    return "";
+}
+
+/// What is kept as `key`, where each file that it read is as it was.
+fn found(Keeping keeps, string key) -> Option<Entry> {
+    let e = decoded(read_text(place_of(keeps) + "/" + key + ".entry").ok()?)?;
+    for a in e.log {
+        if a.kind == "read" && digest_at(whole(a.what)) != a.digest {
+            return Option::None;
+        }
+    }
+    return Option::Some(e);
+}
+
+/// Whether `e` stands. With `--comptime-refresh` only what it has from files does.
+fn stands(Keeping keeps, Entry e) -> bool {
+    for a in e.log {
+        if keeps.refresh && a.kind != "read" {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Keeps `e` as `key` if it is worth it. What cannot be written is computed again some
+/// time.
+fn keep(Keeping keeps, string key, Entry e) {
+    let place = place_of(keeps);
+    if place == "" || !is_worth(e.log) || create_dir_all(place).is_err() {
+        return;
+    }
+    let path = place + "/" + key + ".entry";
+    let part = path + "." + wall_nanos().show();
+    if write_text(part, encoded(e)).is_ok() && rename(part, path).is_err() {
+        let _ = remove_file(part);
+    }
+}
+
+fn is_worth(Vec<Access> log) -> bool {
+    for a in log {
+        if a.kind == "write" {
+            return false;
+        }
+    }
+    return log.len() > 0;
+}
+
+// -------------------------------------------------------------------- keys
+
+/// The name for what `kind` (`const`, `macro` or `block`) `name` comes to for `input`, where
+/// `sources` stands for its code and `may` is what that and what it uses may do.
+fn key_of(
+    string kind,
+    string name,
+    Vec<Grant> may,
+    string input,
+    string sources,
+    Target t,
+) -> string {
+    let grants: Vec<string> = [];
+    for g in may {
+        grants
+            .push(
+                g.module + "=" + g.kind + "=" + if g.kind == "read" || g.kind == "write" {
+                    from_here(whole(g.what))
+                } else {
+                    g.what
+                },
+            );
+    }
+    let defines: Vec<string> = [];
+    for (n, v) in t.defines {
+        defines.push(n + "=" + v);
+    }
+    let out = "";
+    for part in [
+        MARK,
+        kind,
+        name,
+        input,
+        sources,
+        t.os,
+        t.arch,
+        t.env,
+        t.family,
+        sort(grants).join("\n"),
+        defines.join("\n"),
+    ] {
+        out = put(out, part);
+    }
+    return sha256(to_bytes(out));
+}
+
+/// Whether code for which there are the grants `may` looks at anything whose results are to be
+/// kept.
+fn looks(Vec<Grant> may, Target t) -> bool {
+    return may.len() > 0 && place_of(t.keeps) != "";
+}
+
+/// Stands for the source of `modules[at]`, with what macros wrote there, and of the modules
+/// that it uses. `known` has those from before.
+fn sources_of(Vec<Module> modules, int at, HashMap<string, string> known) -> string {
+    let m = modules[at];
+    if m.path != "" {
+        if let Option::Some(d) = known.get(m.path) {
+            return d;
+        }
+        // Modules that use each other are a mistake, which something else finds.
+        known.insert(m.path, "");
+    }
+    let out = put(put("", m.path), m.whole) + used_by(modules, at, known);
+    let digest = sha256(to_bytes(out));
+    if m.path != "" {
+        if m.open {
+            known.remove(m.path);
+        } else {
+            known.insert(m.path, digest);
+        }
+    }
+    return digest;
+}
+
+/// The same for what `modules[at]` uses alone.
+fn used_by(Vec<Module> modules, int at, HashMap<string, string> known) -> string {
+    let out: Vec<string> = [];
+    for x in modules[at].imports {
+        if x.module >= 0 {
+            let d = sources_of(modules, x.module, known);
+            if !out.contains(d) {
+                out.push(d);
+            }
+        }
+    }
+    return sort(out).join("");
+}
+
+// -------------------------------------------------------------------- text
+
+fn put(string out, string text) -> string {
+    return out + text.len().show() + ":" + text;
+}
+
+fn encoded(Entry e) -> string {
+    let out = put(MARK, e.name) + e.log.len().show() + ":";
+    for a in e.log {
+        out = put(put(put(out, a.kind), a.what), a.digest);
+    }
+    return put(out, e.value);
+}
+
+fn decoded(string text) -> Option<Entry> {
+    if !text.starts_with(MARK) {
+        return Option::None;
+    }
+    let r = new Reader(text, MARK.len());
+    let name = r.text()?;
+    let log: Vec<Access> = [];
+    for _ in 0..r.number()? {
+        let kind = r.text()?;
+        let what = r.text()?;
+        log.push(new Access(kind, what, r.text()?));
+    }
+    let value = r.text()?;
+    return if r.at == text.len() {
+        Option::Some(new Entry(name, log, value))
+    } else {
+        Option::None
+    };
+}
+
+shared class Reader {
+    all: string,
+    pub at: int,
+}
+
+impl Reader {
+    /// The number up to the next `:`.
+    pub fn number() -> Option<int> {
+        let from = self.at;
+        while self.at < self.all.len() && self.all[self.at] as int != 58 {
+            self.at += 1;
+        }
+        self.at += 1;
+        return parse_int(self.all.slice(from, self.at - 1).ok()?).ok();
+    }
+
+    pub fn text() -> Option<string> {
+        let n = self.number()?;
+        if n < 0 || n > self.all.len() - self.at {
+            return Option::None;
+        }
+        self.at += n;
+        return self.all.slice(self.at - n, self.at).ok();
+    }
+}
+
+// -------------------------------------------------------------------- values
+
+/// The value `words` as text: each object behind those it has. What a number in an object
+/// means only in this program is there by name: the function that runs before it goes, and the
+/// type that an object of a trait has (`cells`, by object).
+fn value_text(Vec<int> words, Heap heap, HashMap<int, string> cells, Program program) -> string {
+    let w = new Writer(heap, cells, program, HashMap::new(), Vec::new());
+    let roots = "";
+    for x in words {
+        roots = roots + w.word(x);
+    }
+    return w.out.len().show() + ":" + w.out.join("") + words.len().show() + ":" + roots;
+}
+
+shared class Writer {
+    heap: Heap,
+    cells: HashMap<int, string>,
+    program: Program,
+    /// The place of each object in `out`.
+    places: HashMap<int, int>,
+    pub out: Vec<string>,
+}
+
+impl Writer {
+    /// A number, or `o` and the number of an object, twice that and one more where the low
+    /// bit of the word is set.
+    pub fn word(int x) -> string {
+        if !is_object(x) {
+            return put("", x.show());
+        }
+        let own = x & ~1;
+        if !self.places.contains(own) {
+            let o = self.heap.at(own);
+            let words = "";
+            let cell = self.cells.get(own).unwrap_or("");
+            for i in 0..o.words.len() {
+                words = words + if i == 0 && cell != "" {
+                    put("", "c" + cell)
+                } else {
+                    self.word(o.words[i])
+                };
+            }
+            let before = if o.kind == INSTANCE && o.tag > 0 {
+                function_name(self.program, o.tag - 1)
+            } else {
+                ""
+            };
+            let tag = if before == "" {
+                o.tag
+            } else {
+                0
+            };
+            let text = o.kind.show() + ":" + tag.show() + ":" + o.width.show() + ":" +
+                       (o.shared_ as int).show() + ":";
+            self.places.insert(own, self.out.len());
+            self.out.push(put(put(text, before), o.text) + o.words.len().show() + ":" + words);
+        }
+        return put("", "o" + (self.places.get(own).unwrap_or(0) * 2 + (x & 1)).show());
+    }
+}
+
+/// A name that no other function has.
+fn function_name(Program program, int f) -> string {
+    return program.functions[f].name + "<" + program.functions[f].types + ">";
+}
+
+/// The words of a value that `value_text` wrote, with its objects in `heap`; none when the
+/// program has not got what it needs.
+fn value_of(string text, Heap heap, Vec<ClassDef> classes, Program program) -> Option<Vec<int>> {
+    let r = new Reader(text, 0);
+    let made: Vec<int> = [];
+    for _ in 0..r.number()? {
+        let kind = r.number()?;
+        let tag = r.number()?;
+        let width = r.number()?;
+        let second = r.number()? == 1;
+        let before = r.text()?;
+        let own = r.text()?;
+        let words: Vec<int> = [];
+        for _ in 0..r.number()? {
+            words.push(word_of(r.text()?, made, classes)?);
+        }
+        if before != "" {
+            tag = 0;
+            for f in 0..program.functions.len() {
+                if function_name(program, f) == before {
+                    tag = f + 1;
+                }
+            }
+            if tag == 0 {
+                return Option::None;
+            }
+        }
+        if kind != TEXT && kind != ARRAY && kind != INSTANCE && kind != CASE {
+            return Option::None;
+        }
+        let at = if kind == TEXT {
+            heap.text(own)
+        } else if kind == CASE && words.len() == 0 {
+            heap.unit(tag)
+        } else {
+            heap.object(kind, tag, width, words)
+        };
+        if second {
+            heap.at(at).shared_ = true;
+        }
+        made.push(at);
+    }
+    let out: Vec<int> = [];
+    for _ in 0..r.number()? {
+        let w = word_of(r.text()?, made, classes)?;
+        // The place where it stands has a count of it.
+        heap.inc(w);
+        out.push(w);
+    }
+    return Option::Some(out);
+}
+
+fn word_of(string text, Vec<int> made, Vec<ClassDef> classes) -> Option<int> {
+    let rest = text.slice(1, text.len()).ok()?;
+    if text.starts_with("c") {
+        for c in classes {
+            if c.name == rest && c.tag >= 0 {
+                return Option::Some(c.tag);
+            }
+        }
+        return Option::None;
+    }
+    if text.starts_with("o") {
+        let n = parse_int(rest).ok()?;
+        if n < 0 || n / 2 >= made.len() {
+            return Option::None;
+        }
+        return Option::Some(made[n / 2] | n & 1);
+    }
+    return parse_int(text).ok();
+}

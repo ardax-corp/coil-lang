@@ -1,0 +1,152 @@
+// The machines that programs are made for, what links for them, and their processors.
+use armature::features::Features;
+use collections::vec::VecEq;
+use compiler::described::description;
+use compiler::target::target_of;
+use native::kits::Kit;
+use native::kits::flavor;
+use native::kits::for_lld;
+use native::linker::Linker;
+use native::linker::left_out;
+use native::linker::version_script;
+use native::machine::Machine;
+use native::processor::features_of;
+use tests::assert;
+use text::{Joined, Searchable};
+
+const KIT: string = "# a kit
+format = 1
+triple = \"x86_64-unknown-linux-musl\"
+coil_build_id = \"1-2\"
+lld_flavor = \"elf\"
+pre = [\"crt1.o\", # the start
+    \"crti.o\"]
+libs = [\"libc.a\"]
+post = [\"crtn.o\"]
+system = [\"m\"]
+";
+
+fn why<T>(Result<T, string> r) -> string {
+    return match r {
+        Result::Ok(_) => "",
+        Result::Err(why) => why,
+    };
+}
+
+test("a kit is around the program") {
+    let t = target_of(["--target", "x86_64-unknown-linux-musl"])?;
+    let kit = Kit::of("/k", KIT)?;
+    let line = kit.arguments(t, ["app.o", "a.a"], "app", "", "debug", ["--more"]).join(" ");
+    assert!(
+        line == "-flavor gnu -static --gc-sections --eh-frame-hdr -z noexecstack --build-id -o app -L/k /k/crt1.o /k/crti.o app.o a.a --start-group /k/libc.a -lm --end-group /k/crtn.o --strip-debug --more",
+        line,
+    );
+    let android = target_of(["--target", "aarch64-linux-android"])?;
+    let line = kit.arguments(android, ["app.o"], "out/libapp.so", "names", "all", []).join(" ");
+    assert!(line.contains("-shared -soname libapp.so --version-script=names --gc-sections"), line);
+    assert!(line.contains(" max-page-size=16384 ") && line.ends_with(" --strip-all"), line);
+    let mac = target_of(["--target", "aarch64-apple-darwin"])?;
+    let kit = Kit::of("/k", KIT.split("elf").join("macho"))?;
+    let line = kit.arguments(mac, ["app.o"], "app", "", "all", []).join(" ");
+    assert!(line.starts_with("-flavor darwin -arch arm64 -platform_version macos 11.0 11.0"), line);
+    assert!(!line.contains("--start-group") && line.ends_with("/k/crtn.o -S -x"), line);
+}
+
+test("what is wrong with a kit is told") {
+    for (from, to, want) in [
+        ("format = 1", "format = 2", "format 2"),
+        ("format = 1\n", "", "missing `format`"),
+        ("triple", "tripel", "missing `triple`"),
+        ("\"elf\"", "\"pe\"", "unknown lld_flavor `pe`"),
+        ("libc.a", "../libc.a", "`../libc.a` is not a file in the kit"),
+        ("crtn.o", "/crtn.o", "`/crtn.o` is not a file in the kit"),
+        ("[\"m\"]", "3", "`system` is not a list"),
+        ("[\"m\"]", "[3]", "line 10: `system`: expected a string or `]`"),
+        ("[\"m\"]", "[\"m]", "line 10: unterminated string"),
+        ("[\"m\"]", "[] x", "line 10: more after the value of `system`"),
+        ("system", "libs", "`libs` is given twice"),
+    ] {
+        let said = why(Kit::of("/k", KIT.split(from).join(to)));
+        assert!(said.contains(want), want + ": " + said);
+    }
+}
+
+const BOARD: string = "format = 1
+name = \"my-board\"
+arch = \"aarch64\"
+object = \"elf\"
+c_abi = \"aapcs64\"
+cpu = [\"has_lse\"]
+os_name = \"myos\"
+";
+
+test("a file describes a machine") {
+    let d = description("b.toml", BOARD, ["host"])?;
+    assert!(d.name == "my-board" && d.os == "myos" && d.env == "" && d.cpu.len() == 1);
+    for (from, to, want) in [
+        ("os_name", "os", "unknown key `os`"),
+        ("my-board", "My-board", "use lowercase letters, digits and `_` or `-`"),
+        ("\"myos\"", "\"my-os\"", "use lowercase letters, digits and `_`"),
+        ("my-board", "taken", "already has"),
+        ("\"elf\"", "\"coff\"", "coil cannot build `coff` objects with `aapcs64` for `aarch64`"),
+        ("\"elf\"", "\"pe\"", "elf, macho or coff"),
+        ("has_lse", "a,b", "is not a feature name"),
+    ] {
+        let said = why(description("b.toml", BOARD.split(from).join(to), ["taken"]));
+        assert!(said.contains(want), want + ": " + said);
+    }
+}
+
+test("the machines that other ones link for") {
+    for (triple, want) in [
+        ("x86_64-unknown-linux-gnu", ""),
+        ("aarch64-unknown-linux-musl", "elf"),
+        ("x86_64-linux-android", "elf"),
+        ("x86_64-apple-darwin", "macho"),
+        ("x86_64-pc-windows-gnu", "mingw"),
+        ("x86_64-pc-windows-msvc", ""),
+        ("aarch64-apple-ios", ""),
+    ] {
+        assert!(flavor(target_of(["--target", triple])?) == want, triple);
+        assert!(why(Machine::asked(["--target", triple], "baseline")) == "", triple);
+    }
+    let said = why(target_of(["--target", "sparc-sun-solaris"]));
+    assert!(said.contains("unknown target `sparc-sun-solaris`; one of: x86_64-unknown-linux-gnu"));
+    let t = target_of(["--target", "x86_64-pc-windows-msvc"])?;
+    let none = Linker::of(t, false, "", "", "debug");
+    assert!(none.why.contains("builds only on") && none.why.contains("set `CC`"), none.why);
+    assert!((Linker::of(t, false, "mine", "", "debug")).why == "");
+}
+
+test("flags for the linker of a C compiler are for lld too") {
+    let all = for_lld(["-Wl,-rpath,$ORIGIN", "-L/x", "-Xlinker", "--z"]).join(" ");
+    assert!(all == "-rpath $ORIGIN -L/x --z", all);
+    assert!(left_out("none", "linux").len() == 0 && left_out("all", "macos").len() == 2);
+    assert!(version_script(["a"]) == "{\n  global:\n    a;\n  local:\n    *;\n};\n");
+}
+
+test("what a processor has") {
+    let pc = target_of(["--target", "x86_64-unknown-linux-gnu"])?;
+    let arm = target_of(["--target", "aarch64-unknown-linux-gnu"])?;
+    for (word, want) in [
+        ("x86-64", ""),
+        ("x86-64-v2", "popcnt"),
+        ("x86-64-v3", "popcnt+lzcnt+bmi1+bmi2"),
+        ("znver3", "popcnt+lzcnt+bmi1+bmi2"),
+        ("has_popcnt, has_avx2", "popcnt"),
+        ("baseline", "popcnt+lzcnt+bmi1+bmi2"),
+    ] {
+        let has = (Features::of(features_of(word, pc, true)?)).names();
+        assert!(has == want, word + ": " + has);
+    }
+    assert!((Features::of(features_of("has_lse,has_fp16", arm, false)?)).names() == "lse");
+    assert!((features_of("baseline", arm, false)?).len() == 0);
+    assert!(why(features_of("no-such-cpu", pc, true)).contains("--target-cpu no-such-cpu"));
+    assert!(why(features_of("bmi1", arm, true)).contains("for aarch64"));
+    assert!(why(features_of("native", arm, false)).contains("--target-cpu native"));
+    let machine = Machine::asked(
+        ["--target", "x86_64-unknown-linux-gnu", "--target-cpu", "bmi1"],
+        "",
+    )?;
+    assert!(machine.name() == "x86_64-linux-gnu+bmi1", machine.name());
+}

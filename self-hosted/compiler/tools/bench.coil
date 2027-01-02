@@ -5,6 +5,7 @@
 // With RUNS 0 it compiles the one FILE once and does nothing else, for a count
 // of instructions and memory.
 use clock::mono_nanos;
+use compiler::packages::no_packages;
 use compiler::check::check;
 use compiler::program::Program;
 use compiler::compile::compile;
@@ -30,9 +31,15 @@ fn main() {
         let best = [9223372036854775807, 9223372036854775807, 9223372036854775807];
         for _ in 0..runs {
             let start = mono_nanos();
-            let loader = read(source, none, this_target(), Option::None);
+            let target = this_target();
+            let loader = read(source, none, target, target.packages.entry, Option::None);
             loader.cycles();
-            let parsed = new Modules(loader.modules, loader.next_id, this_target().may);
+            let parsed = new Modules(
+                loader.modules,
+                loader.next_id,
+                this_target().may,
+                no_packages(),
+            );
             let after = mono_nanos();
             best[0] = least(best[0], after - start);
             let checked = check(parsed);

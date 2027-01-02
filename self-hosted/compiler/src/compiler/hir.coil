@@ -158,6 +158,8 @@ enum Kind {
     Done(int),
     /// Ends the program with a message.
     Panic(int),
+    /// The same where the program does not ask for it, so that the report has the calls.
+    Fail(int),
     /// The panic of a `requires` clause, which names the caller.
     Blame(int),
     Match(int, Vec<Arm>),
@@ -291,6 +293,9 @@ fn below(Kind k) -> Vec<int> {
             out = args;
         },
         Kind::Panic(a) => {
+            out = [a];
+        },
+        Kind::Fail(a) => {
             out = [a];
         },
         Kind::Yield(a) => {

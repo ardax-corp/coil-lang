@@ -12,6 +12,7 @@ use io::fs::is_dir;
 use io::fs::list_dir;
 use io::fs::remove_dir_all;
 use io::sync::eprintln;
+use io::sync::print;
 use io::sync::println;
 use link::build::Builder;
 use link::build::load;
@@ -50,7 +51,6 @@ use native::jit::Loaded;
 use native::jit::loaded;
 use native::jit::open_libraries;
 use native::json::or_null;
-use native::json::quoted;
 use native::kept::int_at;
 use native::kept::put_int;
 use native::kept::put_text;
@@ -59,11 +59,14 @@ use native::order::Numbers;
 use native::order::hex;
 use native::order::number_of;
 use native::order::seed_in;
+use native::libraries::Libraries;
 use native::runtimes::Runtimes;
 use native::system::page_size;
 use native::system::scratch;
 use string::{format, from_bytes, slice_bytes, to_bytes};
 use syntax::ast::Item;
+use syntax::report::Form;
+use syntax::report::quoted;
 use target;
 use text::{Joined, Searchable, Text};
 
@@ -83,11 +86,11 @@ const AT_WORK: string = "--at-work";
 
 /// How the tests run.
 class Suite {
-    /// The arguments of the command.
+    /// The name of the command and its flags.
     argv: Vec<string>,
     pub make: Builder,
     pub runtimes: Runtimes,
-    pub libraries: Vec<string>,
+    pub libraries: Libraries,
     /// The files and folders that were named.
     pub paths: Vec<string>,
     pub jobs: int,
@@ -459,7 +462,7 @@ impl Suite {
     pub static fn of(
         Vec<string> argv,
         Vec<string> paths,
-        Vec<string> libraries,
+        Libraries libraries,
         Builder make,
         Runtimes runtimes,
     ) -> Result<Suite, string> {
@@ -618,12 +621,13 @@ impl Suite {
         );
         out.push(self.coverage.show());
         out.push(self.docs.show());
+        out.push(self.paths.join("\n"));
         return out;
     }
 
     /// Makes this the suite of the process that asked for `job`.
     pub fn take(Vec<string> job) -> Result<unit, string> {
-        let n = job.len() - 4;
+        let n = job.len() - 5;
         self.runtimes.kept = job[n];
         self.seed = if job[n + 1] == "" {
             Option::None
@@ -634,6 +638,7 @@ impl Suite {
             self.count_lines();
         }
         self.docs = job[n + 3] == "true";
+        self.paths = job[n + 4].split("\n");
         return Result::Ok(());
     }
 
@@ -648,18 +653,17 @@ impl Suite {
     /// Runs a test in another process, for as many milliseconds at most if not 0: number `n`,
     /// or `main` with -1.
     pub fn case(Ready program, string file, string name, int n, string at, int millis) -> Case {
-        let libraries = self.libraries;
         let at_work = AT_WORK;
-        let words = fn () use (program, libraries, file, n, at, at_work) {
+        let words = fn () use (program, file, n, at, at_work) {
             let program = match program {
                 Ready::Here(program) => program,
                 Ready::Module(_) => {
-                    raise "modules of WebAssembly do not run with `test` on Windows yet";
+                    raise "`coil test` does not run modules of WebAssembly on Windows yet";
                 },
             };
             if program.file == "" {
                 let plan = program.plan ?? panic "a program without an image";
-                write_program(at + ".image", plan, libraries)?;
+                write_program(at + ".image", plan, program.libraries)?;
                 program.file = at + ".image";
             }
             let (counts, many) = match program.counters {
@@ -800,32 +804,44 @@ impl Suite {
         return out;
     }
 
-    /// The program, ready to run.
-    pub fn ready(Linked l) -> Result<Ready, string> {
+    /// The program of `file`, ready to run.
+    pub fn ready(Linked l, string file) -> Result<Ready, string> {
         if self.host.len() > 0 {
             let code = self.runtimes.object(l, self.make.faster)?;
             return Result::Ok(Ready::Module(Hosted::new(code, self.host)));
         }
-        let image = self.runtimes.image(l, self.make.faster, page_size())?;
-        return Result::Ok(Ready::Here(loaded(image)?));
+        let libraries = self.opened(l, file)?;
+        let program = loaded(self.runtimes.image(l, self.make.faster, page_size())?)?;
+        program.libraries = libraries;
+        return Result::Ok(Ready::Here(program));
+    }
+
+    /// Opens the libraries of the program of `file`, and says which.
+    fn opened(Linked l, string file) -> Result<Vec<string>, string> {
+        let libraries = self.libraries.to_open(l, file)?;
+        open_libraries(libraries)?;
+        return Result::Ok(libraries);
     }
 
     /// The same, where the functions have no more values on the stack than the `// @spills` of
     /// `source` allow. Those are for the code as it is made without other wishes.
-    fn within(Linked l, string source) -> Result<Ready, string> {
+    fn within(Linked l, string source, string file) -> Result<Ready, string> {
         let most = budgets(source)?;
         if most.len() == 0 ||
            !self.make.faster ||
            !self.make.is_plain() ||
            self.cells.len() > 0 ||
            !self.runtimes.counts() {
-            return self.ready(l);
+            return self.ready(l, file);
         }
+        let libraries = self.opened(l, file)?;
         let (plan, counts) = self.runtimes.counted(l, true, page_size())?;
         if let Option::Some(why) = past(most, counts) {
             raise why;
         }
-        return Result::Ok(Ready::Here(loaded(plan)?));
+        let program = loaded(plan)?;
+        program.libraries = libraries;
+        return Result::Ok(Ready::Here(program));
     }
 
     /// Whether `file` is not below what was named: one of the project that a test uses, of
@@ -852,10 +868,18 @@ impl Suite {
     pub fn ran(Linked l, string source, string file, string at) -> Told {
         let out = nothing_told();
         let used = self.is_used(file);
-        if used && l.titles.len() == 0 {
+        // One with no `main` and no statics either, such as a file of macros, had only to
+        // compile.
+        if l.titles.len() == 0 && (used || l.is_library() && l.startup.len() == 0) {
             return out;
         }
-        let program = match self.within(l, source) {
+        if l.titles.len() == 0 && l.is_library() {
+            return match self.make.linked_text(file, source + "\n\nfn main() {}\n") {
+                Result::Ok(whole) => self.ran(whole, source, file, at),
+                Result::Err(said) => as_a_whole(false, "", said),
+            };
+        }
+        let program = match self.within(l, source, file) {
             Result::Ok(program) => program,
             Result::Err(why) => {
                 return as_a_whole(false, why, "");
@@ -998,7 +1022,7 @@ impl Suite {
                 if l.main.is_none() {
                     return no("example has no `main` to run", "");
                 }
-                self.ready(l)
+                self.ready(l, file)
             },
             Result::Err(said) => {
                 return if e.mode == Mode::CompileFail {
@@ -1042,7 +1066,6 @@ impl Suite {
     /// Runs all and tells of each file.
     pub fn all() -> Result<Report, string> {
         let files = self.files()?;
-        open_libraries(self.libraries)?;
         self.make.prepare()?;
         let report = new Report(self, 0, 0, 0, 0, 0, [], Coverage::new(Project::here()));
         report.begin(files.len());
@@ -1311,6 +1334,11 @@ impl Report {
                         told.why
                     },
                 );
+        }
+        if !s.json && s.make.form != Form::Pretty {
+            // A tool reads these, so they go out as they come.
+            let _ = print(told.said);
+            told.said = "";
         }
         let events: Vec<string> = [];
         for c in told.cases {

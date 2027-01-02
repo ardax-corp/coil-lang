@@ -1,0 +1,316 @@
+// The list of the C libraries that come with a program, with the hash of each file, which
+// `coil package` puts in the executable. Who downloads them reads it there with
+// `coil natives dump` (spool does).
+use armature::cache_digest::digest;
+use io::file::read_bytes;
+use io::fs::is_file;
+use string::{from_bytes, to_bytes};
+use syntax::report::quoted;
+use text::{Joined, Searchable, Text};
+
+/// A library that comes with a program (`--ffi-native`).
+class Native {
+    pub name: string,
+    pub package: string,
+    pub version: string,
+    /// The folder of its file.
+    pub path: string,
+    /// What it needs of the system, and how somebody gets that.
+    pub requires: Vec<string>,
+    pub hint: string,
+}
+
+/// The parts of `text` between commas. `\,` is a comma in one.
+fn fields(string text) -> Vec<string> {
+    let out: Vec<string> = [""];
+    for part in text.split(",") {
+        let last = out.len() - 1;
+        if out[last].ends_with("\\") {
+            out[last] = out[last].slice(0, out[last].len() - 1).unwrap_or("") + "," + part;
+        } else if last == 0 && out[0] == "" {
+            out[0] = part;
+        } else {
+            out.push(part);
+        }
+    }
+    return out;
+}
+
+/// What is before the first `=` of `text` and what behind it.
+fn halves(string text) -> Option<(string, string)> {
+    let parts = text.split("=");
+    if parts.len() < 2 {
+        return Option::None;
+    }
+    let first = parts[0];
+    return Option::Some((first, text.slice(first.len() + 1, text.len()).unwrap_or("")));
+}
+
+/// The library that `spec` tells of: `name=STEM,version=V,path=DIR` with `package=P`,
+/// `requires=a;b` and `requires-hint=TEXT` if it has those.
+fn native_of(string spec) -> Result<Native, string> {
+    let out = new Native("", "", "", "", [], "");
+    let wrong = "error: invalid value '" + spec + "' for '--ffi-native <SPEC>': ";
+    for field in fields(spec) {
+        let (key, value) = match halves(field) {
+            Option::Some(two) => two,
+            Option::None => {
+                raise wrong + "`" + field + "` is not key=value";
+            },
+        };
+        if key == "name" {
+            out.name = value;
+        } else if key == "package" {
+            out.package = value;
+        } else if key == "version" {
+            out.version = value;
+        } else if key == "path" {
+            out.path = value;
+        } else if key == "requires" {
+            for r in value.split(";") {
+                if r != "" {
+                    out.requires.push(r);
+                }
+            }
+        } else if key == "requires-hint" {
+            out.hint = value;
+        } else {
+            raise wrong + "unknown key `" + key + "`";
+        }
+    }
+    for (key, value) in [("name", out.name), ("version", out.version), ("path", out.path)] {
+        if value == "" {
+            raise wrong + "missing `" + key + "`";
+        }
+    }
+    if out.package == "" {
+        out.package = out.name;
+    }
+    return Result::Ok(out);
+}
+
+/// The name of the file of the library `name` on `os`.
+fn file_name(string name, string os) -> string {
+    return if os == "windows" {
+        name + ".dll"
+    } else if os == "macos" {
+        "lib" + name + ".dylib"
+    } else {
+        "lib" + name + ".so"
+    };
+}
+
+fn joined(string folder, string name) -> string {
+    return if folder == "" || name.starts_with("/") {
+        name
+    } else {
+        folder + (if folder.ends_with("/") {
+            ""
+        } else {
+            "/"
+        }) + name
+    };
+}
+
+/// The SHA-256 of `bytes`.
+fn sum_of_bytes(Vec<byte> bytes) -> string {
+    return digest(bytes);
+}
+
+/// What the list in an executable starts with. A zero ends it.
+const MARK: string = "\ncoil-natives";
+
+/// What comes behind that, apart from it so that this compiler does not look like a program
+/// with a list.
+const SECOND: string = " 1\n";
+
+/// A library and its file.
+class Entry {
+    pub native: Native,
+    pub file: string,
+    /// The SHA-256 and the size of the file, or "" where it is not there.
+    pub sum: string,
+    pub size: int,
+}
+
+class Natives {
+    pub os: string,
+    pub arch: string,
+    pub entries: Vec<Entry>,
+}
+
+impl Natives {
+    /// The files of `all` for a program on `os` and `arch`.
+    pub static fn of(Vec<Native> all, string os, string arch) -> Result<Natives, string> {
+        let out = new Natives(os, arch, []);
+        for n in all {
+            let file = file_name(n.name, os);
+            let at = joined(n.path, file);
+            let e = new Entry(n, file, "", 0);
+            if let Result::Ok(bytes) = read_bytes(at) {
+                e.sum = sum_of_bytes(bytes);
+                e.size = bytes.len();
+            } else if is_file(at).unwrap_or(false) {
+                raise "--ffi-native `" + n.name + "`: cannot read `" + at + "`";
+            }
+            out.entries.push(e);
+        }
+        return Result::Ok(out);
+    }
+
+    /// As an executable has it.
+    pub fn packed() -> string {
+        let out = MARK + SECOND + self.os + "\t" + self.arch + "\n";
+        for e in self.entries {
+            let n = e.native;
+            let parts = [
+                n.name,
+                n.package,
+                n.version,
+                e.file,
+                e.sum,
+                e.size.show(),
+                n.requires.join(";"),
+                n.hint,
+            ];
+            for i in 0..parts.len() {
+                out += parts[i].replace_all("\t", " ").replace_all("\n", " ") + (if i ==
+                                                                                    parts.len() - 1 {
+                    "\n"
+                } else {
+                    "\t"
+                });
+            }
+        }
+        return out;
+    }
+
+    /// The list in the executable `bytes`.
+    pub static fn inside(Vec<byte> bytes) -> Option<Natives> {
+        let mark = to_bytes(MARK + SECOND);
+        let at = 0;
+        while at + mark.len() <= bytes.len() {
+            let same = 0;
+            while same < mark.len() && bytes[at + same] == mark[same] {
+                same += 1;
+            }
+            if same == mark.len() {
+                break;
+            }
+            at += 1;
+        }
+        let text: Vec<byte> = [];
+        let i = at + mark.len();
+        while i < bytes.len() && bytes[i] as int != 0 {
+            text.push(bytes[i]);
+            i += 1;
+        }
+        let lines = from_bytes(text).unwrap_or("").split("\n");
+        let machine = lines[0].split("\t");
+        if machine.len() != 2 {
+            return Option::None;
+        }
+        let out = new Natives(machine[0], machine[1], []);
+        for line in lines {
+            let parts = line.split("\t");
+            if parts.len() == 8 {
+                let n = new Native(parts[0], parts[1], parts[2], "", [], parts[7]);
+                for r in parts[6].split(";") {
+                    if r != "" {
+                        n.requires.push(r);
+                    }
+                }
+                out.entries.push(new Entry(n, parts[3], parts[4], number(parts[5])));
+            }
+        }
+        return Option::Some(out);
+    }
+
+    /// A line for each: the package, the version, the file, its hash and its size. One whose
+    /// file is not there has `missing` in a field behind empty ones.
+    pub fn tsv() -> string {
+        let out = "# os=" + self.os + "\n# arch=" + self.arch + "\n";
+        for e in self.entries {
+            out += e.native.package + "\t" + e.native.version + "\t" + e.file + "\t";
+            out += if e.sum == "" {
+                "\t\tmissing\n"
+            } else {
+                e.sum + "\t" + e.size.show() + "\n"
+            };
+        }
+        return out;
+    }
+
+    pub fn json() -> string {
+        let all: Vec<string> = [];
+        for e in self.entries {
+            let n = e.native;
+            let requires: Vec<string> = [];
+            for r in n.requires {
+                requires.push(quoted(r));
+            }
+            let text = "";
+            for (key, value) in [
+                ("package", quoted(n.package)),
+                ("version", quoted(n.version)),
+                ("stem", quoted(n.name)),
+                ("filename", quoted(e.file)),
+                ("sha256", quoted(e.sum)),
+                ("size", e.size.show()),
+                ("requires", "[" + requires.join(", ") + "]"),
+                ("requires_hint", quoted(n.hint)),
+            ] {
+                text += (if text == "" {
+                    ""
+                } else {
+                    ",\n"
+                }) + "      \"" + key + "\": " + value;
+            }
+            if e.sum == "" {
+                text += ",\n      \"missing\": true";
+            }
+            all.push("    {\n" + text + "\n    }");
+        }
+        return "{\n  \"os\": " + quoted(self.os) + ",\n  \"arch\": " + quoted(self.arch) +
+               ",\n  \"entries\": [" + (if all.len() == 0 {
+            ""
+        } else {
+            "\n" + all.join(",\n") + "\n  "
+        }) + "]\n}\n";
+    }
+}
+
+fn number(string text) -> int {
+    let out = 0;
+    for b in to_bytes(text) {
+        out = out * 10 + (b as int) - 48;
+    }
+    return out;
+}
+
+/// What `coil natives dump` prints: the list in the executable `path`, or for "" that of
+/// the libraries `all`.
+fn natives_told(string path, Vec<Native> all, bool tsv) -> Result<string, string> {
+    let found = if path == "" {
+        Natives::of(all, target::os(), target::arch())?
+    } else {
+        let bytes = match read_bytes(path) {
+            Result::Ok(bytes) => bytes,
+            Result::Err(_) => {
+                raise "error: cannot read `" + path + "`";
+            },
+        };
+        match Natives::inside(bytes) {
+            Option::Some(found) => found,
+            Option::None => {
+                raise "error: `" + path +
+                      "` has no embedded native lock (no `--ffi-native` at package time)";
+            },
+        }
+    };
+    return Result::Ok(if tsv {
+        found.tsv()
+    } else {
+        found.json()
+    });
+}

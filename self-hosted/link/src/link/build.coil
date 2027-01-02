@@ -1,24 +1,36 @@
 // Makes the whole program of a file: reads its modules, compiles them, links them with the
 // runtime's, and makes it faster where that is asked for.
+use collections::map::HashMap;
 use compiler::compile::compile_behind;
 use compiler::compile::compile_for;
+use compiler::compile::expanded;
+use compiler::expanded::expanded_text;
 use compiler::load::Behind;
 use compiler::load::is_builtin;
+use compiler::packages::no_packages;
+use compiler::packages::OWN;
+use compiler::packages::Packages;
 use compiler::outside::slashed;
 use compiler::program::Program;
+use compiler::target::Target;
 use compiler::target::machine_of;
 use compiler::target::target_of;
 use io::file::read_text;
-use link::exports::exported;
 use link::link::Linked;
 use link::link::Piece;
 use link::link::link;
 use link::link::link_counted;
+use link::memory::Chosen;
 use link::memory::Memory;
 use link::memory::choose;
 use link::runtime::runtime;
 use mir::verify::verify;
 use opt::optimize::optimize_program;
+use syntax::diagnostic::Diagnostic;
+use syntax::diagnostic::Severity;
+use syntax::report::Form;
+use syntax::report::Report;
+use syntax::report::told;
 use text::{Joined, Searchable, Text};
 
 /// The text of a file.
@@ -39,11 +51,28 @@ fn named(string source) -> string {
     return "";
 }
 
+/// `d`, a warning, as the error that `--deny-warnings` makes of it.
+fn denied(Diagnostic d) -> Diagnostic {
+    let help = match d.help {
+        Option::Some(help) => help + "\n",
+        Option::None => "",
+    };
+    help += "a warning, an error under `--deny-warnings`";
+    if d.code != "" {
+        help = help + "; `#[allow(" + d.code + ")] { … }` around the code allows it";
+    }
+    d.severity = Severity::Error;
+    d.help = Option::Some(help);
+    return d;
+}
+
 /// How programs are made, and the parts of the runtime for each strategy that one had.
 class Builder {
     prelude: string,
     roots: Vec<string>,
     pub faster: bool,
+    /// Whether its programs say nothing of the source in a backtrace.
+    bare: bool,
     cases: bool,
     memory: string,
     /// Those with what its programs may do among them.
@@ -51,10 +80,19 @@ class Builder {
     runtimes: Vec<Option<Vec<Piece>>>,
     /// The files whose lines get probes (`link::probes`), none without.
     counted: Option<string -> bool>,
+    packages: Packages,
+    /// Those for the program made last, by its file.
+    seen: Option<(string, Packages)>,
     /// The paths of a file that has another text than on the disk, and that text.
     pub changed: Option<(Vec<string>, string)>,
     /// What comes behind the text of the programs, if anything does.
     pub behind: Option<Behind>,
+    /// How what is wrong with a program is told.
+    pub form: Form,
+    /// Whether a warning in the project's own files is an error.
+    deny: bool,
+    /// The files of the program made last, and the mistakes in each.
+    pub reports: Vec<Report>,
 }
 
 impl Builder {
@@ -78,12 +116,16 @@ impl Builder {
         let roots: Vec<string> = [];
         let prelude = "";
         let memory = "";
+        let bare = false;
         for i in 0..argv.len() - 1 {
             if argv[i] == "--root" {
                 roots.push(slashed(argv[i + 1]));
             }
             if argv[i] == "--prelude" {
                 prelude = slashed(argv[i + 1]);
+            }
+            if argv[i] == "-g" {
+                bare = argv[i + 1] == "0";
             }
             if argv[i] == "--memory" {
                 memory = argv[i + 1];
@@ -93,13 +135,26 @@ impl Builder {
             prelude,
             roots,
             has(argv, "--opt"),
+            bare,
             has(argv, "--cases"),
             memory,
             argv,
             [Option::None, Option::None, Option::None, Option::None],
             Option::None,
+            // Who takes a command line says what is wrong with it.
+            Packages::of(argv).unwrap_or(no_packages()),
             Option::None,
             Option::None,
+            Option::None,
+            if has(argv, "--log-json") {
+                Form::Sarif
+            } else if has(argv, "--log-lsp") {
+                Form::Lsp
+            } else {
+                Form::Pretty
+            },
+            has(argv, "--deny-warnings"),
+            Vec::new(),
         );
     }
 
@@ -136,10 +191,37 @@ impl Builder {
 
     /// The text of the module at `path` for the program `file`.
     pub fn text_at(string file, string path) -> Option<string> {
-        return match place(self.roots, folder_of(file), path) {
+        return match self.place(file, path) {
             Option::Some(at) => self.text_of(at),
             Option::None => Option::None,
         };
+    }
+
+    /// The file of the module at `path` for the program `file`.
+    fn place(string file, string path) -> Option<string> {
+        if self.packages.is_none() {
+            return place(self.roots, folder_of(file), path);
+        }
+        return match self.packages_for(file).place(path.split("/")) {
+            Option::Some(found) => {
+                let (at, _) = found;
+                Option::Some(at)
+            },
+            Option::None => Option::None,
+        };
+    }
+
+    /// The packages, as the program `file` sees them.
+    fn packages_for(string file) -> Packages {
+        if let Option::Some(known) = self.seen {
+            let (of, packages) = known;
+            if of == file {
+                return packages;
+            }
+        }
+        let made = self.packages.of_file(file, folder_of(file));
+        self.seen = Option::Some((file, made));
+        return made;
     }
 
     /// Where the text of each module of `program`, the one of `file`, is.
@@ -152,7 +234,7 @@ impl Builder {
             }
             let path = m.module.replace_all("::", "/");
             let own = "<coil>/" + path + ".coil";
-            let at = place(self.roots, folder_of(file), path).unwrap_or(own);
+            let at = self.place(file, path).unwrap_or(own);
             // A file may have the name of a module of the compiler and be another one.
             if is_builtin(m.module) && self.text_of(at) != Option::Some(m.source) {
                 at = own;
@@ -160,6 +242,62 @@ impl Builder {
             out.push(at);
         }
         return out;
+    }
+
+    /// Notes the mistakes in `program`, the one of `file`, as `reports`.
+    fn look_at(Program program, string file) {
+        self.reports = Vec::new();
+        let files = self.files(program, file);
+        for i in 0..files.len() {
+            let found = program.found[i];
+            let list = found.diagnostics;
+            if self.deny && list.len() > 0 && self.is_own(found.module, files[i], file) {
+                list = [];
+                for d in found.diagnostics {
+                    list.push(
+                        match d.severity {
+                            Severity::Warning => denied(d),
+                            default => d,
+                        },
+                    );
+                }
+            }
+            self.reports.push(new Report(files[i], found.source, list));
+        }
+    }
+
+    /// Whether the module at `path`, which is in the file `at`, is the project's: not the
+    /// compiler's, nor that of a dependency.
+    fn is_own(string path, string at, string file) -> bool {
+        if at.starts_with("<coil>/") || has(at.split("/"), ".deps") {
+            return false;
+        }
+        if self.packages.is_none() {
+            return true;
+        }
+        let packages = self.packages_for(file);
+        if path == "" {
+            return packages.entry == OWN;
+        }
+        return match packages.place(path.split("::")) {
+            Option::Some(found) => {
+                let (_, owner) = found;
+                owner == OWN
+            },
+            Option::None => true,
+        };
+    }
+
+    /// Whether an error is among `reports`.
+    pub fn is_refused() -> bool {
+        for r in self.reports {
+            for d in r.diagnostics {
+                if d.severity == Severity::Error {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// Makes the runtime of programs whose memory is counted, so that a copy of this
@@ -173,70 +311,110 @@ impl Builder {
 
     /// The whole program of `file`.
     pub fn linked(string file) -> Result<Linked, string> {
+        self.reports = Vec::new();
         return self.linked_text(file, load(file)?);
     }
 
-    /// The whole program of a file with this text.
-    pub fn linked_text(string file, string source) -> Result<Linked, string> {
-        let machine = machine_of(self.flags, source);
+    fn target_for(string file, string source) -> Target {
+        let t = machine_of(self.flags, source);
+        t.packages = self.packages_for(file);
+        t.keeps.on = true;
+        return t;
+    }
+
+    fn finder(string file) -> string -> Option<string> {
         let own = self;
-        let find = fn (string path) use (own, file) => own.text_at(file, path);
+        return fn (string path) use (own, file) => own.text_at(file, path);
+    }
+
+    /// The strategy for the memory of the program of `file`, and its text for that.
+    fn chosen(string file, string source) -> Result<Chosen, string> {
         let flag = named(source);
-        let chosen = choose(
+        return choose(
             source,
             if flag != "" {
                 flag
             } else {
                 self.memory
             },
-            machine.may,
-            find,
-        )?;
-        let changed = chosen.modules;
-        let (plain, exports) = exported(chosen.source);
+            self.target_for(file, source).may,
+            self.finder(file),
+        );
+    }
+
+    /// The program of `file` alone, before it is linked and made faster, with what is known
+    /// of its functions, or what is wrong with it.
+    pub fn program(string file) -> Result<Program, string> {
+        let source = load(file)?;
+        let chosen = self.chosen(file, source)?;
+        let program = compile_for(
+            chosen.source,
+            with_changed(self.finder(file), chosen.modules),
+            self.target_for(file, source),
+        );
+        self.look_at(program, file);
+        if program.functions.len() == 0 || self.deny && self.is_refused() {
+            return Result::Err(told(self.form, self.reports));
+        }
+        return Result::Ok(program);
+    }
+
+    /// The text of `file` after its macros are done, or what is wrong with it.
+    pub fn expanded(string file) -> Result<string, string> {
+        let source = load(file)?;
+        let (m, found) = expanded(source, self.finder(file), self.target_for(file, source));
+        self.reports = Vec::new();
+        for f in found {
+            let at = if f.module == "" {
+                file
+            } else {
+                let path = f.module.replace_all("::", "/");
+                self.place(file, path).unwrap_or("<coil>/" + path + ".coil")
+            };
+            self.reports.push(new Report(at, f.source, f.diagnostics));
+        }
+        if self.is_refused() {
+            return Result::Err(told(self.form, self.reports));
+        }
+        let parts = file.split("/");
+        return Result::Ok(expanded_text(m, parts[parts.len() - 1]));
+    }
+
+    /// The whole program of a file with this text, or what is wrong with it, which `reports`
+    /// has if it is in a file.
+    pub fn linked_text(string file, string source) -> Result<Linked, string> {
+        self.reports = Vec::new();
+        let machine = self.target_for(file, source);
+        let find = self.finder(file);
+        let chosen = self.chosen(file, source)?;
         let program = compile_behind(
-            plain,
-            fn (string path) use (find, changed) => match changed.get(path) {
-                Option::Some(text) => Option::Some(text),
-                Option::None => find(path),
-            },
+            chosen.source,
+            with_changed(find, chosen.modules),
             machine,
             self.behind,
         );
-        if program.functions.len() == 0 {
-            return Result::Err(program.errors(file));
+        self.look_at(program, file);
+        let said = told(self.form, self.reports);
+        if program.functions.len() == 0 || self.deny && self.is_refused() {
+            return Result::Err(said);
         }
         let pieces = self.runtime(chosen.memory)?;
-        pieces.push(new Piece(program, "", self.files(program, file), false, exports));
+        let files: Vec<string> = [];
+        for r in self.reports {
+            files.push(r.file);
+        }
+        pieces.push(new Piece(program, "", files, false, []));
         let linked = match self.counted {
             Option::Some(counted) => link_counted(pieces, self.cases, chosen.memory, counted),
             Option::None => link(pieces, self.cases, chosen.memory),
         };
-        let l = match linked {
-            Result::Ok(l) => l,
-            Result::Err(why) => {
-                // What is wrong with a function for C is told at its place, which only
-                // the text with its `extern` says.
-                let own = compile_for(chosen.source, find, machine);
-                let told = if exports.len() > 0 && own.functions.len() == 0 {
-                    own.errors(file)
-                } else {
-                    ""
-                };
-                return Result::Err(
-                    if told == "" {
-                        why
-                    } else {
-                        told
-                    },
-                );
-            },
-        };
+        let l = linked?;
         if self.faster {
             optimize_program(l.section, l.roots());
         }
         l.settle();
-        l.warnings = program.errors(file);
+        l.warnings = said;
+        l.bare = self.bare;
         return Result::Ok(l);
     }
 }
@@ -250,6 +428,17 @@ fn verified(Linked l) -> Result<unit, string> {
         }
     }
     return Result::Ok(());
+}
+
+/// `find`, with the modules `changed` in place of those with the same path.
+fn with_changed(
+    string -> Option<string> find,
+    HashMap<string, string> changed,
+) -> string -> Option<string> {
+    return fn (string path) use (find, changed) => match changed.get(path) {
+        Option::Some(text) => Option::Some(text),
+        Option::None => find(path),
+    };
 }
 
 fn folder_of(string file) -> string {

@@ -83,7 +83,7 @@ impl Writer {
                 why = self.add(Ty::String, Kind::Bin(Bin::StrConcat, why, shown));
                 let to = self.text(" bytes to `" + ty_text(ty) + "`");
                 why = self.add(Ty::String, Kind::Bin(Bin::StrConcat, why, to));
-                let miss = self.add(Ty::Never, Kind::Panic(why));
+                let miss = self.add(Ty::Never, Kind::Fail(why));
                 self.lets.push(self.add(Ty::Unit, Kind::If(other, miss, Option::None)));
             }
             if n > WRITTEN {

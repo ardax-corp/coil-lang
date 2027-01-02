@@ -23,6 +23,7 @@ extern "c" {
 /// A program that is ready to run.
 shared class Loaded {
     base: int,
+    /// Where in it a symbol is, or -1.
     find: fn(string) -> int,
     /// What it was made from, here.
     pub plan: Option<Plan>,
@@ -30,6 +31,8 @@ shared class Loaded {
     pub file: string,
     /// Where its probes count.
     pub counters: Option<Counters>,
+    /// What was opened for it (`open_libraries`).
+    pub libraries: Vec<string>,
 }
 
 /// Opens the libraries a program is linked with, so that `loaded` finds their functions.
@@ -78,7 +81,7 @@ fn ready(int base, int code, int end, string -> int find) -> Result<Loaded, stri
     if !publish(base, code, end) {
         raise "this system lets no program run code it has made";
     }
-    let program = new Loaded(base, find, Option::None, "", Option::None);
+    let program = new Loaded(base, find, Option::None, "", Option::None, Vec::new());
     if let Result::Ok(sync) = program.at(SYNC) {
         let _ = call_at(sync, base, base + code);
     }
