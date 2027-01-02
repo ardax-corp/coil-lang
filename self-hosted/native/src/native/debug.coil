@@ -59,15 +59,17 @@ impl Debug {
     pub static fn of(Linked l, string cpu, bool codeview, string home) -> Debug {
         let files: Vec<string> = [];
         for f in l.files {
-            files
-                .push(
-                    // Those of the runtime are in angle brackets and nowhere on the disk.
-                    if is_absolute(f) || f.starts_with("<") || home == "" {
-                        f
-                    } else {
-                        home + "/" + f
-                    },
-                );
+            // Those of the runtime are in angle brackets and nowhere on the disk.
+            let path = if is_absolute(f) || f.starts_with("<") || home == "" {
+                f
+            } else {
+                home + "/" + f
+            };
+            // `cdb` takes a path for the name of its file only with these.
+            if codeview {
+                path = path.replace_all("/", "\\");
+            }
+            files.push(path);
         }
         let locals: HashMap<string, int> = HashMap::new();
         for i in 0..l.locals.len() {
@@ -190,7 +192,9 @@ impl Debug {
                 // Only the first two may be the same (`Trail.opened`).
                 if n > first + 1 && !opens {
                     let last = self.lines[n - 1];
-                    if last.line == line && last.column == column && last.path == path {
+                    // CodeView has no columns. `cdb` takes a line with two rows for two places.
+                    let here = last.column == column || self.codeview;
+                    if last.line == line && here && last.path == path {
                         continue;
                     }
                 }
