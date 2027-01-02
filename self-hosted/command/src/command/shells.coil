@@ -8,24 +8,23 @@ const SHELLS: string = "bash,zsh,fish,powershell,elvish,nushell,clink";
 
 /// The script for `shell`, which completes the program `c`.
 fn script(string shell, Command c) -> Result<string, string> {
-    for (names, write) in WRITERS {
+    // What writes the script for each, by all its names.
+    let writers: Vec<(string, Command -> string)> = [
+        ("bash", bash),
+        ("zsh", zsh),
+        ("fish", fish),
+        ("powershell pwsh", powershell),
+        ("elvish", elvish),
+        ("nushell nu", nushell),
+        ("clink cmd", clink),
+    ];
+    for (names, write) in writers {
         if names.split(" ").contains(shell) {
             return Result::Ok(write(c));
         }
     }
     raise "invalid value '" + shell + "' for '<SHELL>' (" + SHELLS.replace_all(",", ", ") + ")";
 }
-
-/// What writes the script for each, by all its names.
-static let WRITERS: Vec<(string, Command -> string)> = [
-    ("bash", bash),
-    ("zsh", zsh),
-    ("fish", fish),
-    ("powershell pwsh", powershell),
-    ("elvish", elvish),
-    ("nushell nu", nushell),
-    ("clink cmd", clink),
-];
 
 /// A command and the names that lead to it, each with the other names it has.
 class Place {

@@ -74,7 +74,10 @@ fn answer(Command root, Parsed p, string own, string version) -> Result<Option<i
 /// The file at `path`, or what comes in for `-`.
 fn text_of(string path) -> Result<string, string> {
     if path == "-" {
-        return Result::Ok(from_bytes(read_to_end(stdin()).unwrap_or([])).unwrap_or(""));
+        return match read_to_end(stdin()) {
+            Result::Ok(bytes) => Result::Ok(from_bytes(bytes).unwrap_or("")),
+            Result::Err(_) => Result::Err("error: cannot read the standard input"),
+        };
     }
     return match read_text(path) {
         Result::Ok(text) => Result::Ok(text),
