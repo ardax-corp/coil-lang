@@ -165,10 +165,16 @@ fn is_absolute(string path) -> bool {
 /// yet stays as it is written.
 fn whole(string path) -> string {
     path = slashed(path);
+    let from = slashed(cwd().unwrap_or(""));
     if is_absolute(path) {
+        comptime if target::os() == "windows" {
+            if path.starts_with("/") && !path.starts_with("//") {
+                // It is on the drive of the current folder.
+                path = slice_bytes(from, 0, 2).unwrap_or("") + path;
+            }
+        }
         return resolved(path);
     }
-    let from = slashed(cwd().unwrap_or(""));
     return resolved(if path == "" {
         from
     } else {
@@ -187,14 +193,15 @@ fn resolved(string path) -> string {
         parts.pop();
         let base = parts.join("/");
         if let Result::Ok(real) = real_path(
-            if base == "" {
-                "/"
+            // That of a drive alone is its current folder.
+            if base == "" || base.ends_with(":") {
+                base + "/"
             } else {
                 base
             },
         ) {
-            return (if real == "/" {
-                ""
+            return (if real.ends_with("/") {
+                slice_bytes(real, 0, real.len() - 1).unwrap_or("")
             } else {
                 real
             }) + "/" + rest.join("/");
