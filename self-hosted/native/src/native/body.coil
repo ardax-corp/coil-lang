@@ -1937,6 +1937,19 @@ impl Maker {
 
     /// One owner more of `src`, or with `how` 1 one less.
     fn count_word(int src, int how) -> Result<unit, string> {
+        if self.w.program.machine.is_wasm() {
+            // A module is downloaded and compiled before it runs, and written in place the
+            // counts are a third of it.
+            let word = self.m.word(src);
+            let _ = if !self.counted(src) {
+                self.run("coil_native_rc", [word, self.m.c.int(how)])
+            } else if how == 0 {
+                self.run("coil_hook_retain", [word])
+            } else {
+                self.run("coil_hook_release", [word])
+            };
+            return Result::Ok(());
+        }
         if self.counted(src) {
             let name = if how == 0 {
                 "coil_hook_retain"
