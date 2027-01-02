@@ -184,7 +184,9 @@ fn run(Vec<string> argv) -> Result<unit, string> {
     let told = runtimes.debug;
     if told && machine.is_windows() {
         // A file beside the program, with its name.
-        line.push("-Wl,--pdb=");
+        let name = what.out.slice(0, what.out.len() - ".exe".len()).unwrap_or(what.out);
+        line.push("-Xlinker");
+        line.push("--pdb=" + name + ".pdb");
     }
     let tool = cc;
     let status = exec(tool, line);
