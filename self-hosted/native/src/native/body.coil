@@ -3636,7 +3636,7 @@ impl Maker {
     /// Looks for a byte in a function of its own.
     fn scan(Inst x, int from) -> Result<int, string> {
         let m = self.m;
-        if let Option::Some(s) = scan_graph(m, x, self.w.around)? {
+        if let Option::Some(s) = scan_graph(m, x, self.w.around, self.w.program.machine)? {
             let args: Vec<int> = [];
             for v in s.args {
                 args.push(m.word(v));

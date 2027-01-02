@@ -1,0 +1,29 @@
+use mir::inst::{CmpOp, LaneExpr, LaneVal};
+use opt::scan::reduced;
+use tests::assert;
+
+fn test_of(CmpOp op, int scalar) -> LaneExpr {
+    return LaneExpr::Cmp(op, LaneVal::Stream(0), LaneVal::Scalar(scalar));
+}
+
+test("a byte is asked nothing that the tests before answer") {
+    // `c != a && c != b && c != d`, as the ways through a loop have it.
+    let first = test_of(CmpOp::Ne, 0);
+    let second = LaneExpr::Or(test_of(CmpOp::Eq, 0), test_of(CmpOp::Ne, 1));
+    let third = LaneExpr::Or(
+        LaneExpr::Or(test_of(CmpOp::Eq, 0), test_of(CmpOp::Eq, 1)),
+        test_of(CmpOp::Ne, 2),
+    );
+    let all = LaneExpr::And(LaneExpr::And(first, second), third);
+    let want = LaneExpr::And(LaneExpr::And(first, test_of(CmpOp::Ne, 1)), test_of(CmpOp::Ne, 2));
+    assert!(reduced(all, Vec::new()) == want);
+}
+
+test("a test on both ways of another stays") {
+    let a = test_of(CmpOp::Lt, 0);
+    let b = test_of(CmpOp::Eq, 1);
+    let e = LaneExpr::Or(LaneExpr::And(a, b), LaneExpr::And(b, LaneExpr::Not(a)));
+    assert!(reduced(e, Vec::new()) == e || reduced(e, Vec::new()) == b);
+    assert!(reduced(LaneExpr::Or(a, LaneExpr::Not(a)), Vec::new()) == LaneExpr::Const(true));
+    assert!(reduced(LaneExpr::And(a, LaneExpr::Not(a)), Vec::new()) == LaneExpr::Const(false));
+}

@@ -1,6 +1,12 @@
 // What a program is made for: the processor, the system and with them the file format and
 // the way C functions are called.
-use armature::targets::{Isa, PlatformAbi, TargetSpec};
+use armature::targets::Isa;
+use armature::targets::PlatformAbi;
+use armature::targets::TargetSpec;
+use armature::vector::Kernel;
+use armature::vector_lower::fallback;
+use armature::vector_packed::Packing;
+use armature::vector_packed::win_inline;
 use compiler::target::{Target, target_of, this_target};
 use link::link::Linked;
 use native::processor::features_of;
@@ -143,6 +149,21 @@ impl Machine {
     /// Whether C functions get their arguments as on x86-64 Linux.
     pub fn is_system_v() -> bool {
         return self.calls_as(PlatformAbi::LinuxSystemV) || self.calls_as(PlatformAbi::MacX86_64);
+    }
+
+    /// Whether it has the instructions and the registers for `k`, which else becomes a
+    /// long sequence on words.
+    pub fn packs(Kernel k) -> bool {
+        let packing = match self.isa() {
+            Result::Ok(Isa::X86_64) => if self.is_windows() {
+                Packing::Custom(win_inline)
+            } else {
+                Packing::Sse2
+            },
+            Result::Ok(Isa::Aarch64) => Packing::Neon,
+            default => Packing::Scalar,
+        };
+        return !fallback(k, packing, false);
     }
 
     pub fn isa() -> Result<Isa, string> {

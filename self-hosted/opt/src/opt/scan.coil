@@ -442,7 +442,7 @@ impl Walk {
                 }
             }
         }
-        let expr = negated(idle);
+        let expr = reduced(negated(idle), Vec::new());
         if expr == LaneExpr::Const(true) || size(expr) > MOST_NODES {
             return Option::None;
         }
@@ -774,6 +774,42 @@ fn negated(LaneExpr e) -> LaneExpr {
             }
         },
     };
+}
+
+/// `e` where all of `known` holds: a test that the ones before it have answered goes.
+fn reduced(LaneExpr e, Vec<LaneExpr> known) -> LaneExpr {
+    return match e {
+        LaneExpr::Const(_) => e,
+        LaneExpr::Cmp(_, _, _) => {
+            for x in known {
+                if x == e {
+                    return LaneExpr::Const(true);
+                }
+                if are_opposite(x, e) {
+                    return LaneExpr::Const(false);
+                }
+            }
+            e
+        },
+        LaneExpr::Not(a) => negated(reduced(a, known)),
+        LaneExpr::And(a, b) => {
+            let left = reduced(a, known);
+            both(left, reduced(b, known_with(known, left)))
+        },
+        LaneExpr::Or(a, b) => {
+            let left = reduced(a, known);
+            either(left, reduced(b, known_with(known, negated(left))))
+        },
+    };
+}
+
+fn known_with(Vec<LaneExpr> known, LaneExpr e) -> Vec<LaneExpr> {
+    let out: Vec<LaneExpr> = [];
+    for x in known {
+        out.push(x);
+    }
+    parts(e, out);
+    return out;
 }
 
 fn size(LaneExpr e) -> int {

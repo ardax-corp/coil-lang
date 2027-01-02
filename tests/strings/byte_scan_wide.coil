@@ -128,3 +128,58 @@ test("a byte array scans the same") {
         at = at + 7;
     }
 }
+
+/// The first byte from `from` on that is not in `low..=high`, and is no space.
+fn outside(Vec<byte> v, byte low, byte high, int from) -> int {
+    let i = from;
+    while i < v.len() {
+        let b = v[i];
+        if !(b >= low && b <= high || b == " ") {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn above(Vec<byte> v, byte limit) -> int {
+    let i = 0;
+    while i < v.len() && v[i] <= limit {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn below(Vec<byte> v, byte limit) -> int {
+    let i = 0;
+    while i < v.len() && !(v[i] < limit) {
+        i = i + 1;
+    }
+    return i;
+}
+
+test("bytes have no sign at every position") {
+    let len = 210;
+    for at in 0..len {
+        let v: Vec<byte> = Vec::new();
+        for i in 0..len {
+            v.push(
+                if i % 7 == 3 {
+                    32 as byte
+                } else {
+                    (120 + i % 17) as byte
+                },
+            );
+        }
+        assert!(outside(v, 120 as byte, 136 as byte, 0) == -1);
+        v[at] = 137 as byte;
+        v[len - 1] = 137 as byte;
+        assert!(outside(v, 120 as byte, 136 as byte, 0) == at);
+        assert!(outside(v, 120 as byte, 136 as byte, at / 2) == at);
+        assert!(above(v, 136 as byte) == at);
+        v[at] = 31 as byte;
+        v[len - 1] = 31 as byte;
+        assert!(outside(v, 120 as byte, 136 as byte, 0) == at);
+        assert!(below(v, 32 as byte) == at);
+    }
+}
