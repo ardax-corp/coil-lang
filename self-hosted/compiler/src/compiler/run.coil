@@ -58,6 +58,8 @@ use compiler::natives::float_of;
 use compiler::natives::product;
 use compiler::natives::S_OUTSIDE;
 use compiler::natives::SERVICES;
+use compiler::natives::S_HASH_COMBINE;
+use compiler::natives::S_HASH_STRING;
 use compiler::natives::serve;
 use compiler::outside::Grant;
 use compiler::outside::Outside;
@@ -92,6 +94,10 @@ shared class Machine {
     /// Which of `program.made` did something with those as they got their value.
     pub reached: Vec<bool>,
     reaches: bool,
+    /// Whether a `drop` ran.
+    pub dropped: bool,
+    /// Whether it made a hash that is another one in each run of a program.
+    pub seeded: bool,
 }
 
 /// More calls in each other than a program needs.
@@ -120,6 +126,8 @@ fn machine(Program program, int steps) -> Machine {
         program.grants,
         SECONDS,
         made,
+        false,
+        false,
         false,
     );
 }
@@ -222,6 +230,19 @@ impl Machine {
         }
     }
 
+    /// Makes it fit to run more after a call that went wrong. What that had stays in memory.
+    pub fn recover() {
+        for i in self.busy {
+            self.made[i] = false;
+        }
+        self.busy = [];
+        self.shut();
+        self.outside = Option::None;
+        self.reaches = false;
+        self.place = (-1, 0);
+        self.heap.due = [];
+    }
+
     /// The program went wrong at `pc`.
     fn wrong(int pc, string why) -> Result<Vec<int>, string> {
         if self.place[0] < 0 {
@@ -253,6 +274,7 @@ impl Machine {
     }
 
     fn too_long(int pc) -> Result<Vec<int>, string> {
+        self.steps = -1;
         self.place = self.code.place(pc);
         let at = self.told_place();
         // It says where already.
@@ -268,6 +290,7 @@ impl Machine {
     /// Runs the `drop` of each object that is to go, and lets go of it.
     fn settle() -> Result<(), string> {
         while self.heap.due.len() > 0 {
+            self.dropped = true;
             let all = self.heap.due;
             self.heap.due = Vec::new();
             for w in all {
@@ -728,6 +751,9 @@ impl Machine {
                 }
                 let which = code[pc + 1];
                 if which < S_OUTSIDE {
+                    if which == S_HASH_STRING || which == S_HASH_COMBINE {
+                        self.seeded = true;
+                    }
                     serve(which, given, heap, answer);
                 } else if let Option::Some(o) = self.outside {
                     self.reaches = true;
@@ -884,7 +910,28 @@ fn float_arith(int how, float a, float b) -> float {
 
 const LEAST: int = -9223372036854775807 - 1;
 
+/// Those of `BinOp` on two numbers. `Machine.run` does the most common ones itself.
 fn arith(int how, int a, int b) -> Result<int, string> {
+    if how == 0 || how == 1 {
+        let v = if how == 0 {
+            wrapping_add(a, b)
+        } else {
+            wrapping_sub(a, b)
+        };
+        let over = if how == 0 {
+            (a ^ v) & (b ^ v)
+        } else {
+            (a ^ b) & (a ^ v)
+        };
+        return if over < 0 {
+            Result::Err("integer overflow")
+        } else {
+            Result::Ok(v)
+        };
+    }
+    if how == 5 {
+        return a & b;
+    }
     if how == 2 {
         return product(a, b).ok_or("integer overflow");
     }

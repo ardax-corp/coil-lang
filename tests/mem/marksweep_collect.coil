@@ -75,7 +75,8 @@ gen fn counter() -> coroutine<int> {
 test("garbage goes at a collect") {
     collect();
     let before = heap_bytes();
-    assert!(litter(20000) == 20000);
+    // Not a call with a known argument, which is computed while compiling.
+    assert!(litter(black_box(20000)) == 20000);
     assert!(heap_bytes() > before);
     collect();
     assert!(heap_bytes() - before < 100000);

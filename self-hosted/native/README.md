@@ -89,7 +89,8 @@ there, if it is one, for `--runtime`.
 `tools/compare.py` builds the corpus as archives, which `coil run` runs, and as objects, runs
 both, and compares what they print and how they end. With `--jit COIL` it takes `COIL run`, the
 command above, in place of the objects. The memory strategies are
-`--memory gc|arena|none`.
+`--memory gc|arena|none`. `--fold-calls off` leaves the calls with known arguments in an optimized
+program, as a benchmark wants it.
 
 ## Debug information
 
