@@ -187,7 +187,7 @@ fn asked(Command root, Parsed p) -> Result<Package, string> {
         return Result::Ok(out);
     }
     if out.file == "" {
-        raise "error: missing input file (pass a .coil file or `--entry`; see `coil --help`)";
+        raise "Error: [E0903] missing input file (pass a .coil file or `--entry`; see `coil --help`)";
     }
     if is_module(out.file) && !out.run {
         raise "error: `" + out.file + "` is compiled already: name the `.coil` file it is from";

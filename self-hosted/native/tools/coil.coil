@@ -254,6 +254,10 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
     }
     let make = Builder::of(argv);
     let l = compiled(make, what.file)?;
+    if what.run && l.is_library() {
+        // Such as a file of macros, which it was enough to compile.
+        return Result::Ok(());
+    }
     let runtimes = Runtimes::asked(argv, machine)?;
     if what.run {
         open_libraries(from.to_open(l, what.file)?)?;

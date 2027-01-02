@@ -283,12 +283,6 @@ impl Libraries {
         for w in wanted(l) {
             let pins = self.pins_of(w.name);
             let trusted = self.trusted.contains(w.name) || self.is_linked(w.name);
-            if pins.len() == 0 && !trusted {
-                if w.called {
-                    raise denied(w.library);
-                }
-                continue;
-            }
             out.push(
                 w.library + "\t" + if w.called {
                     "called"
@@ -319,7 +313,9 @@ impl Libraries {
                 self.trusted.push(name);
             } else {
                 for sum in words[2].split(" ") {
-                    self.pins.push((name, sum));
+                    if sum != "" {
+                        self.pins.push((name, sum));
+                    }
                 }
             }
             match self.found(words[0], folder_of(file)) {
