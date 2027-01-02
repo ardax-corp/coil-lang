@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 env:
-  WANT: "hello from coil: fib(20)=6765 words=2 f=7.25"
+  WANT: "hello from coil: fib(20)=6765 words=2 f=7.25 m=0.375"
 
 jobs:
   linux:

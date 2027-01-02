@@ -14,5 +14,9 @@ fn main() {
     let words: Vec<string> = Vec::new();
     words.push(format("w%i", 1));
     words.push("two");
-    let _ = println(format("hello from coil: fib(20)=%i words=%i f=%f", fib(20), words.len(), f));
+    // `pow` and `fmod` of the C library, which a kit has to name or hold.
+    let m = v[2] ** (v[0] + 1.5) % v[1];
+    let _ = println(
+        format("hello from coil: fib(20)=%i words=%i f=%f m=%f", fib(20), words.len(), f, m),
+    );
 }

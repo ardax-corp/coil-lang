@@ -31,7 +31,7 @@ check() {
   fi
 }
 
-check "hello from coil: fib(20)=6765 words=2 f=7.25" "cd $dev && ./hello"
+check "hello from coil: fib(20)=6765 words=2 f=7.25 m=0.375" "cd $dev && ./hello"
 check "total 6
 hello, android
 fib 6765

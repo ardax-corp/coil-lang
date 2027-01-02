@@ -23,7 +23,7 @@ tar -xzf "dist/coil-target-$triple.tar.gz" -C "$work"
 kit="$work/$triple"
 cat "$kit/kit.toml"
 
-want="hello from coil: fib(20)=6765 words=2 f=7.25"
+want="hello from coil: fib(20)=6765 words=2 f=7.25 m=0.375"
 hello="$work/hello"
 "$coil" package --root .deps/coil-stdlib/src scripts/kit_hello.coil --emit obj -o "$hello.o"
 "$py" scripts/kit_link.py --kit "$kit" --lld "$lld" -o "$hello$ext" "$hello.o"
