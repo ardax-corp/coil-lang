@@ -44,6 +44,7 @@ the tests.
   program in this process up to the next place to stop, `native::look` writes values as text,
   `native::session` has the breakpoints and what can be asked. `native::debugger` is the command
   `coil debug`, `native::repl` what somebody types to it, and `native::dap` what an editor says.
+- `native::copies` counts what a program copies for `--cow-report` and tells it.
 - `native::suite` is `coil test`, `native::children` the copies of the process it works in,
   `native::headers` what the first lines of a file ask for, `native::order` the order of the
   tests. `native::contracts` writes tests of the contracts, `native::examples` finds the examples
@@ -85,6 +86,10 @@ The command itself makes and maps code, so it needs two more grants:
 
 Without `--prelude` it takes the folder `prelude` beside itself, and then a folder `runtime`
 there, if it is one, for `--runtime`.
+
+`coil run --cow-report` also says, when the program ends, how often a write copied an object that
+something else named, by line, and how often an object got another name. Each operation that may
+copy then counts, so the program runs slower.
 
 `tools/compare.py` builds the corpus as archives, which `coil run` runs, and as objects, runs
 both, and compares what they print and how they end. With `--jit COIL` it takes `COIL run`, the
