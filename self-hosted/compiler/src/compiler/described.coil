@@ -8,6 +8,10 @@ use io::fs::is_file;
 use io::fs::read_link;
 use text::{Joined, Searchable, Text};
 
+const LETTERS: string = "abcdefghijklmnopqrstuvwxyz";
+
+const CAPITALS: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
 enum Value {
     Words(string),
     Number(int),
@@ -234,10 +238,6 @@ impl Reader {
         }
     }
 }
-
-const LETTERS: string = "abcdefghijklmnopqrstuvwxyz";
-
-const CAPITALS: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 /// The folders that have one for each machine, with what programs for it are linked with
 /// (`native::kits`), and `lld`: the first that has something wins.

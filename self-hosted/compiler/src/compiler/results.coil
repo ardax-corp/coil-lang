@@ -51,58 +51,56 @@ class Entry {
     pub value: string,
 }
 
-impl Keeping {
-    /// The folder, or "" for none.
-    pub fn place() -> string {
-        if !self.on || self.folder != "" {
-            return self.folder;
-        }
-        for (name, below) in [
-            ("XDG_CACHE_HOME", "/coil/comptime"),
-            ("HOME", "/.cache/coil/comptime"),
-            ("USERPROFILE", "/.cache/coil/comptime"),
-        ] {
-            let at = var(name).unwrap_or("");
-            if at != "" {
-                return at + below;
-            }
-        }
-        return "";
+/// The folder, or "" for none.
+fn place_of(Keeping keeps) -> string {
+    if !keeps.on || keeps.folder != "" {
+        return keeps.folder;
     }
-
-    /// What is kept as `key`, where each file that it read is as it was.
-    pub fn find(string key) -> Option<Entry> {
-        let e = decoded(read_text(self.place() + "/" + key + ".entry").ok()?)?;
-        for a in e.log {
-            if a.kind == "read" && digest_at(whole(a.what)) != a.digest {
-                return Option::None;
-            }
+    for (name, below) in [
+        ("XDG_CACHE_HOME", "/coil/comptime"),
+        ("HOME", "/.cache/coil/comptime"),
+        ("USERPROFILE", "/.cache/coil/comptime"),
+    ] {
+        let at = var(name).unwrap_or("");
+        if at != "" {
+            return at + below;
         }
-        return Option::Some(e);
     }
+    return "";
+}
 
-    /// Whether `e` stands. With `--comptime-refresh` only what it has from files does.
-    pub fn stands(Entry e) -> bool {
-        for a in e.log {
-            if self.refresh && a.kind != "read" {
-                return false;
-            }
+/// What is kept as `key`, where each file that it read is as it was.
+fn found(Keeping keeps, string key) -> Option<Entry> {
+    let e = decoded(read_text(place_of(keeps) + "/" + key + ".entry").ok()?)?;
+    for a in e.log {
+        if a.kind == "read" && digest_at(whole(a.what)) != a.digest {
+            return Option::None;
         }
-        return true;
     }
+    return Option::Some(e);
+}
 
-    /// Keeps `e` as `key` if it is worth it. What cannot be written is computed again some
-    /// time.
-    pub fn keep(string key, Entry e) {
-        let place = self.place();
-        if place == "" || !is_worth(e.log) || create_dir_all(place).is_err() {
-            return;
+/// Whether `e` stands. With `--comptime-refresh` only what it has from files does.
+fn stands(Keeping keeps, Entry e) -> bool {
+    for a in e.log {
+        if keeps.refresh && a.kind != "read" {
+            return false;
         }
-        let path = place + "/" + key + ".entry";
-        let part = path + "." + wall_nanos().show();
-        if write_text(part, encoded(e)).is_ok() && rename(part, path).is_err() {
-            let _ = remove_file(part);
-        }
+    }
+    return true;
+}
+
+/// Keeps `e` as `key` if it is worth it. What cannot be written is computed again some
+/// time.
+fn keep(Keeping keeps, string key, Entry e) {
+    let place = place_of(keeps);
+    if place == "" || !is_worth(e.log) || create_dir_all(place).is_err() {
+        return;
+    }
+    let path = place + "/" + key + ".entry";
+    let part = path + "." + wall_nanos().show();
+    if write_text(part, encoded(e)).is_ok() && rename(part, path).is_err() {
+        let _ = remove_file(part);
     }
 }
 
@@ -164,7 +162,7 @@ fn key_of(
 /// Whether code for which there are the grants `may` looks at anything whose results are to be
 /// kept.
 fn looks(Vec<Grant> may, Target t) -> bool {
-    return may.len() > 0 && t.keeps.place() != "";
+    return may.len() > 0 && place_of(t.keeps) != "";
 }
 
 /// Stands for the source of `modules[at]`, with what macros wrote there, and of the modules

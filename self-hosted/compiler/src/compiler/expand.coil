@@ -31,7 +31,7 @@ use compiler::stage::replace;
 use compiler::outside::allowed;
 use compiler::target::Target;
 use syntax::ast::{Arg, AttrArg, AttrValue, Attribute, Block, Expr, ExprKind};
-use compiler::results::{Entry, key_of, looks, sources_of, used_by};
+use compiler::results::{Entry, found, keep, key_of, looks, sources_of, stands, used_by};
 use syntax::ast::Item;
 use syntax::ast::ItemKind;
 use syntax::ast::MacroKind;
@@ -453,9 +453,9 @@ impl Expansion {
         return match if key == "" {
             Option::None
         } else {
-            keeps.find(key)
+            found(keeps, key)
         } {
-            Option::Some(e) => if keeps.stands(e) {
+            Option::Some(e) => if stands(keeps, e) {
                 Before::Text(e.value)
             } else {
                 Before::Old(e.value)
@@ -483,7 +483,7 @@ impl Expansion {
             for a in machine.seen {
                 log.push(a);
             }
-            self.macros.target.keeps.keep(key, new Entry(name, log, text));
+            keep(self.macros.target.keeps, key, new Entry(name, log, text));
         }
         if let Before::Old(old) = before {
             if old != text {

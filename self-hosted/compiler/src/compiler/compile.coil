@@ -22,6 +22,7 @@ use compiler::comptime::explain;
 use compiler::comptime::is_comptime;
 use compiler::reached::reached;
 use compiler::results::Entry;
+use compiler::results::keep;
 use compiler::results::key_of;
 use compiler::results::looks;
 use compiler::results::sources_of;
@@ -964,7 +965,7 @@ fn compute(
                 let log = m.logs.get(at).unwrap_or(Vec::new());
                 if key != "" && log.len() > 0 {
                     let text = value_text(words, m.heap, b.cells, program);
-                    target.keeps.keep(key, new Entry("const `" + c.name + "`", log, text));
+                    keep(target.keeps, key, new Entry("const `" + c.name + "`", log, text));
                     if m.old.get(at).unwrap_or(text) != text {
                         program.found[c.module]
                             .diagnostics

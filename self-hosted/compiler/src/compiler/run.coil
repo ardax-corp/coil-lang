@@ -67,6 +67,8 @@ use compiler::outside::Outside;
 use compiler::outside::SECONDS;
 use compiler::outside::allowed;
 use compiler::outside::no_keeping;
+use compiler::results::found;
+use compiler::results::stands;
 use compiler::results::value_of;
 use compiler::target::Target;
 use syntax::diagnostic::{LineMap, line_column};
@@ -240,13 +242,13 @@ impl Machine {
         if key == "" {
             return false;
         }
-        let e = match self.keeps.find(key) {
+        let e = match found(self.keeps, key) {
             Option::Some(e) => e,
             Option::None => {
                 return false;
             },
         };
-        if !self.keeps.stands(e) {
+        if !stands(self.keeps, e) {
             self.old.insert(i, e.value);
             return false;
         }

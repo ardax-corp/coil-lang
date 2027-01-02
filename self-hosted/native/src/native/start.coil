@@ -25,6 +25,9 @@ use native::tables::label_places;
 /// The function that runs the program, an entry like those of its bodies.
 const START: string = "coil_aot_start";
 
+/// The function of the thread that `main` starts for Android.
+const APART: string = "coil_native_main";
+
 /// In the state of the runtime: the stack `init` made for the program, or 0, and the
 /// limit of the stack at hand.
 const RT_MAIN_STACK: int = 2920;
@@ -165,9 +168,6 @@ fn starting_graph() -> Result<Graph, string> {
     c.ret(status(c, c.load(all, 24)));
     return c.finish(Width::I32);
 }
-
-/// The function of that thread.
-const APART: string = "coil_native_main";
 
 fn apart_graph(bool threads, bool cases) -> Result<Graph, string> {
     let c = Code::new([Width::I64]);
