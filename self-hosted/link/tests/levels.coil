@@ -1,9 +1,7 @@
 // Which contracts are in a program at each level, and what `Builder` takes from the flags.
 use compiler::compile::compile_for;
 use compiler::target::machine_of;
-use link::link::Linked;
-use link::link::Piece;
-use link::link::link;
+use link::link::{Linked, Piece, link};
 use compiler::memory::Memory;
 use tests::assert;
 use text::{Joined, Searchable};
