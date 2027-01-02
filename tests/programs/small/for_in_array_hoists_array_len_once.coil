@@ -1,0 +1,10 @@
+// @output 123
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn main() {
+    let a = [1, 2, 3];
+    for x in a {
+        write(stdout(), to_bytes(format("%i", x)));
+    }
+}

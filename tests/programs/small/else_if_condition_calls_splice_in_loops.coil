@@ -1,0 +1,27 @@
+// @output 14
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn is_d(byte c) -> bool {
+    return c >= "0" && c <= "9";
+}
+
+fn count(Vec<byte> b) -> int {
+    let i = 0;
+    let n = 0;
+    while i < b.len() {
+        if b[i] == "." {
+            n = n + 10;
+        } else if is_d(b[i]) {
+            n = n + 1;
+        } else {
+            break;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn main() {
+    let _ = write(stdout(), to_bytes(format("%i", count(to_bytes("12.34x5")))));
+}

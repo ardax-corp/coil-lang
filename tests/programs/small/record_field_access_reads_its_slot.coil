@@ -1,0 +1,8 @@
+// @output 7
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn main() {
+    let d = { foo: 7 };
+    write(stdout(), to_bytes(format("%i", d.foo)));
+}

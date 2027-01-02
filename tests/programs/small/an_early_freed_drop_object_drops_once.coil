@@ -1,0 +1,27 @@
+// @output 1\n
+use gc::collect;
+use io::sync::println;
+use string::format;
+
+static let drops: int = 0;
+
+class Handle {
+    pub fd: int,
+}
+
+impl Handle {
+    fn drop() {
+        drops = drops + 1;
+    }
+}
+
+#[inline(never)]
+fn make() {
+    let h = new Handle(1);
+}
+
+fn main() {
+    make();
+    collect();
+    let _ = println(format("%i", drops));
+}

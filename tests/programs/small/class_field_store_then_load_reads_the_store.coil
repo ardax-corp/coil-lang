@@ -1,0 +1,17 @@
+// @output 5
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+class Point {
+    pub x: int,
+    pub y: int,
+}
+
+fn bump(Point p) -> int {
+    p.x = 3;
+    return p.x + p.y;
+}
+
+fn main() {
+    write(stdout(), to_bytes(format("%i", bump(new Point(1, 2)))));
+}

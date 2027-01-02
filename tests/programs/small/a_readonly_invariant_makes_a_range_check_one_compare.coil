@@ -1,0 +1,15 @@
+// @output 7
+use io::{stdout, write};
+use string::{format, to_bytes};
+use thread::SharedBuffer;
+
+#[inline(never)]
+fn read(SharedBuffer<int> b, int i) -> int {
+    return b.get(i);
+}
+
+fn main() {
+    let b: SharedBuffer<int> = SharedBuffer::new(4);
+    b.set(2, 7);
+    write(stdout(), to_bytes(format("%i", read(b, 2))));
+}

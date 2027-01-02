@@ -1,0 +1,16 @@
+// @output 10,20
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn pick(bool c) -> int {
+    if !c {
+        return 10;
+    } else {
+        return 20;
+    }
+}
+
+fn main() {
+    write(stdout(), to_bytes(format("%i,", pick(false))));
+    write(stdout(), to_bytes(format("%i", pick(true))));
+}

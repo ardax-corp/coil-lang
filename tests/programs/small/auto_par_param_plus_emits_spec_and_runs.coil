@@ -1,0 +1,14 @@
+// @output 524288
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn walk(int n, int k) -> int {
+    if n <= 0 {
+        return k;
+    }
+    return walk(n - 1, k) + walk(n - 1, k + 1);
+}
+
+fn main() {
+    write(stdout(), to_bytes(format("%i", walk(16, 0))));
+}

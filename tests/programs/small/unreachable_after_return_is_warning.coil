@@ -1,0 +1,12 @@
+// @output 1
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn f() -> int {
+    return 1;
+    write(stdout(), to_bytes("dead"));
+}
+
+fn main() {
+    write(stdout(), to_bytes(format("%i", f())));
+}

@@ -1,0 +1,19 @@
+// @output 0
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn main() {
+    let v: Vec<int> = Vec::new();
+    v.push(1);
+    v.push(2);
+    let a = v[0];
+    let b = v[1];
+    let n = 0;
+    while n < 10 {
+        if a < b {
+            break;
+        }
+        n = n + 1;
+    }
+    write(stdout(), to_bytes(format("%i", n)));
+}

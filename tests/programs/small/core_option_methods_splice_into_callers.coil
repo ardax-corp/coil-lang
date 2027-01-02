@@ -1,0 +1,26 @@
+// @output 41
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+class V {
+    pub n: int,
+}
+
+fn find(Vec<V> xs, int k) -> Option<V> {
+    if k < xs.len() {
+        return Some(xs[k]);
+    }
+    return None;
+}
+
+fn main() {
+    let xs: Vec<V> = [new V(1), new V(2), new V(3)];
+    let t = 0;
+    let i = 0;
+    while i < 10 {
+        t = t + find(xs, i % 5).map_or(0, fn (V v) => v.n);
+        t = t + find(xs, i % 4).unwrap_or(new V(7)).n;
+        i = i + 1;
+    }
+    write(stdout(), to_bytes(format("%i", t)));
+}

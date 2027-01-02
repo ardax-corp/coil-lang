@@ -1,0 +1,21 @@
+// @output 28657
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn fib(int n) -> int {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn pair_fib(int n) -> int {
+    if n <= 0 {
+        return 0;
+    }
+    return fib(n) + fib(n - 1);
+}
+
+fn main() {
+    write(stdout(), to_bytes(format("%i", pair_fib(22))));
+}

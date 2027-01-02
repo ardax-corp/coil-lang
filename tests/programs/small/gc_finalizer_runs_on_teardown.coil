@@ -1,0 +1,24 @@
+// @output closed
+use io::{stdout, write};
+use string::to_bytes;
+
+static let drops: int = 0;
+
+class Handle {
+    pub fd: int,
+}
+
+impl Handle {
+    fn drop() {
+        write(stdout(), to_bytes("closed"));
+        drops = drops + 1;
+    }
+}
+
+fn make() {
+    let h = new Handle(1);
+}
+
+fn main() {
+    make();
+}

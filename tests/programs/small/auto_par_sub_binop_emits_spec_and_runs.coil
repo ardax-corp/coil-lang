@@ -1,0 +1,14 @@
+// @output -1
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn diff(int n) -> int {
+    if n <= 1 {
+        return n;
+    }
+    return diff(n - 1) - diff(n - 2);
+}
+
+fn main() {
+    write(stdout(), to_bytes(format("%i", diff(22))));
+}

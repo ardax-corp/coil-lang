@@ -1,0 +1,26 @@
+// @output 42
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+trait Convert<A, B> {
+    fn cast(A x) -> B {}
+}
+
+impl Convert<int> for int {
+    pub fn cast(int x) -> int {
+        return x;
+    }
+}
+
+fn convert_fn<A, B>(A x) -> B where Convert<A, B> {
+    return x.cast();
+}
+
+fn capture_convert<A, B>(A _wa, B _wb) where Convert<A, B> {
+    return convert_fn;
+}
+
+fn main() {
+    let f = capture_convert(0, 0);
+    write(stdout(), to_bytes(format("%i", f(42))));
+}

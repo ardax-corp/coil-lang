@@ -1,0 +1,56 @@
+// @output 2 2 1 15 195
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+class P {
+    pub src: Vec<byte>,
+    pub pos: int,
+    pub lines: int,
+}
+
+impl P {
+    pub fn skip() {
+        while self.pos < self.src.len() && self.src[self.pos] == " " {
+            self.pos = self.pos + 1;
+        }
+    }
+    pub fn count_to(int j) {
+        let i = self.pos;
+        while i < j {
+            if self.src[i] == "\n" {
+                self.lines = self.lines + 1;
+            }
+            i = i + 1;
+        }
+        self.pos = j;
+    }
+}
+
+fn total(Vec<byte> b) -> int {
+    let s = 0;
+    let i = 0;
+    while i < b.len() {
+        s = s + (b[i] as int);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn word(P p) -> int {
+    p.skip();
+    let start = p.pos;
+    while p.pos < p.src.len() && p.src[p.pos] != " " {
+        p.pos = p.pos + 1;
+    }
+    return p.pos - start;
+}
+
+fn main() {
+    let p = new P(to_bytes("  ab   c\n  def "), 0, 0);
+    let a = word(p);
+    let b = word(p);
+    p.pos = 0;
+    p.count_to(p.src.len());
+    let t = total(to_bytes("ab"));
+    let _ = write(stdout(), to_bytes(format("%i %i %i %i %i", a, b, p.lines, p.pos, t)));
+}

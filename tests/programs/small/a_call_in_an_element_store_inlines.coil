@@ -1,0 +1,28 @@
+// @output 1.75 4.0
+use io::{stdout, write};
+use string::{format, to_bytes};
+use thread::SharedBuffer;
+
+fn at(Vec<float> v, int i) -> float {
+    let x = v[i];
+    return x + x;
+}
+
+fn mix(Vec<float> src, SharedBuffer<float> sb, Vec<float32> out, int n) -> Vec<float32> {
+    let o = mut out;
+    let i = 0;
+    while i < n {
+        o[i] = o[i] + (at(src, i) as float32) * 0.25;
+        o[i] = o[i] + (sb.get(i) as float32) * 0.25;
+        i += 1;
+    }
+    return o;
+}
+
+fn main() {
+    let src: Vec<float> = [1.0, 2.0, 3.0, 4.0];
+    let sb: SharedBuffer<float> = SharedBuffer::from(src);
+    let out: Vec<float32> = [1.0 as float32, 1.0 as float32, 1.0 as float32, 1.0 as float32];
+    out = mix(src, sb, out, 4);
+    write(stdout(), to_bytes(format("%f %f", out[0] as float, out[3] as float)));
+}

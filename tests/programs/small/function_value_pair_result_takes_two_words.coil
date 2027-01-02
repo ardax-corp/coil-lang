@@ -1,0 +1,27 @@
+// @output 16
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn run(int -> Option<int> f) -> int {
+    let s = 0;
+    let i = 0;
+    while i < 10 {
+        s += match f(i) {
+            Some(v) => v,
+            None => 1,
+        };
+        i += 1;
+    }
+    return s;
+}
+
+fn main() {
+    let k = 2;
+    let r = run(fn (int x) use (k) {
+        if x % 3 == 0 {
+            return None;
+        }
+        return Some(x / k);
+    });
+    let _ = write(stdout(), to_bytes(format("%i", r)));
+}

@@ -1,0 +1,19 @@
+// @output 42
+use gc::collect;
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn keep([int; 3] xs) -> [int; 3] {
+    let junk = [1, 2, 3];
+    collect();
+    if junk == xs {
+        return junk;
+    }
+    return xs;
+}
+
+fn main() {
+    let a = [42, 7, 0];
+    let b = keep(a);
+    write(stdout(), to_bytes(format("%i", b[0])));
+}

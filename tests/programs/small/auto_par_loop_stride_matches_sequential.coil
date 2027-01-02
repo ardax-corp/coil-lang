@@ -1,0 +1,13 @@
+// @output 1560,80
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn main() {
+    let acc = 0;
+    let i = 0;
+    while i < 80 {
+        acc = acc + i;
+        i = i + 2;
+    }
+    write(stdout(), to_bytes(format("%i,%i", acc, i)));
+}

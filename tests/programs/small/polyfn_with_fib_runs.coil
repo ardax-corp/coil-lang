@@ -1,0 +1,19 @@
+// @output 8
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn id<T>(T x) -> T {
+    return x;
+}
+
+fn fib(int n) -> int {
+    if n <= 2 {
+        return 1;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    let f = id;
+    write(stdout(), to_bytes(format("%i", f(fib(6)))));
+}

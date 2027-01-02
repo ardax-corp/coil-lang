@@ -1,0 +1,19 @@
+// @output 0 short\n
+use clock::{mono_nanos, sleep_ms};
+use io::sync::print;
+use string::format;
+
+fn main() {
+    let short = 0;
+    let i = 0;
+    while i < 300 {
+        let ms = 1 + i % 5;
+        let from = mono_nanos();
+        sleep_ms(ms);
+        if mono_nanos() - from < ms * 1000000 {
+            short += 1;
+        }
+        i += 1;
+    }
+    let _ = print(format("%i short\n", short));
+}

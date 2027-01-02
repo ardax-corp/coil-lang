@@ -1,0 +1,14 @@
+// @output 12
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+fn tak(int a, int b, int c) -> int {
+    if b >= a {
+        return c;
+    }
+    return tak(tak(a - 1, b, c), tak(b - 1, c, a), tak(c - 1, a, b));
+}
+
+fn main() {
+    write(stdout(), to_bytes(format("%i", tak(21, 12, 6))));
+}

@@ -1,0 +1,15 @@
+// @output 7
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+class Handle {
+    pub fd: int,
+}
+
+impl Handle {
+    fn drop() {}
+}
+
+fn main() {
+    write(stdout(), to_bytes(format("%i", new Handle(7).fd)));
+}

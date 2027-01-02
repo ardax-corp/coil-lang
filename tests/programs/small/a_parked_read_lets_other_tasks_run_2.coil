@@ -1,0 +1,12 @@
+// @output three\n42\n
+use io::sync::println;
+use string::format;
+
+const NAMES = ["one", "two", "three"];
+
+const NUMBERS = [40, 2];
+
+fn main() {
+    println(NAMES[2]);
+    println(format("%i", NUMBERS[0] + NUMBERS[1]));
+}

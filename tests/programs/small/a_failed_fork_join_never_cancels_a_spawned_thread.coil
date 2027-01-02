@@ -1,0 +1,38 @@
+// @output 196418
+use io::{stdout, write};
+use string::to_bytes;
+use thread::{join, spawn};
+
+fn fib(int n) -> int {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn big(int i) -> int {
+    return i + 2;
+}
+
+// From `0` the product stays `0`; a chunk's from `1` overflows.
+fn zeroed(int n) -> int {
+    let acc = 0;
+    for i in 0..n {
+        acc = acc * big(i);
+    }
+    return acc;
+}
+
+fn main() {
+    let r = match spawn(fn () => fib(27)) {
+        Result::Ok(t) => {
+            let z = zeroed(400000);
+            match join(t) {
+                Result::Ok(v) => v + z,
+                Result::Err(_) => 0 - 1,
+            }
+        },
+        Result::Err(_) => 0 - 2,
+    };
+    let _ = write(stdout(), to_bytes(r.show()));
+}

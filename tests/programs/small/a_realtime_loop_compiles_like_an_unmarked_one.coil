@@ -1,0 +1,32 @@
+// @output 2.0 2.0
+use io::{stdout, write};
+use string::{format, to_bytes};
+
+#[inline(never)]
+fn mix(Vec<float> src, Vec<float> out, int n, float g) -> Vec<float> {
+    let o = mut out;
+    let i = 0;
+    while i < n {
+        o[i] = o[i] + src[i] * g;
+        i += 1;
+    }
+    return o;
+}
+
+#[realtime]
+fn mix_rt(Vec<float> src, Vec<float> out, int n, float g) -> Vec<float> {
+    let o = mut out;
+    let i = 0;
+    while i < n {
+        o[i] = o[i] + src[i] * g;
+        i += 1;
+    }
+    return o;
+}
+
+fn main() {
+    let src: Vec<float> = [1.0, 2.0, 3.0, 4.0];
+    let a = mix(src, [0.0, 0.0, 0.0, 0.0], 4, 0.5);
+    let b = mix_rt(src, [0.0, 0.0, 0.0, 0.0], 4, 0.5);
+    write(stdout(), to_bytes(format("%f %f", a[3], b[3])));
+}

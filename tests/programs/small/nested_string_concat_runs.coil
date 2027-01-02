@@ -1,0 +1,11 @@
+// @output abc
+use io::{stdout, write};
+use string::to_bytes;
+
+fn main() {
+    let a = "a";
+    let b = "b";
+    let c = "c";
+    let ab = a + b;
+    write(stdout(), to_bytes(ab + c));
+}

@@ -1,0 +1,40 @@
+// @output 0.0
+use io::{stdout, write};
+use string::{format, to_bytes};
+use thread::SharedBuffer;
+
+fn frame_at(float pos) -> int
+    ensures result >= 0
+{
+    if pos < 0.0 {
+        return 0;
+    }
+    return pos as int;
+}
+
+#[inline(never)]
+fn mix(SharedBuffer<float32> src, int n, float step) -> float {
+    let len = src.len();
+    let pos = 0.0;
+    let acc = 0.0;
+    let f = 0;
+    while f < n {
+        let i = frame_at(pos);
+        let j = i + i;
+        let a: float32 = 0.0;
+        let b: float32 = 0.0;
+        if j + 2 < len {
+            a = src.get(j);
+            b = src.get(j + 2);
+        }
+        acc = acc + ((a + b) as float);
+        pos = pos + step;
+        f += 1;
+    }
+    return acc;
+}
+
+fn main() {
+    let b: SharedBuffer<float32> = SharedBuffer::new(64);
+    let _ = write(stdout(), to_bytes(format("%f", mix(b, 8, 1.5))));
+}
