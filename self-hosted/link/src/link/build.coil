@@ -2,6 +2,8 @@
 // runtime's, and makes it faster where that is asked for.
 use compiler::compile::compile_for;
 use compiler::load::is_builtin;
+use compiler::packages::no_packages;
+use compiler::packages::Packages;
 use compiler::program::Program;
 use compiler::target::machine_of;
 use compiler::target::target_of;
@@ -50,6 +52,9 @@ class Builder {
     runtimes: Vec<Option<Vec<Piece>>>,
     /// The files whose lines get probes (`link::probes`), none without.
     counted: Option<string -> bool>,
+    packages: Packages,
+    /// Those for the program made last, by its file.
+    seen: Option<(string, Packages)>,
     /// The paths of a file that has another text than on the disk, and that text.
     pub changed: Option<(Vec<string>, string)>,
 }
@@ -100,6 +105,9 @@ impl Builder {
             argv,
             [Option::None, Option::None, Option::None, Option::None],
             Option::None,
+            // Who takes a command line says what is wrong with it.
+            Packages::of(argv).unwrap_or(no_packages()),
+            Option::None,
             Option::None,
         );
     }
@@ -132,10 +140,37 @@ impl Builder {
 
     /// The text of the module at `path` for the program `file`.
     pub fn text_at(string file, string path) -> Option<string> {
-        return match place(self.roots, folder_of(file), path) {
+        return match self.place(file, path) {
             Option::Some(at) => self.text_of(at),
             Option::None => Option::None,
         };
+    }
+
+    /// The file of the module at `path` for the program `file`.
+    fn place(string file, string path) -> Option<string> {
+        if self.packages.is_none() {
+            return place(self.roots, folder_of(file), path);
+        }
+        return match self.packages_for(file).place(path.split("/")) {
+            Option::Some(found) => {
+                let (at, _) = found;
+                Option::Some(at)
+            },
+            Option::None => Option::None,
+        };
+    }
+
+    /// The packages, as the program `file` sees them.
+    fn packages_for(string file) -> Packages {
+        if let Option::Some(known) = self.seen {
+            let (of, packages) = known;
+            if of == file {
+                return packages;
+            }
+        }
+        let made = self.packages.of_file(file, folder_of(file));
+        self.seen = Option::Some((file, made));
+        return made;
     }
 
     /// Where the text of each module of `program`, the one of `file`, is.
@@ -148,7 +183,7 @@ impl Builder {
             }
             let path = m.module.replace_all("::", "/");
             let own = "<coil>/" + path + ".coil";
-            let at = place(self.roots, folder_of(file), path).unwrap_or(own);
+            let at = self.place(file, path).unwrap_or(own);
             // A file may have the name of a module of the compiler and be another one.
             if is_builtin(m.module) && self.text_of(at) != Option::Some(m.source) {
                 at = own;
@@ -175,6 +210,7 @@ impl Builder {
     /// The whole program of a file with this text.
     pub fn linked_text(string file, string source) -> Result<Linked, string> {
         let machine = machine_of(self.flags, source);
+        machine.packages = self.packages_for(file);
         let own = self;
         let find = fn (string path) use (own, file) => own.text_at(file, path);
         let flag = named(source);

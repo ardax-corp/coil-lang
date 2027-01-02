@@ -8,6 +8,8 @@ use compiler::heap::MOST_BYTES;
 use compiler::grants::nothing;
 use compiler::outside::Grant;
 use compiler::outside::grant;
+use compiler::packages::Packages;
+use compiler::packages::no_packages;
 use conv::parse_int;
 use compiler::stage::{Edit, Part, replace};
 use syntax::ast::Arg;
@@ -58,6 +60,8 @@ class Target {
     pub marks: bool,
     /// Which contracts are checked when the program runs (`compiler::levels`).
     pub contracts: int,
+    /// The packages that its modules are in.
+    pub packages: Packages,
 }
 
 /// No clause is checked.
@@ -89,6 +93,7 @@ fn this_target() -> Target {
         false,
         false,
         ALL,
+        no_packages(),
     );
 }
 

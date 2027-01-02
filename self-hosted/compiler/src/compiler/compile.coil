@@ -113,7 +113,7 @@ fn compile_for(string source, string -> Option<string> find, Target target) -> P
 /// The same for a program that may be one that runs the macros of another. `macros`
 /// is what they know.
 fn compile_in(string source, string -> Option<string> find, Macros macros) -> Program {
-    let loader = read(source, find, macros.target);
+    let loader = read(source, find, macros.target, macros.owner);
     let grants = macros.target.grants;
     let cyclic = loader.cycles();
     if loader.is_open() && !cyclic && !any_error(mistakes(loader.modules)) {
@@ -133,6 +133,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         } else {
             macros.target.may
         },
+        macros.target.packages,
     );
     let found = mistakes(program.modules);
     if any_error(found) {

@@ -172,6 +172,22 @@ fn making() -> Vec<Flag> {
         )
             .repeated(),
         valued(
+            "package",
+            "",
+            "NAME=DIR",
+            "",
+            "A folder with the modules of the package NAME (repeatable). With any `--package`, each package has its own view of the modules: see `--dep`",
+        )
+            .repeated(),
+        valued(
+            "dep",
+            "",
+            "[FROM/]NAME[:PREFIX]",
+            "",
+            "The project (or package FROM) imports package NAME, under PREFIX when given (`use PREFIX::module`) (repeatable)",
+        )
+            .repeated(),
+        valued(
             "define",
             "",
             "NAME[=VALUE]",

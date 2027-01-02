@@ -4,6 +4,7 @@
 // and has one function for each: it takes what the macro is given as a string and
 // gives the text that the macro writes.
 use collections::map::HashMap;
+use compiler::packages::KNOWS_ALL;
 use compiler::describe::Given;
 use compiler::describe::Wire;
 use compiler::describe::after_space;
@@ -63,6 +64,8 @@ shared class Macros {
     pub known: HashMap<string, string>,
     /// The machine the program is for.
     pub target: Target,
+    /// The package whose view the program has that is compiled next (`compiler::packages`).
+    pub owner: int,
 }
 
 /// The program that runs the macros of a module.
@@ -73,7 +76,7 @@ shared class Provider {
 }
 
 fn no_macros(Target target) -> Macros {
-    return new Macros(Vec::new(), HashMap::new(), HashMap::new(), target);
+    return new Macros(Vec::new(), HashMap::new(), HashMap::new(), target, target.packages.entry);
 }
 
 /// The macro a use names, or why there is none.
@@ -441,6 +444,7 @@ impl Expansion {
         if !self.macros.providers.contains(path) {
             self.macros.open.push(path);
             let compile = self.compile;
+            self.macros.owner = KNOWS_ALL;
             let program = compile(program_of(path, self.modules[module].macros));
             self.macros.open.pop();
             self.macros.providers.insert(path, provider_of(program, path, self.macros.target));
@@ -614,6 +618,7 @@ impl Expansion {
             }
             self.macros.open.push(m.path);
             let compile = self.compile;
+            self.macros.owner = m.owner;
             let made = compile(program);
             self.macros.open.pop();
             if self.block_mistakes(made, item, head.len(), body) {

@@ -6,6 +6,7 @@ use command::model::Command;
 use command::parse::Parsed;
 use io::fs::is_dir;
 use collections::vec::VecEq;
+use compiler::packages::Packages;
 use text::{Joined, Searchable};
 
 /// `argv` with what is beside the program `own`, unless it names a `--prelude`: the folder
@@ -153,6 +154,7 @@ fn asked(Command root, Parsed p) -> Result<Package, string> {
         p.rest,
         settled(name, p, p.flag_words(root)),
     );
+    let _ = Packages::of(out.flags)?;
     if tests {
         return Result::Ok(out);
     }

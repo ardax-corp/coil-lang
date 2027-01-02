@@ -13,6 +13,9 @@ use compiler::send::Rule;
 use compiler::send::Use as Crossing;
 use compiler::send::crossings;
 use compiler::target::ALL;
+use compiler::packages::KNOWS_ALL;
+use compiler::packages::Packages;
+use compiler::load::views;
 use compiler::types::applied;
 use compiler::types::args_of;
 use compiler::types::bare_of;
@@ -767,7 +770,17 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
     let next_id = program.next_id;
     let ends: Vec<int> = [];
     let parts: Vec<Vec<Part>> = [];
+    let owners: Vec<int> = [];
     for m in program.modules {
+        // The compiler's own modules are in no package.
+        owners
+            .push(
+                if m.native {
+                    KNOWS_ALL
+                } else {
+                    m.owner
+                },
+            );
         ends.push(m.end);
         parts.push(m.stage.parts);
     }
@@ -779,6 +792,9 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
         Vec::new(),
         Names::empty(),
         Vec::new(),
+        HashMap::new(),
+        program.packages,
+        owners,
         HashMap::new(),
         HashMap::new(),
         Vec::new(),
@@ -2172,6 +2188,12 @@ class Checker {
     /// Those of each module.
     pub all_names: Vec<Names>,
     pub module_by_path: HashMap<string, int>,
+    /// The packages of the program, and that of each module.
+    pub packages: Packages,
+    pub owners: Vec<int>,
+    /// What a package calls a module, by its number and that name, and the name in the
+    /// whole program, or "" where it sees none.
+    pub names_of_modules: HashMap<string, string>,
     /// Which modules are the compiler's and known only where something is imported.
     pub closed_modules: HashMap<int, bool>,
     /// The path of each module.
@@ -7814,7 +7836,7 @@ impl Checker {
             whole = whole + part;
             i += 1;
         }
-        return match self.module_by_path.get(whole) {
+        return match self.module_by_path.get(self.meant(whole, path.start)) {
             Option::Some(m) => if self.may_name(m, path, n) {
                 Option::Some(self.all_names[m])
             } else {
@@ -7822,6 +7844,32 @@ impl Checker {
             },
             Option::None => Option::None,
         };
+    }
+
+    /// The name in the whole program of the module that is called `whole` at `at`.
+    fn meant(string whole, int at) -> string {
+        if self.packages.is_none() {
+            return whole;
+        }
+        let owners = views(self.written[self.module], self.owners, self.owners[self.module], at);
+        for o in owners {
+            let key = o.show() + " " + whole;
+            let name = match self.names_of_modules.get(key) {
+                Option::Some(known) => known,
+                Option::None => {
+                    let found = match self.packages.seen(o, whole.split("::")) {
+                        Option::Some(path) => path.join("::"),
+                        Option::None => "",
+                    };
+                    self.names_of_modules.insert(key, found);
+                    found
+                },
+            };
+            if name != "" {
+                return name;
+            }
+        }
+        return whole;
     }
 
     /// Whether `path` may name what follows its first `n` names, which are module `m`:

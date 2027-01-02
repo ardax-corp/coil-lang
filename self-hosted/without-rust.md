@@ -19,7 +19,7 @@ About 318,000 lines of our own, 53,000 of them tests, and 82,000 of Cranelift in
 
 | In Rust | Lines | In Coil |
 |---|---:|---|
-| `parser`, `compiler`, `comptime` | 217,000 | `syntax`, `compiler`, `opt`, `mir`, `link`. Not there: fork-join of loops (`--auto-par`), `--fold-calls`, `--cow-report`, `--package` and `--dep`, `compiler::verify`, the facts that the language server asks for |
+| `parser`, `compiler`, `comptime` | 217,000 | `syntax`, `compiler`, `opt`, `mir`, `link`. Not there: fork-join of loops (`--auto-par`), `--fold-calls`, `--cow-report`, `compiler::verify`, the facts that the language server asks for |
 | `coil-native`, `coil-runtime`, `coil-host`, `third_party` | 105,000 | `native`, for `package` on all desktop systems and `run` on x86-64 Linux |
 | `coil-wasm`, `coil-wasm-interp` | 13,000 | nothing makes wasm. Code that runs while compiling has `compiler::run` |
 | `src` (`coil`), `coil-args`, `coil-cli`, `reporting`, `common` | 23,000 | `command` and `native::driver` have `run`, `package`, `test`, `mutate`, `debug` and `completions` with some of their flags |
@@ -46,7 +46,8 @@ others can go beside them.
    and `wire`, which run the programs of those names.
 2. (Done.) The profiles (`--release`, `--profile`, `-g`, `--contracts`). A program is optimized
    without asking, as today. Modules are first looked for in `src`.
-3. `--package`, `--dep`.
+3. (Done.) `--package`, `--dep`: the modules of each dependency by the name that the project gives
+   it.
 4. What a tool reads: `--log-json`, `--log-lsp`, `--deny-warnings`, `test --json` with warnings,
    `builtin-docs`.
 5. `dissect`.
