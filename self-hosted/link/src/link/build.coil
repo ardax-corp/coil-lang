@@ -8,6 +8,7 @@ use compiler::load::is_builtin;
 use compiler::packages::no_packages;
 use compiler::packages::OWN;
 use compiler::packages::Packages;
+use compiler::outside::slashed;
 use compiler::program::Program;
 use compiler::target::Target;
 use compiler::target::machine_of;
@@ -114,10 +115,10 @@ impl Builder {
         let bare = false;
         for i in 0..argv.len() - 1 {
             if argv[i] == "--root" {
-                roots.push(argv[i + 1]);
+                roots.push(slashed(argv[i + 1]));
             }
             if argv[i] == "--prelude" {
-                prelude = argv[i + 1];
+                prelude = slashed(argv[i + 1]);
             }
             if argv[i] == "-g" {
                 bare = argv[i + 1] == "0";

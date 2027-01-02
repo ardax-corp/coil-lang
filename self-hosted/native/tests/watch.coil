@@ -1,7 +1,7 @@
 // Programs under a debugger: where they stop, what runs there, and what the locals are.
 use link::build::Builder;
 use native::jit::loaded;
-use native::jit::page_size;
+use native::system::page_size;
 use native::machine::Machine;
 use native::runtimes::Runtimes;
 use native::session::Condition;

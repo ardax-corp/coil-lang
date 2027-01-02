@@ -269,6 +269,13 @@ fn making() -> Vec<Flag> {
             "",
             "Memory strategy the program is compiled for: rc (reference counts and the cycle collector, default), arena (an arena per heap; only resource objects are counted), gc (a tracing collector; only resource objects are counted) or none (nothing is counted or freed; experimental), or a registered name or qualified strategy type",
         ),
+        valued(
+            "fold-calls",
+            "",
+            "WHEN",
+            "values:on,off",
+            "Compute calls whose arguments are known while compiling (default: on)",
+        ),
         valued("jobs", "j", "N", "", "Make code on N threads (default: one for each CPU)"),
         valued("cache", "", "DIR", "dir", "Keep the code of functions in DIR for the next time"),
         switch(

@@ -6,13 +6,13 @@ use native::dap::serve;
 use native::driver::Package;
 use native::jit::loaded;
 use native::jit::open_libraries;
-use native::jit::page_size;
 use native::libraries::Libraries;
 use native::machine::Machine;
 use native::repl::debug;
 use native::runtimes::Runtimes;
 use native::session::Session;
 use native::stops::Stops;
+use native::system::page_size;
 
 /// Does what `argv` asks for, as `what` has it. Gives the status to end with.
 fn debug_command(Vec<string> argv, Package what) -> Result<int, string> {

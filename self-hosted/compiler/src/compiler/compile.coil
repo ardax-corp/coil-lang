@@ -52,6 +52,8 @@ use compiler::lower::OUTSIDE;
 use compiler::derive::in_file;
 use compiler::effects::effect_mistakes;
 use compiler::effects::effects_told;
+use compiler::effects::pure_among;
+use compiler::fold::fold;
 use compiler::outside::for_module;
 use compiler::escape::escape_mistakes;
 use compiler::escape::escapes_told;
@@ -772,6 +774,25 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             let code = lower(body, f, tables, whole.functions[f].module);
             code.hints = hints_of(checked.states.get(made.from[f]).unwrap_or(Vec::new()));
             whole.functions[f].code = Result::Ok(new Made(body, code));
+        }
+        // A line that is counted runs, and not only its result is there.
+        if macros.target.folds && !macros.target.ends {
+            let long = fold(
+                whole,
+                fn (Vec<int> of) use (checked, made, natives) => pure_among(
+                    checked,
+                    made,
+                    natives,
+                    of,
+                ),
+            );
+            for (m, d) in long {
+                for x in without([d], allows(roots(program.modules[m].tree))) {
+                    if !is_told(whole.found[m].diagnostics, x) {
+                        whole.found[m].diagnostics.push(x);
+                    }
+                }
+            }
         }
     }
     return whole;

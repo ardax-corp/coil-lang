@@ -25,8 +25,8 @@ use native::hosts::LOADER_CALLS;
 use native::jit::Loaded;
 use native::jit::found;
 use native::jit::open_libraries;
-use native::jit::pages;
 use native::jit::ready;
+use native::system::pages;
 use native::libraries::Libraries;
 use native::machine::Machine;
 use string::{from_bytes, slice_bytes, to_bytes};
@@ -307,7 +307,10 @@ impl Module {
         open_libraries(from.said(self.libraries(), self.path)?)?;
         let names = self.texts(self.names, self.head(N_NAMES));
         let imports = found(names)?;
-        let base = pages(self.head(SIZE))?;
+        let base = pages(self.head(SIZE));
+        if base == 0 {
+            raise "no memory for the program's code";
+        }
         for i in 0..self.head(BYTES) {
             store8(base + i, self.bytes[self.image + i] as int);
         }

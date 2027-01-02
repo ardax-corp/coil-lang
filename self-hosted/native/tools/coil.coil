@@ -38,7 +38,6 @@ use command::table::coil;
 use compiler::target::this_target;
 use env::{args, exit, var};
 use io::file::write_bytes;
-use io::fs::read_link;
 use io::fs::realpath;
 use io::sync::eprintln;
 use io::sync::print;
@@ -51,6 +50,7 @@ use native::debugger::debug_command;
 use native::driver::Package;
 use native::driver::asked;
 use native::driver::with_folders;
+use native::driver::with_jobs;
 use native::host::refused;
 use native::host::write_for_host;
 use native::jit::Loaded;
@@ -61,7 +61,6 @@ use native::kits::targets_told;
 use native::libraries::Libraries;
 use native::loader::write_loader;
 use native::linker::Linker;
-use native::jit::page_size;
 use native::machine::Machine;
 use native::natives::natives_told;
 use native::module::Module;
@@ -71,6 +70,12 @@ use native::mutate::mutate;
 use native::mutate::options_of;
 use native::runtimes::Runtimes;
 use native::suite::Suite;
+use native::system::own_path;
+use native::system::page_size;
+use native::system::processors;
+use native::work::do_job;
+use native::work::job_in;
+use native::work::run_case;
 use string::slice_bytes;
 use syntax::report::{Form, message_told, quoted};
 use text::{Searchable, Text};
@@ -111,8 +116,18 @@ fn as_error(string why) -> string {
 }
 
 fn run(Vec<string> given) -> Result<unit, string> {
+    let job = job_in(given);
+    if job.len() > 0 {
+        exit(
+            if job[0] == "case" {
+                run_case(job)?
+            } else {
+                at_work(given, job)?
+            },
+        );
+    }
     let root = coil();
-    let own = read_link("/proc/self/exe").unwrap_or("");
+    let own = own_path();
     let parsed = read(root, given)?;
     if let Option::Some(status) = answer(root, parsed, own, VERSION)? {
         exit(status);
@@ -152,6 +167,9 @@ fn run(Vec<string> given) -> Result<unit, string> {
     }
     let what = asked(root, parsed)?;
     let argv = with_folders(what.flags, own);
+    if !what.test {
+        argv = with_jobs(argv, processors());
+    }
     if what.debug {
         exit(debug_command(argv, what)?);
     }
@@ -166,6 +184,15 @@ fn run(Vec<string> given) -> Result<unit, string> {
             Result::Err(why)
         },
     };
+}
+
+/// Does `job` for the process of `coil test` or `coil mutate` that made `argv` of what it was
+/// asked for.
+fn at_work(Vec<string> argv, Vec<string> job) -> Result<int, string> {
+    let runtimes = Runtimes::asked(argv, Machine::asked(argv, "native")?)?;
+    runtimes.threads = 1;
+    let paths: Vec<string> = [];
+    return do_job(Suite::of(argv, paths, Libraries::of(argv)?, Builder::of(argv), runtimes)?, job);
 }
 
 /// The program of `file`, whose warnings are told. An error that is told here is "".
@@ -250,6 +277,11 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
     )?;
     let from = Libraries::of(argv)?;
     if what.test {
+        let flags = argv;
+        argv = [parsed.path[0]];
+        for a in flags {
+            argv.push(a);
+        }
         // Each file has flags of its own in its header.
         argv.push("--file-flags");
         argv.push("--cases");

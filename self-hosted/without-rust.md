@@ -19,12 +19,12 @@ About 318,000 lines of our own, 53,000 of them tests, and 82,000 of Cranelift in
 
 | In Rust | Lines | In Coil |
 |---|---:|---|
-| `parser`, `compiler`, `comptime` | 217,000 | `syntax`, `compiler`, `opt`, `mir`, `link`. Not there: fork-join of loops (`--auto-par`), `--fold-calls`, `--cow-report`, `compiler::verify`, the facts that the language server asks for |
-| `coil-native`, `coil-runtime`, `coil-host`, `third_party` | 105,000 | `native`, for `package` on all desktop systems and `run` on x86-64 Linux |
+| `parser`, `compiler`, `comptime` | 217,000 | `syntax`, `compiler`, `opt`, `mir`, `link`. Not there: fork-join of loops (`--auto-par`), `--cow-report`, `compiler::verify`, the facts that the language server asks for |
+| `coil-native`, `coil-runtime`, `coil-host`, `third_party` | 105,000 | `native`, on all desktop systems |
 | `coil-wasm`, `coil-wasm-interp` | 13,000 | nothing makes wasm. Code that runs while compiling has `compiler::run` |
 | `src` (`coil`), `coil-args`, `coil-cli`, `reporting`, `common` | 23,000 | `command` and `native::driver` |
-| `coil-test` | 7,000 | `native::suite`, `native::mutate`, on x86-64 Linux |
-| `coil-debug` | 5,000 | `native::debugger`, on x86-64 Linux |
+| `coil-test` | 7,000 | `native::suite`, `native::mutate` |
+| `coil-debug` | 5,000 | `native::debugger` |
 | `coil-dissect` | 500 | `native::dissect` |
 | `coil-load`, `coil-embed` | 700 | `native::module`, `native::loader` with `compiler/src/prelude/load.coil` |
 | `tests/*.rs` and the tests in the crates | 53,000 | the corpus in `tests/` and the tests of the packages here |
@@ -97,9 +97,9 @@ file says the same as today's.
 
 ### G. What the compiler does not do yet
 
-Fork-join of loops and calls (`--auto-par`), calls with known arguments computed while compiling,
-`--cow-report`, and the programs that run slower than through Cranelift (#3912). A cache of whole
-programs, which makes the second run of one start at once (#3907).
+Fork-join of loops and calls (`--auto-par`), `--cow-report`, and the programs that run slower than
+through Cranelift (#3912). A cache of whole programs, which makes the second run of one start at
+once (#3907).
 
 ### H. Tests and scripts
 

@@ -50,6 +50,9 @@ const SHARED: string = "coil_debug_shared";
 
 const WATCHER: int = 0;
 
+/// The end of a new stack for the program to start on, or 0 for it to go on.
+const TOP: int = 8;
+
 const ENDED: int = 24;
 
 /// Where the stack of the program is, and what its hook got.
@@ -98,8 +101,7 @@ const PILE_RECORDS: int = 24;
 /// It is above each record, and none.
 const FLOOR: int = 9223372036854775807;
 
-/// `coil_debug_go(shared, top)`: starts the program on the stack that ends at `top`, or
-/// goes on with it where that is 0. Comes back where the debugger is to look.
+/// `coil_debug_go(shared, _)`: starts the program or goes on with it, as `TOP` says. Comes back where the debugger is to look.
 const GO: string = "coil_debug_go";
 
 /// `coil_debug_call(block, _)`: calls the function at 0 of the block with the four words
@@ -381,10 +383,11 @@ fn go_graph() -> Result<Graph, string> {
     let first = c.label();
     let again = c.label();
     let out = c.label();
-    c.branch(c.with(Binary::Ne, 1, 0), first, again);
+    let top = c.load(0, TOP);
+    c.branch(c.with(Binary::Ne, top, 0), first, again);
     c.at(first);
     let main = c.push(Node::Address(MAIN));
-    let _ = c.call("coil_rt_fiber_start", [0, 1, main, c.load(0, COUNT), c.load(0, WORDS)]);
+    let _ = c.call("coil_rt_fiber_start", [0, top, main, c.load(0, COUNT), c.load(0, WORDS)]);
     c.jump(out, Vec::new());
     c.at(again);
     let _ = c.call("coil_rt_fiber_switch", [0, c.load(0, PROGRAM)]);

@@ -1,6 +1,7 @@
 // What the comments a file of tests begins with say: `// @output 3`, `// @expected E0209`,
 // `// @xfail CELL #ISSUE WHY`. The case of a name does not matter, nor a colon after it.
 use string::{from_bytes, to_bytes};
+use target;
 use text::{Searchable, Text};
 
 /// The names there are.
@@ -155,7 +156,7 @@ fn has_issue(string text) -> bool {
 fn has_needs(string source) -> Result<bool, string> {
     for line in told(source, "needs") {
         for name in line.split(" ") {
-            if name == "wasm" {
+            if name == "wasm" || name == "unix" && target::os() == "windows" {
                 return Result::Ok(false);
             }
             let known = name == "";

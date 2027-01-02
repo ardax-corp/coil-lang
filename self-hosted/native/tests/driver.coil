@@ -80,6 +80,12 @@ test("a profile is a level of contracts and of code") {
     assert!(why(["--profile", "fast", "a.coil"]).contains("(dev, release, size)"));
 }
 
+test("fold-calls is on or off") {
+    let p = from(["package", "--fold-calls=off", "a.coil"])?;
+    assert!(p.file == "a.coil" && p.flags.join(" ").contains("--fold-calls off"));
+    assert!(why(["package", "--fold-calls", "no", "a.coil"]).contains("on, off"));
+}
+
 test("test takes files, folders and flags") {
     let p = from(["test", "--seed", "3", "tests", "a.coil", "-j", "2", "--json"])?;
     assert!(p.test);

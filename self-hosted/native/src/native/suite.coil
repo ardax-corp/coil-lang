@@ -2,6 +2,7 @@
 // work of a copy of this process, and each test one of a copy of that, so a crash ends one
 // test, and what the runtime's code takes to make or read is spent once.
 use clock::{mono_nanos, wall_nanos};
+use compiler::outside::is_absolute;
 use env::var;
 use io::file::read_bytes;
 use io::file::write_bytes;
@@ -16,8 +17,11 @@ use io::sync::println;
 use link::build::Builder;
 use link::build::load;
 use link::link::Linked;
+use native::carried::write_program;
 use native::children::Ended;
+use native::children::Work;
 use native::children::ended;
+use native::children::fault_of;
 use native::children::started;
 use native::contracts::CONTRACT;
 use native::contracts::contract_tests;
@@ -43,7 +47,6 @@ use native::coverage::wanted;
 use native::jit::Loaded;
 use native::jit::loaded;
 use native::jit::open_libraries;
-use native::jit::page_size;
 use native::json::or_null;
 use native::kept::int_at;
 use native::kept::put_int;
@@ -55,8 +58,11 @@ use native::order::number_of;
 use native::order::seed_in;
 use native::libraries::Libraries;
 use native::runtimes::Runtimes;
+use native::system::page_size;
+use native::system::scratch;
 use string::{format, from_bytes, slice_bytes, to_bytes};
 use syntax::report::{Form, quoted};
+use target;
 use text::{Joined, Searchable, Text};
 
 /// What a test prints last when it passes, and before the text of its error.
@@ -64,8 +70,13 @@ const PASSED: string = "\x01coil-test-ok\n";
 
 const FAILED: string = "\x01coil-test-err:";
 
+/// Before the arguments of another process of this command, which say what it does.
+const AT_WORK: string = "--at-work";
+
 /// How the tests run.
 class Suite {
+    /// The name of the command and its flags.
+    argv: Vec<string>,
     pub make: Builder,
     pub runtimes: Runtimes,
     pub libraries: Libraries,
@@ -405,10 +416,10 @@ fn judged(string name, bool alone, Ended how, Vec<byte> out, Vec<byte> err) -> C
     } else if passed >= 0 && passed == out.len() - PASSED.len() {
         out = cut(out, 0, passed);
         said = true;
-    } else if how.late() {
+    } else if how.late {
         why = "";
     } else if how.signal != 0 {
-        why = format("the case crashed (signal %i)", how.signal);
+        why = "the case crashed (" + fault_of(how.signal) + ")";
     } else if (!alone || how.status != 0) && (how.status != 1 || err.len() == 0) {
         why = format("called `env::exit(%i)`", how.status);
     }
@@ -423,8 +434,8 @@ fn judged(string name, bool alone, Ended how, Vec<byte> out, Vec<byte> err) -> C
     }
     return new Case(
         name,
-        said && how.signal == 0 && how.status == 0,
-        how.late(),
+        said && how.signal == 0 && how.status == 0 && !how.late,
+        how.late,
         why,
         out,
         err,
@@ -443,6 +454,7 @@ impl Suite {
         Runtimes runtimes,
     ) -> Result<Suite, string> {
         let s = new Suite(
+            argv,
             make,
             runtimes,
             libraries,
@@ -573,9 +585,81 @@ impl Suite {
         return slice_bytes(file, most.len(), file.len()).unwrap_or(file);
     }
 
-    /// Runs a test in a copy of this process, for as many milliseconds at most if not 0:
-    /// number `n`, or `main` with -1.
+    /// The arguments with which another process of this command does `job`: those of this one,
+    /// and then what `take` reads.
+    pub fn words_for(Vec<string> job) -> Vec<string> {
+        let out: Vec<string> = [];
+        for a in self.argv {
+            out.push(a);
+        }
+        out.push(AT_WORK);
+        for a in job {
+            out.push(a);
+        }
+        out.push(self.runtimes.kept);
+        out.push(
+            match self.seed {
+                Option::Some(seed) => hex(seed),
+                Option::None => "",
+            },
+        );
+        out.push(self.coverage.show());
+        out.push(self.docs.show());
+        out.push(self.paths.join("\n"));
+        return out;
+    }
+
+    /// Makes this the suite of the process that asked for `job`.
+    pub fn take(Vec<string> job) -> Result<unit, string> {
+        let n = job.len() - 5;
+        self.runtimes.kept = job[n];
+        self.seed = if job[n + 1] == "" {
+            Option::None
+        } else {
+            Option::Some(seed_in(job[n + 1])?)
+        };
+        if job[n + 2] == "true" && !self.coverage {
+            self.count_lines();
+        }
+        self.docs = job[n + 3] == "true";
+        self.paths = job[n + 4].split("\n");
+        return Result::Ok(());
+    }
+
+    /// Another process does not have what this one has of the runtime, unless it is in a
+    /// folder: that is `folder` where there is no other.
+    pub fn keep_in(string folder) {
+        if target::os() == "windows" && self.runtimes.kept == "" {
+            self.runtimes.kept = folder;
+        }
+    }
+
+    /// Runs a test in another process, for as many milliseconds at most if not 0: number `n`,
+    /// or `main` with -1.
     pub fn case(Loaded program, string file, string name, int n, string at, int millis) -> Case {
+        let at_work = AT_WORK;
+        let words = fn () use (program, file, n, at, at_work) {
+            if program.file == "" {
+                let plan = program.plan ?? panic "a program without an image";
+                write_program(at + ".image", plan, program.libraries)?;
+                program.file = at + ".image";
+            }
+            let (counts, many) = match program.counters {
+                Option::Some(c) => (c.name, c.many),
+                Option::None => ("", 0),
+            };
+            let job: Vec<string> = [
+                "test",
+                at_work,
+                "case",
+                program.file,
+                n.show(),
+                file,
+                counts,
+                many.show(),
+            ];
+            return Result::Ok(job);
+        };
         let run = fn () use (program, file, n) {
             if n >= 0 {
                 if let Result::Err(why) = program.choose(n) {
@@ -588,7 +672,7 @@ impl Suite {
             };
         };
         let since = mono_nanos();
-        let how = match started(at + ".out", at + ".err", millis, run) {
+        let how = match started(at + ".out", at + ".err", millis, new Work(run, words)) {
             Result::Ok(id) => ended(id),
             Result::Err(why) => Result::Err(why),
         };
@@ -684,8 +768,11 @@ impl Suite {
 
     /// The program of `file` in memory.
     pub fn ready(Linked l, string file) -> Result<Loaded, string> {
-        open_libraries(self.libraries.to_open(l, file)?)?;
-        return loaded(self.runtimes.image(l, self.make.faster, page_size())?);
+        let libraries = self.libraries.to_open(l, file)?;
+        open_libraries(libraries)?;
+        let program = loaded(self.runtimes.image(l, self.make.faster, page_size())?)?;
+        program.libraries = libraries;
+        return Result::Ok(program);
     }
 
     /// Whether `file` is not below what was named: one of the project that a test uses, of
@@ -752,7 +839,7 @@ impl Suite {
         if !used {
             for i in 0..l.files.len() {
                 let f = l.files[i];
-                if f == file || f.starts_with("/") || f.starts_with("../") || f.starts_with("<") {
+                if f == file || is_absolute(f) || f.starts_with("../") || f.starts_with("<") {
                     continue;
                 }
                 let known = f.starts_with(".deps/") || f.contains("/.deps/") || !self.is_used(f);
@@ -895,16 +982,23 @@ impl Suite {
         return Result::Ok(report.failed == 0);
     }
 
+    /// The work of a process for one file: writes what there is to tell of it.
+    pub fn work_on(string file, string at) -> int {
+        let _ = write_bytes(at + ".told", self.told(file, at + ".case").packed());
+        return 0;
+    }
+
     /// Runs all and tells of each file.
     pub fn all() -> Result<Report, string> {
         let files = self.files()?;
         self.make.prepare()?;
         let report = new Report(self, 0, 0, 0, 0, 0, [], Coverage::new(Project::here()));
         report.begin(files.len());
-        let folder = format("%s/coil-test-%i", var("TMPDIR").unwrap_or("/tmp"), wall_nanos());
+        let folder = format("%s/coil-test-%i", scratch(), wall_nanos());
         if create_dir_all(folder).is_err() {
             raise "cannot make the folder " + folder;
         }
+        self.keep_in(folder + "/runtime");
         // The copies at work, and the file of each.
         let ids: Vec<int> = [];
         let theirs: Vec<int> = [];
@@ -920,10 +1014,10 @@ impl Suite {
                 let at = format("%s/%i", folder, next);
                 let file = files[next];
                 let suite = self;
-                let work = fn () use (suite, file, at) {
-                    let _ = write_bytes(at + ".told", suite.told(file, at + ".case").packed());
-                    return 0;
-                };
+                let work = new Work(
+                    fn () use (suite, file, at) => suite.work_on(file, at),
+                    fn () use (suite, file, at) => Result::Ok(suite.words_for(["file", file, at])),
+                );
                 ids.push(started(at + ".out", at + ".err", 0, work)?);
                 theirs.push(next);
                 next += 1;
@@ -1000,7 +1094,7 @@ fn what_it_told(string at, Ended how) -> Told {
     return as_a_whole(
         false,
         if how.signal != 0 {
-            format("compiler crashed, signal %i", how.signal)
+            "compiler crashed, " + fault_of(how.signal)
         } else {
             "compiler panicked"
         },

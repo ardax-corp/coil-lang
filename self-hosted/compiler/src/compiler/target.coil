@@ -75,6 +75,8 @@ class Target {
     pub packages: Packages,
     /// Whether to tell what is known of each function (`Program.facts`).
     pub facts: bool,
+    /// Whether calls with known arguments are computed (`compiler::fold`).
+    pub folds: bool,
 }
 
 /// No clause is checked.
@@ -110,6 +112,7 @@ fn this_target() -> Target {
         false,
         ALL,
         no_packages(),
+        false,
         false,
     );
 }
@@ -246,6 +249,7 @@ impl Target {
         for w in words {
             self.ends = self.ends || w == "--coverage";
             self.facts = self.facts || w == "--effects";
+            self.folds = self.folds || w == "--opt";
         }
         for i in 0..words.len() - 1 {
             if words[i] == "--define" {
@@ -254,6 +258,8 @@ impl Target {
                 self.marks = words[i + 1] == "none";
             } else if words[i] == "--contracts" {
                 self.contracts = level_of(words[i + 1]).unwrap_or(self.contracts);
+            } else if words[i] == "--fold-calls" {
+                self.folds = self.folds && words[i + 1] != "off";
             } else if words[i] == "--comptime-steps" {
                 self.steps = parse_int(words[i + 1]).unwrap_or(STEPS);
             } else if words[i] == "--comptime-mem" {
