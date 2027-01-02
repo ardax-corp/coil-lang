@@ -114,6 +114,19 @@ shared class Parts {
     pub outside: Vec<int>,
 }
 
+/// Writes down that the address `value` goes to `at`.
+fn address(Parts parts, int at, int value) {
+    if value >= BASE - APART / 2 {
+        parts.places.push(at);
+        set_word(parts.image, at, value - BASE);
+    } else {
+        let n = (value + APART / 2) / APART;
+        parts.outside.push(at);
+        parts.outside.push(n - 1);
+        set_word(parts.image, at, value - n * APART);
+    }
+}
+
 /// The file for the program of `plan` with `exports` functions for a host, which says this of
 /// its libraries (`Libraries::to_say`).
 fn packed(
@@ -135,15 +148,7 @@ fn packed(
             parts.image = bytes;
         },
         fn (int at, int value) use (parts) {
-            if value >= BASE - APART / 2 {
-                parts.places.push(at);
-                set_word(parts.image, at, value - BASE);
-            } else {
-                let n = (value + APART / 2) / APART;
-                parts.outside.push(at);
-                parts.outside.push(n - 1);
-                set_word(parts.image, at, value - n * APART);
-            }
+            address(parts, at, value);
         },
     );
     if let Result::Err(why) = done {
