@@ -1,0 +1,189 @@
+// Loops that go from a tree or list that the caller holds to a part of it.
+use tests::assert;
+
+enum Tree {
+    Leaf(int),
+    Node(int, Tree, Tree),
+}
+
+enum List {
+    End,
+    Item(string, List),
+}
+
+class Link {
+    pub value: int,
+    pub next: Option<Link>,
+}
+
+fn grown(int depth, int at) -> Tree {
+    if depth == 0 {
+        return Tree::Leaf(at);
+    }
+    return Tree::Node(at, grown(depth - 1, at * 2), grown(depth - 1, at * 2 + 1));
+}
+
+#[inline(never)]
+fn find(Tree t, int path) -> int {
+    return match t {
+        Tree::Leaf(n) => n,
+        Tree::Node(n, l, r) => if path % 2 == 0 {
+            find(l, path / 2)
+        } else {
+            find(r, path / 2)
+        },
+    };
+}
+
+#[inline(never)]
+fn sum(Tree t) -> int {
+    return match t {
+        Tree::Leaf(n) => n,
+        Tree::Node(n, l, r) => if n % 2 == 0 {
+            sum(l) + sum(r)
+        } else {
+            let left = sum(l);
+            left * 2 + sum(r)
+        },
+    };
+}
+
+// What it finds outlives the walk.
+#[inline(never)]
+fn below(Tree t, int path, int steps) -> Tree {
+    if steps == 0 {
+        return t;
+    }
+    return match t {
+        Tree::Leaf(_) => t,
+        Tree::Node(_, l, r) => if path % 2 == 0 {
+            below(l, path / 2, steps - 1)
+        } else {
+            below(r, path / 2, steps - 1)
+        },
+    };
+}
+
+fn listed(int n) -> List {
+    let out = List::End;
+    for i in 0..n {
+        out = List::Item("s" + i.show(), out);
+    }
+    return out;
+}
+
+#[inline(never)]
+fn letters(List xs) -> int {
+    let n = 0;
+    let at = xs;
+    while true {
+        match at {
+            List::End => {
+                return n;
+            },
+            List::Item(s, rest) => {
+                n += s.len();
+                at = rest;
+            },
+        }
+    }
+    return n;
+}
+
+// The walk goes on over a list made on the way.
+#[inline(never)]
+fn letters_of_two(List xs, int more) -> int {
+    let n = 0;
+    let at = xs;
+    while true {
+        match at {
+            List::End => {
+                if more == 0 {
+                    return n;
+                }
+                at = listed(more);
+                more = 0;
+            },
+            List::Item(s, rest) => {
+                n += s.len();
+                at = rest;
+            },
+        }
+    }
+    return n;
+}
+
+#[inline(never)]
+fn last(Link first) -> int {
+    let at = first;
+    while let Option::Some(next) = at.next {
+        at = next;
+    }
+    return at.value;
+}
+
+// The link it gives back has two owners, and a write to one is none to the other.
+#[inline(never)]
+fn last_link(Link first) -> Link {
+    let at = first;
+    while let Option::Some(next) = at.next {
+        at = next;
+    }
+    return at;
+}
+
+#[inline(never)]
+fn changed(Link first) -> int {
+    let at = first;
+    let n = 0;
+    while let Option::Some(next) = at.next {
+        at = next;
+        at.value += 1;
+        n += at.value;
+    }
+    return n;
+}
+
+test("down a tree") {
+    let t = grown(6, 1);
+    for _ in 0..3 {
+        assert!(find(t, 0) == 64);
+        assert!(find(t, 63) == 127);
+        assert!(find(t, 5) == 104);
+    }
+    assert!(sum(grown(2, 1)) == (4 + 5) * 2 + 6 * 2 + 7);
+    assert!(sum(t) == sum(grown(6, 1)));
+}
+
+test("a part that stays") {
+    let part = Tree::Leaf(0);
+    for i in 0..3 {
+        let t = grown(4, 1);
+        part = below(t, i, 2);
+    }
+    assert!(sum(part) == sum(grown(2, 5)));
+    assert!(find(below(part, 0, 9), 0) == 20);
+}
+
+test("along lists") {
+    let xs = listed(12);
+    assert!(letters(xs) == 26);
+    assert!(letters(xs) == 26);
+    assert!(letters_of_two(xs, 3) == 32);
+    assert!(letters_of_two(xs, 0) == 26);
+}
+
+test("along links") {
+    let end = new Link(3, Option::None);
+    let first = new Link(1, Option::Some(new Link(2, Option::Some(end))));
+    assert!(last(first) == 3);
+    assert!(changed(first) == 7);
+    assert!(last(first) == 3 && last(first) == 3);
+    assert!(end.value == 3);
+    let link = last_link(first);
+    link.value = 8;
+    assert!(last(first) == 3 && link.value == 8);
+    let same = last_link(link);
+    same.value = 9;
+    assert!(link.value == 8 && same.value == 9);
+}
