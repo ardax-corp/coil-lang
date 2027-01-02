@@ -1316,6 +1316,12 @@ fn into_tuple(Vec<Diagnostic> out, Body body, Node node, int place, string messa
     let help = "`let c = t[0]; c.x = 9; t = (c, t[1]);`";
     if let Kind::Item(x, i) = body.exprs[at].kind {
         if is_spread(body, at) {
+            if let Option::Some(t) = body.seen.get(place) {
+                if is_sealed_at_top(t) {
+                    // `into_readonly` says it.
+                    return;
+                }
+            }
             if let Kind::Local(l) = body.exprs[x].kind {
                 if body.locals[l].name == "" {
                     // No name of the program has the tuple, so it goes as a copy.
