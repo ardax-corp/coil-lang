@@ -1,8 +1,9 @@
 // @flags --allow-read --allow-write --allow-env
 // What macros write, and what is said of them.
-use compiler::compile::compile_with;
+use compiler::compile::compile_for;
 use compiler::program::Program;
 use compiler::run::machine;
+use compiler::target::machine_of;
 use tests::assert;
 use text::{Joined, Searchable, Text};
 
@@ -46,7 +47,11 @@ fn module(string path) -> Option<string> {
 
 /// What `f` of `source` gives.
 fn value(string source) -> int {
-    let program = compile_with(source, module);
+    let program = compile_for(
+        source,
+        module,
+        machine_of(["--prelude", "../../compiler/src/prelude"], source),
+    );
     let i = 0;
     while program.functions[i].name != "f" {
         i += 1;
@@ -65,7 +70,11 @@ fn value(string source) -> int {
 
 /// `line: CODE message` of each error of `source`.
 fn errors(string source) -> string {
-    let program: Program = compile_with(source, module);
+    let program: Program = compile_for(
+        source,
+        module,
+        machine_of(["--prelude", "../../compiler/src/prelude"], source),
+    );
     let out: Vec<string> = [];
     for d in program.found[0].diagnostics {
         out.push(source.slice(d.start, d.end).unwrap_or("?") + ": " + d.code + " " + d.message);

@@ -193,7 +193,6 @@ use compiler::strategy::named;
 use compiler::attribute::only_hints;
 use compiler::builtin::OPS as PRELUDE_OPS;
 use compiler::builtin::PRELUDE_TRAITS;
-use compiler::builtin::declarations;
 use compiler::builtin::is_attribute;
 use compiler::builtin::is_whole;
 use compiler::builtin::is_without;
@@ -2984,16 +2983,22 @@ impl Checker {
                 "Module not found: `use " + x.path + "`",
                 x.start,
                 x.end,
-                Option::None,
+                if x.module < 0 && is_whole(there) {
+                    Option::Some(
+                        "the compiler's own `" + there +
+                        ".coil` is not in the folder that `--prelude` names",
+                    )
+                } else {
+                    Option::None
+                },
             );
         }
     }
 
     /// Makes `name` stand for the file that `mod name;`, which is `item`, reads.
     fn take_module(Vec<Module> modules, string name, Item item) {
-        let own = declarations(name).unwrap_or("");
         for at in 0..modules.len() {
-            if modules[at].path == name && modules[at].source != own {
+            if modules[at].path == name && !modules[at].own {
                 self.names.modules.insert(name, at);
                 return;
             }

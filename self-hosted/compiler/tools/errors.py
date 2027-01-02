@@ -138,7 +138,7 @@ def main():
                 with tempfile.TemporaryDirectory(dir=tmp) as dir:
                     dir = Path(dir)
                     (dir / "list").write_text("".join(f"{f}\n" for f in rest))
-                    done = subprocess.run([COIL, "run", "-A", compiler, "--", *grants, "--file-flags", *roots, dir, dir / "none", dir / "list"], cwd=REPO, capture_output=True, text=True)
+                    done = subprocess.run([COIL, "run", "-A", compiler, "--", *grants, "--file-flags", "--prelude", REPO / "compiler/src/prelude", *roots, dir, dir / "none", dir / "list"], cwd=REPO, capture_output=True, text=True)
                     for i in range(len(rest)):
                         if not (dir / f"{i}.err").exists():
                             out.append(((done.stdout + done.stderr)[-900:], "a crash"))

@@ -56,7 +56,6 @@ gets a path like `a/b`.
 | `compiler::keys` | the number of each function that asks `symbol::fn_key` |
 | `compiler::linear` | matrices: the operators, `dot`, `cross` and `matmul` |
 | `compiler::cells` | what the elements of a matrix are to the lowering |
-| `compiler::preludes` | the modules `arbitrary`, `mem`, `process`, `signal`, `simd` and `ffi_buffers`, as Coil source |
 | `compiler::splice` | puts compiled functions into the MIR another compiler made of the program |
 
 ## What it takes
@@ -82,6 +81,9 @@ its methods are those of `io::Read`, `io::Write` and `io::Close`, which are Coil
 (`stream_io`). `string::format` is taken apart here, as in the Rust
 compiler: each piece is added to one buffer. `%v` takes any value that has a text: where the
 type is not a number, a bool or a string it is a call of `Show`.
+The modules `arbitrary`, `ffi_buffers`, `macro`, `mem`, `process`, `signal`, `simd`, `task` and
+`thread_locks` are Coil code like any other, and are read from the folder that
+`--prelude` names (`compiler/src/prelude`).
 The modules `thread` and `prelude::task` are left out with the functions that use them.
 
 A function that ends in a call of itself is a loop, also where its
@@ -341,7 +343,7 @@ From this directory, with `coil-stdlib` beside `coil-lang`:
 ```sh
 roots="--root src --root ../syntax/src --root ../mir/src --root ../../../coil-stdlib/src"
 coil test tests $roots
-coil --allow-read --allow-write --allow-env $roots tools/dump.coil -- FILE.coil
+coil --allow-read --allow-write --allow-env $roots tools/dump.coil -- --prelude ../../compiler/src/prelude FILE.coil
 cargo build --release -p coil
 cargo build --release -p compiler --example mir_section --example compile_time
 python3 tools/compare.py --every 10
