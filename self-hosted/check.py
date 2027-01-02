@@ -106,37 +106,47 @@ VALUES = [
     ("shape->as.Box._1", "4"),
 ]
 
+# The same of `debugged/optimized.coil`, before the last `total += twice`.
+OPTIMIZED = [("n", "7"), ("scale", r"1\.5"), ("total", "49"), ("x", "2"), ("twice", "4"), ("share", r"1\.6875")]
+
 
 def debugger(coil, stdlib):
     """Whether the system's debugger stops at a line and shows the values there."""
-    source = HERE / "debugged/values.coil"
+    plain = look(coil, stdlib, "values", [], ["return m", "let _ = println((n"], "coil::twice", VALUES)
+    return look(coil, stdlib, "optimized", ["--opt"], ["total += twice"] * 3, "coil::work", OPTIMIZED) and plain
+
+
+def look(coil, stdlib, program, flags, stops, where, values):
+    """Runs `debugged/PROGRAM.coil` up to each of `stops` in turn, a part of a line of it, the
+    first one in function `where`. At the last one it asks for `values`."""
+    source = HERE / f"debugged/{program}.coil"
     lines = source.read_text().splitlines()
-    inside = next(i for i, line in enumerate(lines, 1) if "return m" in line)
-    after = next(i for i, line in enumerate(lines, 1) if "let _ = println((n" in line)
+    at = dict.fromkeys(next(i for i, line in enumerate(lines, 1) if stop in line) for stop in stops)
     with tempfile.TemporaryDirectory() as folder:
-        out = Path(folder, "values.exe" if os.name == "nt" else "values")
-        subprocess.run([coil, "package", "--strip-symbols", "none", "--root", stdlib / "src", source, "-o", out],
+        out = Path(folder, program + (".exe" if os.name == "nt" else ""))
+        subprocess.run([coil, "package", *flags, "--strip-symbols", "none", "--root", stdlib / "src", source, "-o", out],
                        check=True, cwd=REPO)
-        names = [name for name, _ in VALUES]
+        names = [name for name, _ in values]
+        again = len(stops) - 1
         if os.name == "nt":
             kits = Path(os.environ["ProgramFiles(x86)"], "Windows Kits/10/Debuggers/x64/cdb.exe")
             tool = shutil.which("cdb") or kits
-            steps = ["l+*", f"bu `values.coil:{inside}`", f"bu `values.coil:{after}`", "g", "k", "g", "dv",
+            steps = ["l+*", *(f"bu `{source.name}:{n}`" for n in at), "g", "k 2", *["g"] * again, "dv",
                      *(f"?? {name}" for name in names), "q"]
             command = [tool, "-lines", "-y", folder, "-srcpath", source.parent, "-c", "; ".join(steps), out]
         elif sys.platform == "darwin":
-            steps = [f"breakpoint set --file values.coil --line {n}" for n in (inside, after)]
-            steps += ["run", "bt", "continue", *(f"p {name}" for name in names), "kill"]
+            steps = [f"breakpoint set --file {source.name} --line {n}" for n in at]
+            steps += ["run", "bt 2", *["continue"] * again, *(f"p {name}" for name in names), "kill"]
             command = ["lldb", "-b", *(x for step in steps for x in ("-o", step)), out]
         else:
-            steps = [f"break values.coil:{n}" for n in (inside, after)]
-            steps += ["run", "bt", "continue", *(f"print {name}" for name in names), "kill"]
+            steps = [f"break {source.name}:{n}" for n in at]
+            steps += ["run", "bt 2", *["continue"] * again, *(f"print {name}" for name in names), "kill"]
             command = ["gdb", "-q", "-batch", *(x for step in steps for x in ("-ex", step)), out]
         done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, errors="replace", timeout=300)
     # In this order, each as a word: a debugger writes more around them.
     rest, missing = done.stdout, []
-    for name, want in [("where it is", "coil::twice"), ("who called", "coil::main"), *VALUES]:
+    for name, want in [("where it is", where), ("who called", "coil::main"), *values]:
         found = re.search(rf"(?<![\w.])(0n)?{want}(?![\w.])", rest)
         if found:
             rest = rest[found.end():]
@@ -144,7 +154,7 @@ def debugger(coil, stdlib):
             missing.append(f"{name}: no {want}")
     if missing:
         print(done.stdout)
-    print("\n".join(missing) or f"debugger: {Path(command[0]).name} shows all {len(VALUES)} values")
+    print("\n".join(missing) or f"{program}: {Path(command[0]).name} shows all {len(values)} values")
     return not missing
 
 
