@@ -13,11 +13,17 @@ use native::code::Code;
 use native::hosted::MARK;
 use native::layout::CTX_BAIL;
 use native::layout::CTX_STACK_LIMIT;
+use native::page::SETUP;
+use native::page::drive;
+use native::page::page_of;
+use native::page::put_page;
 use native::stubs::put_stubs;
 use native::wasm::MODULE_START;
+use native::whole::NEXT_FRAME;
 use native::wasm::module_start;
 use native::tables::Data;
 use native::tables::Facts;
+use native::tables::calls_host;
 use native::tables::done;
 use native::tables::entry_symbol;
 use native::tables::label_places;
@@ -54,7 +60,8 @@ fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
     put(m, "coil_hash_bytes", hash_graph()?)?;
     put(m, "coil_runtime_new", nothing_graph()?)?;
     let main = l.main.unwrap_or(-1);
-    if main < 0 {
+    // A host may have functions to call in one without it.
+    if main < 0 && !(wasm && l.exports.len() > 0) {
         raise "a program without `main`";
     }
     put(m, START, start_graph(l, main)?)?;
@@ -67,10 +74,26 @@ fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
     let cases = l.cases.len() > 0;
     let threads = facts.threads;
     if wasm {
+        let page = page_of(
+            l,
+            label_places(l.section).get(main).unwrap_or(-1),
+            calls_host(l.section, NEXT_FRAME),
+        );
+        put_page(m, l, page)?;
+        if page.frames.is_some() {
+            put(m, SETUP, start_graph(l, -1)?)?;
+        }
         return put(
             m,
             MODULE_START,
             module_start(
+                page.calls,
+                fn (Code c, int ctx, int limit) use (page, threads) => drive(
+                    c,
+                    ctx,
+                    page,
+                    fn () use (c, ctx, limit, threads) => ended(c, ctx, limit, threads),
+                ),
                 fn (Code c) use (cases) => module_code(c, cases),
                 fn (Code c, int ctx, int limit) use (threads) => ended(c, ctx, limit, threads),
             )?,
@@ -134,14 +157,16 @@ fn put_cases(Module m, Linked l) -> Result<unit, string> {
     return chosen.define(m, "coil_test_start", 8);
 }
 
-/// Runs what goes before `main`, then the function with label `last`. One that stops with
-/// a panic is the last.
+/// Runs what goes before `main`, then the function with label `last`, if not -1. One that
+/// stops with a panic is the last.
 fn start_graph(Linked l, int last) -> Result<Graph, string> {
     let places = label_places(l.section);
     let c = Code::new([Width::I64, Width::I64]);
     let out = c.label();
     let calls = l.startup;
-    calls.push(last);
+    if last >= 0 {
+        calls.push(last);
+    }
     for label in calls {
         let at = places.get(label).unwrap_or(-1);
         if at < 0 {

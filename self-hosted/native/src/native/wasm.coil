@@ -63,6 +63,8 @@ shared class Web {
     to: Session<Wasm>,
     /// The names that functions call by others.
     others: HashMap<string, string>,
+    /// What a host sees of it.
+    exports: Vec<string>,
     /// What each function names, by its number.
     names: Vec<Vec<string>>,
 }
@@ -75,7 +77,13 @@ impl Web {
         m.count_calls();
         m.tail_calls();
         m.export_only([MODULE_START]);
-        return new Web(new Session(m), HashMap::new(), Vec::new());
+        return new Web(new Session(m), HashMap::new(), [MODULE_START], Vec::new());
+    }
+
+    /// The host may call `name` too.
+    pub fn export(string name) {
+        self.exports.push(name);
+        self.to.writer.export_only(self.exports);
     }
 
     /// What calls `name` from now on calls `other`.
@@ -246,8 +254,15 @@ fn own_names(string source) -> Vec<string> {
 }
 
 /// `_start`: `memory` for the runtime, then what `main` does elsewhere (`start::main_graph`).
-/// `run` is the word of the program's code, which `ends` is told of.
-fn module_start(fn(Code) -> int code, fn(Code, int, int) -> int ends) -> Result<Graph, string> {
+/// `code` is the word of the program's code, and `ends` what comes after it, with the context and
+/// the limit of the stack. `first` goes before it with the same, and may be all there is. With `calls` the host
+/// goes on with the module after a start without a panic.
+fn module_start(
+    bool calls,
+    fn(Code, int, int) -> unit first,
+    fn(Code) -> int code,
+    fn(Code, int, int) -> int ends,
+) -> Result<Graph, string> {
     let c = Code::new(Vec::new());
     let state = c.push(Node::Address(STATE));
     c.store(state, STATE_BREAK, c.push(Node::Address(HEAP)));
@@ -264,9 +279,31 @@ fn module_start(fn(Code) -> int code, fn(Code, int, int) -> int ends) -> Result<
     let here = c.push(Node::StackSlot(16));
     let limit = c.with(Binary::Sub, here, BUDGET);
     c.store(ctx, CTX_STACK_LIMIT, limit);
+    first(c, ctx, limit);
     let _ = c.push(Node::Call(code(c), [ctx, c.int(0)], Width::I64));
+    if calls {
+        let stays = c.label();
+        let stops = c.label();
+        c.branch(c.with(Binary::Ne, c.load(ctx, CTX_BAIL), 0), stops, stays);
+        c.at(stays);
+        let _ = c.call(SHIM + "embed", [ctx]);
+        c.ret(c.int(0));
+        c.at(stops);
+    }
     let failed = ends(c, ctx, limit);
+    // A page that drives a program without frames goes on, and there is nothing to run.
+    let page = c.op(
+        Binary::And,
+        c.with(Binary::Xor, failed, 1),
+        c.call(SHIM + "driven", Vec::new()),
+    );
+    let gone = c.label();
+    let over = c.label();
+    c.branch(c.with(Binary::Ne, page, 0), over, gone);
+    c.at(gone);
     let _ = c.call(SHIM + "exit", [failed]);
+    c.jump(over, Vec::new());
+    c.at(over);
     c.ret(c.int(0));
     return c.finish(Width::Void);
 }

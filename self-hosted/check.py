@@ -15,6 +15,7 @@ import argparse
 import json
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -93,6 +94,33 @@ def corpus(coil, stdlib, paths, wasm):
     return not failed - listed and not fixed and not trouble
 
 
+# What a page or another host does with a module that is not run once: each has a program and a
+# script in `scripts/wasm`, and what the two say.
+HOSTS = {
+    "exports": "started\ntotal 6\nscale 2.5 1.25\nhello, page\nsaid from coil",
+    "frames": "started\nturn 1\nhelper 0\npage: started\nturn 2\nhelper 1\npage: frame 1 -> 1 (turns 2)\nturn 3\n"
+              "page: frame 2 -> 1 (turns 3)\ndone\npage: frame 3 -> 0 (turns 3)",
+}
+
+
+def hosts(coil, stdlib):
+    """Whether modules do what their hosts ask for after the start."""
+    right = True
+    with tempfile.TemporaryDirectory() as work:
+        for name, says in HOSTS.items():
+            made = f"{work}/{name}.wasm"
+            done = subprocess.run([coil, "package", "--opt", "--target", "wasm32-wasip1", "--root", stdlib / "src",
+                                   f"scripts/wasm/{name}.coil", "-o", made],
+                                  cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if done.returncode == 0:
+                done = subprocess.run(["node", "--no-warnings", "--no-turbo-fast-api-calls", f"scripts/wasm/{name}_host.mjs", made],
+                                      cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            good = done.returncode == 0 and done.stdout.rstrip("\n") == says
+            right = right and good
+            print(f"{name}: {'as its host expects' if good else done.stdout}")
+    return right
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("what", nargs="?", choices=("packages", "corpus"))
@@ -115,6 +143,8 @@ def main():
         right = not packages(coil, roots)
     if args.what != "packages":
         right = corpus(coil, stdlib, args.paths or ["tests"], args.wasm) and right
+        if args.wasm and not args.paths:
+            right = hosts(coil, stdlib) and right
     sys.exit(not right)
 
 

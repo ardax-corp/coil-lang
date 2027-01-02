@@ -191,6 +191,13 @@ impl Module {
         return self.to.zeroed(name, size, align);
     }
 
+    /// A host may call `name`, in a module of WebAssembly, which shows nothing else.
+    pub fn export(string name) {
+        if let Option::Some(web) = self.web {
+            web.export(name);
+        }
+    }
+
     /// What calls `name` from now on calls `other`, in a module of WebAssembly.
     pub fn rename(string name, string other) {
         if let Option::Some(web) = self.web {

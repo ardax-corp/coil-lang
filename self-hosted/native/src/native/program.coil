@@ -314,7 +314,7 @@ fn put_program(
             parts.want(symbol_of(name));
         }
     }
-    if l.exports.len() > 0 {
+    if l.exports.len() > 0 && !m.machine.is_wasm() {
         parts.want("coil_native_export");
     }
     if facts.threads {
