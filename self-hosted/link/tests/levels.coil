@@ -1,0 +1,104 @@
+// Which contracts are in a program at each level, and what `Builder` takes from the flags.
+use compiler::compile::compile_for;
+use compiler::target::machine_of;
+use link::link::Linked;
+use link::link::Piece;
+use link::link::link;
+use link::memory::Memory;
+use tests::assert;
+use text::{Joined, Searchable};
+
+/// Another module: the optimizer relies on the clause of the first class, so any `new` checks it.
+const FAR: string = "readonly class Far
+    invariant self.n >= 7
+{
+    pub n: int,
+}
+readonly class Told
+    invariant self.n.show() != \"8\"
+{
+    pub n: int,
+}
+";
+
+const PROGRAM: string = "use far::{Far, Told};
+fn cut(int n) -> int
+    requires n > 0
+    ensures result < 9
+{
+    return n;
+}
+fn size(int n) -> int
+    ensures result >= 0
+{
+    return n * n;
+}
+readonly class Span
+    invariant self.lo <= self.hi
+{
+    pub lo: int,
+    pub hi: int,
+}
+class Open
+    invariant self.at != 3
+{
+    pub at: int,
+}
+fn main() {
+    let i = 0;
+    while i < 3
+        invariant i < 5
+    {
+        i += 1;
+    }
+    let s = new Span(size(i), cut(i) + 9);
+    let o = new Open(s.lo);
+    let f = new Far(new Told(o.at).n);
+    panic f.n.show();
+}
+";
+
+/// Which of `clauses` the program says that it checks with these flags.
+fn checked(Vec<string> flags) -> Result<Vec<string>, string> {
+    let program = compile_for(
+        PROGRAM,
+        fn (string path) => if path == "far" {
+            Option::Some(FAR)
+        } else {
+            Option::None
+        },
+        machine_of(flags, ""),
+    );
+    if program.functions.len() == 0 {
+        raise program.errors("a.coil");
+    }
+    let parts: Vec<Piece> = [new Piece(program, "", ["a.coil", "far.coil"], false, [])];
+    let l: Linked = link(parts, false, Memory::counting())?;
+    let out: Vec<string> = [];
+    for clause in [
+        "n > 0",
+        "result < 9",
+        "result >= 0",
+        "self.lo <= self.hi",
+        "self.at != 3",
+        "i < 5",
+        "self.n >= 7",
+        "self.n.show()",
+    ] {
+        for s in l.strings {
+            if s.contains(clause) {
+                out.push(clause);
+                break;
+            }
+        }
+    }
+    return Result::Ok(out);
+}
+
+test("each level has its clauses") {
+    assert!((checked([])?).len() == 7);
+    assert!((checked(["--contracts", "all"])?).len() == 7);
+    let some = checked(["--contracts", "requires"])?;
+    assert!(some.join(", ") == "n > 0, result >= 0, self.lo <= self.hi, self.n >= 7");
+    assert!((checked(["--contracts", "off"])?).len() == 0);
+}

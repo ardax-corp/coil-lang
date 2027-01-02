@@ -1,0 +1,142 @@
+// How many of the contracts a program checks when it runs (`--contracts`).
+//
+// All clauses are checked for mistakes, but only those of the level are made code, and only
+// they may not have effects. What the optimizer could build on stays at each level but
+// `OFF`: an `ensures` with a number that the result is not below, 0 or more, and the
+// invariants of a `readonly class` that compare numbers of the object, which no one can
+// change after its `new`.
+use compiler::check::Checked;
+use compiler::target::ALL;
+use compiler::target::OFF;
+use compiler::types::Ty;
+use syntax::ast::{BinaryOp, Contract, ContractKind, Expr, ExprKind, UnaryOp};
+
+fn plain(Expr e) -> Expr {
+    return match e.kind {
+        ExprKind::Group(x) => plain(x),
+        default => e,
+    };
+}
+
+/// The number that `e` is, as `3` or `-3`.
+fn number(Expr e) -> Option<int> {
+    return match plain(e).kind {
+        ExprKind::Int(n) => Option::Some(n),
+        ExprKind::Unary(op, x) => if op == UnaryOp::Neg {
+            match plain(x).kind {
+                ExprKind::Int(n) => Option::Some(-n),
+                default => Option::None,
+            }
+        } else {
+            Option::None
+        },
+        default => Option::None,
+    };
+}
+
+fn is_result(Expr e) -> bool {
+    return match plain(e).kind {
+        ExprKind::Name(n) => n == "result",
+        default => false,
+    };
+}
+
+/// Whether `e` is one comparison that says `result >= 0` or more.
+fn is_floor(Expr e) -> bool {
+    return match plain(e).kind {
+        ExprKind::Binary(op, l, r) => if is_result(l) {
+            above(op, number(r), BinaryOp::Ge, BinaryOp::Gt)
+        } else {
+            is_result(r) && above(op, number(l), BinaryOp::Le, BinaryOp::Lt)
+        },
+        default => false,
+    };
+}
+
+fn above(BinaryOp op, Option<int> n, BinaryOp from, BinaryOp past) -> bool {
+    return match n {
+        Option::Some(k) => op == from && k >= 0 || op == past && k >= -1,
+        Option::None => false,
+    };
+}
+
+/// Whether the clause `e` of a class does no more than compare numbers that are in the object
+/// or in the text.
+fn is_fact(Checked checked, Expr e) -> bool {
+    return match plain(e).kind {
+        ExprKind::Binary(op, l, r) => if op == BinaryOp::And || op == BinaryOp::Or {
+            is_fact(checked, l) && is_fact(checked, r)
+        } else {
+            (op == BinaryOp::Lt ||
+             op == BinaryOp::Le ||
+             op == BinaryOp::Gt ||
+             op == BinaryOp::Ge ||
+             op == BinaryOp::Eq ||
+             op == BinaryOp::Ne) &&
+            is_own_number(checked, l) &&
+            is_own_number(checked, r)
+        },
+        ExprKind::Unary(op, x) => op == UnaryOp::Not && is_fact(checked, x),
+        default => false,
+    };
+}
+
+fn is_own_number(Checked checked, Expr e) -> bool {
+    return number(e).is_some() ||
+           match plain(e).kind {
+        ExprKind::Field(of, _) => checked.types[plain(e).id] == Ty::Int &&
+                                  match plain(of).kind {
+            ExprKind::Name(n) => n == "self",
+            default => false,
+        },
+        default => false,
+    };
+}
+
+/// Those of `clauses`, of a function or a loop, that `level` has checked.
+fn at_level(Vec<Contract> clauses, int level) -> Vec<Contract> {
+    if level == ALL {
+        return clauses;
+    }
+    let out: Vec<Contract> = [];
+    for c in clauses {
+        let stays = match c.kind {
+            ContractKind::Requires => true,
+            ContractKind::Ensures => is_floor(c.expr),
+            default => false,
+        };
+        if stays && level != OFF {
+            out.push(c);
+        }
+    }
+    return out;
+}
+
+/// Leaves in `checked` only the clauses that `level` has checked.
+fn keep_level(Checked checked, int level) {
+    checked.level = level;
+    for class in checked.rules.keys() {
+        if let Option::Some(r) = checked.rules.get(class) {
+            r.facts = r.sealed;
+            for c in r.clauses {
+                r.facts = r.facts && is_fact(checked, c.expr);
+            }
+            if level == OFF || level != ALL && !r.facts {
+                r.clauses = [];
+            }
+            checked.rules.insert(class, r);
+        }
+    }
+    if level == ALL {
+        return;
+    }
+    for i in 0..checked.functions.len() {
+        let clauses = checked.functions[i].decl.contracts;
+        if clauses.len() > 0 {
+            checked.functions[i].decl.contracts = at_level(clauses, level);
+        }
+    }
+    for f in checked.loop_clauses.keys() {
+        checked.loop_clauses.insert(f, Vec::new());
+    }
+}

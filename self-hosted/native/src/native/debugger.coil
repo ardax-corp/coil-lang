@@ -6,6 +6,7 @@ use native::dap::serve;
 use native::driver::Package;
 use native::jit::loaded;
 use native::jit::open_libraries;
+use native::libraries::Libraries;
 use native::machine::Machine;
 use native::repl::debug;
 use native::runtimes::Runtimes;
@@ -15,7 +16,6 @@ use native::system::page_size;
 
 /// Does what `argv` asks for, as `what` has it. Gives the status to end with.
 fn debug_command(Vec<string> argv, Package what) -> Result<int, string> {
-    open_libraries(what.linked)?;
     if what.dap {
         serve(fn (string file, Vec<string> more) use (argv) {
             let flags = argv;
@@ -31,8 +31,8 @@ fn debug_command(Vec<string> argv, Package what) -> Result<int, string> {
 
 /// The program in `file`, made with the flags `argv`.
 fn session(string file, Vec<string> argv) -> Result<Session, string> {
-    let machine = Machine::asked(argv)?;
-    if machine.name() != (Machine::here()?).name() {
+    let machine = Machine::asked(argv, "native")?;
+    if !machine.is_here() {
         raise "`coil debug` runs programs on this machine, not on " + machine.name();
     }
     // Then the compiler tells the place of each operation.
@@ -42,6 +42,7 @@ fn session(string file, Vec<string> argv) -> Result<Session, string> {
     // Each operation is to be what the source says.
     make.faster = false;
     let l = make.linked(file)?;
+    open_libraries((Libraries::of(argv)?).to_open(l, file)?)?;
     let runtimes = Runtimes::asked(argv, machine)?;
     let stops = Stops::of(l);
     return Session::of(

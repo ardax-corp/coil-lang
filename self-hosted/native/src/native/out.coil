@@ -80,15 +80,11 @@ impl Module {
     /// names that `name` gives for the symbols.
     pub static fn debugged(Machine machine, string -> string name) -> Result<Module, string> {
         let spec = machine.native()?;
-        let elf = if spec.riscv_v {
-            Elf::rvv_unwind()
-        } else {
-            match spec.linux_abi() {
-                Option::Some(cpu) => Elf::unwind(cpu),
-                Option::None => {
-                    raise "no debug information for " + machine.facts.os;
-                },
-            }
+        let elf = match spec.linux_abi() {
+            Option::Some(cpu) => Elf::tuned_unwind(cpu, spec.riscv_v, spec.features),
+            Option::None => {
+                raise "no debug information for " + machine.facts.os;
+            },
         };
         let s = new Session(elf);
         return Result::Ok(

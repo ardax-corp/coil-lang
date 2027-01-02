@@ -8,7 +8,6 @@ use io::file::read_text;
 use io::file::write_bytes;
 use io::fs::create_dir_all;
 use link::link::Linked;
-use link::memory::Memory;
 use mir::func::Section;
 use mir::read::read_section;
 use mir::write::write_section;
@@ -16,6 +15,7 @@ use native::crew::Orders;
 use native::kept::Kept;
 use native::kept::written;
 use native::machine::Machine;
+use native::hosts::for_hosts;
 use native::program::program_debugged;
 use native::program::program_image;
 use native::program::program_object;
@@ -39,17 +39,22 @@ shared class Runtimes {
     pub threads: int,
     folder: string,
     /// Whether the objects have debug information, as `--strip-symbols none` asks.
-    debug: bool,
+    pub debug: bool,
     flags: Vec<string>,
     made: Vec<Section>,
 }
 
 impl Runtimes {
+    /// The folder with the text of the runtime that the flags `argv` name, or "".
+    pub static fn prelude(Vec<string> argv) -> string {
+        return after(argv, "--prelude");
+    }
+
     /// Those for programs of `machine`, as the flags `argv` say: `--prelude DIR` has
     /// `rt.coil`, `--runtime DIR` keeps what is made of it and `--cache DIR` the code of the
     /// programs. `--jobs N` threads make code, one for each core without it.
     pub static fn asked(Vec<string> argv, Machine machine) -> Result<Runtimes, string> {
-        let prelude = after(argv, "--prelude");
+        let prelude = Runtimes::prelude(argv);
         if prelude == "" {
             raise "no folder with the runtime: name it with `--prelude DIR`, such as compiler/src/prelude";
         }
@@ -93,7 +98,7 @@ impl Runtimes {
                 self.orders(opt),
                 self.machine,
                 l,
-                self.of(l.memory, Vec::new())?,
+                self.of(l, Vec::new())?,
                 cwd().unwrap_or(""),
                 self.kept,
             );
@@ -102,7 +107,7 @@ impl Runtimes {
             self.orders(opt),
             self.machine,
             l,
-            self.of(l.memory, Vec::new())?,
+            self.of(l, Vec::new())?,
             self.keeper(l, opt, "")?,
             library,
         );
@@ -110,24 +115,41 @@ impl Runtimes {
 
     /// The same as an image for pages of so many bytes.
     pub fn image(Linked l, bool opt, int page) -> Result<Plan, string> {
+        if l.is_library() && !l.loads {
+            raise "the program has no `main`";
+        }
         return program_image(
             self.orders(opt),
             self.machine,
             page,
             l,
-            self.of(l.memory, Vec::new())?,
+            self.of(l, Vec::new())?,
             self.keeper(l, opt, "")?,
         );
     }
 
+    /// An image for another process to load (`native::module`), with whatever pages it has.
+    pub fn module(Linked l, bool opt) -> Result<Plan, string> {
+        l.loads = true;
+        let page = if self.machine.facts.arch == "aarch64" {
+            65536
+        } else {
+            4096
+        };
+        return self.image(l, opt, page);
+    }
+
     /// The same that a debugger can stop (`native::stops`).
     pub fn watched(Linked l, int page, Stops stops) -> Result<Plan, string> {
+        if l.is_library() && !l.loads {
+            raise "the program has no `main`";
+        }
         return program_watched(
             self.orders(false),
             self.machine,
             page,
             l,
-            self.of(l.memory, ASKED)?,
+            self.of(l, ASKED)?,
             self.keeper(l, false, "-watched")?,
             stops,
         );
@@ -145,7 +167,7 @@ impl Runtimes {
             named = format(
                 "%s/rt-%i-%s-%s%s%s",
                 self.kept,
-                sum(runtime_text(l.memory, self.source)?),
+                sum(runtime_text(l.memory, self.machine.has_host(l), self.source)?),
                 self.machine.name(),
                 l.memory.name.replace_all(":", ""),
                 if opt {
@@ -165,26 +187,29 @@ impl Runtimes {
         );
     }
 
-    /// The one for `memory`, where something also calls the functions in `more`.
-    fn of(Memory memory, Vec<string> more) -> Result<Section, string> {
-        let key = runtime_flags(memory).join(" ");
+    /// The one for `l`, where something also calls the functions in `more`.
+    fn of(Linked l, Vec<string> more) -> Result<Section, string> {
+        let key = runtime_flags(l.memory, self.machine.has_host(l)).join(" ");
         if more.len() > 0 {
             key += " watched";
+        }
+        if self.machine.has_host(l) {
+            more = for_hosts();
         }
         for i in 0..self.flags.len() {
             if self.flags[i] == key {
                 return Result::Ok(self.made[i]);
             }
         }
-        let s = self.fetched(memory, key, more)?;
+        let s = self.fetched(l, key, more)?;
         self.flags.push(key);
         self.made.push(s);
         return Result::Ok(s);
     }
 
     /// The runtime from the folder, or made and put there.
-    fn fetched(Memory memory, string key, Vec<string> more) -> Result<Section, string> {
-        let text = runtime_text(memory, self.source)?;
+    fn fetched(Linked l, string key, Vec<string> more) -> Result<Section, string> {
+        let text = runtime_text(l.memory, self.machine.has_host(l), self.source)?;
         if self.kept == "" {
             return runtime_section(text, self.machine.facts, more);
         }

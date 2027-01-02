@@ -2,3 +2,5 @@
 tests/functions/deep_recursion.coil :: deep non-tail countdown -- a host's stack is as deep as the host says
 tests/functions/deep_recursion.coil :: deeper than the initial stack -- as above
 tests/functions/deep_recursion.coil :: non-tail mutual recursion -- as above
+tests/host/extern_callback_called.coil :: C calls a function that formats text -- C's `qsort` wants 32 bits of a function that gives an `int`
+tests/host/extern_returns_function.coil -- WASI has no `dlsym`

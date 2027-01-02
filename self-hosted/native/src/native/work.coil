@@ -3,7 +3,6 @@
 use conv::parse_int;
 use native::carried::read_program;
 use native::counts::Counters;
-use native::jit::open_libraries;
 use native::mutate::Changed;
 use native::mutate::work_on;
 use native::suite::AT_WORK;
@@ -45,7 +44,6 @@ fn run_case(Vec<string> job) -> Result<int, string> {
 /// Compiles and runs a file, or tries a change.
 fn do_job(Suite suite, Vec<string> job) -> Result<int, string> {
     suite.take(job)?;
-    open_libraries(suite.libraries)?;
     suite.make.prepare()?;
     if job[0] == "file" {
         return Result::Ok(suite.work_on(job[1], job[2]));

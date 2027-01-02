@@ -1,0 +1,168 @@
+// Where the C libraries of a program are looked for, what the linker gets of them and what the
+// executable says of them.
+use clock::wall_nanos;
+use compiler::compile::compile_for;
+use compiler::grants::anything;
+use compiler::target::this_target;
+use io::file::write_text;
+use io::fs::create_dir_all;
+use io::fs::remove_dir_all;
+use link::link::Linked;
+use link::link::Piece;
+use link::link::link;
+use link::memory::Memory;
+use native::libraries::Libraries;
+use native::natives::Native;
+use native::natives::Natives;
+use native::natives::native_of;
+use string::to_bytes;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+/// The SHA-256 of "one".
+const ONE: string = "7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed";
+
+const PROGRAM: string = "extern \"sum\" { fn add(int a, int b) -> int; fn sub(int a, int b) -> int; }
+extern \"./far/libmore.so\" { fn more(int a) -> int; }
+extern \"idle\" { fn never(); }
+extern \"c\" { fn labs(int a) -> int; }
+fn main() { let _ = add(1, 2) + more(3) + labs(4); }";
+
+fn linked() -> Linked {
+    let machine = this_target();
+    machine.may = anything();
+    machine.may.libraries = ["sum", "more", "idle"];
+    let program = compile_for(PROGRAM, fn (string path) => Option::None, machine);
+    if program.functions.len() == 0 {
+        panic program.errors("a.coil");
+    }
+    return match link([new Piece(program, "", ["a.coil"], false, [])], false, Memory::counting()) {
+        Result::Ok(l) => l,
+        Result::Err(why) => panic why,
+    };
+}
+
+/// A folder with some files that each hold "one".
+fn folder(Vec<string> files) -> string {
+    let home = "/tmp/coil_libraries_" + wall_nanos().show();
+    for f in files {
+        let parts = (home + "/" + f).split("/");
+        let _ = parts.pop();
+        let _ = create_dir_all(parts.join("/"));
+        let _ = write_text(home + "/" + f, "one");
+    }
+    return home;
+}
+
+/// What is opened for the program, which is in HOME, or why it cannot run.
+fn opened(string home, string flags) -> string {
+    let l = linked();
+    return match match Libraries::of(flags.replace_all("HOME", home).split(" ")) {
+        Result::Ok(from) => from.to_open(l, home + "/a.coil"),
+        Result::Err(why) => Result::Err(why),
+    } {
+        Result::Ok(files) => files.join(" ").replace_all(home, "HOME") + "; " +
+                             l.libraries.join(" "),
+        Result::Err(why) => why.replace_all(home, "HOME"),
+    };
+}
+
+test("a library is opened by its hash or by trust") {
+    let home = folder(["near/libsum.so", "far/libmore.so"]);
+    let more = "--dload-trusted more --ffi-search-path HOME/near ";
+    let all = "HOME/near/libsum.so HOME/./far/libmore.so; sum more";
+    assert!(opened(home, more + "--dload-pin sum=" + ONE) == all);
+    assert!(opened(home, more + "--dload-trusted sum") == all);
+    assert!(
+        opened(home, more + "x").contains("`sum` (stem `sum`) denied: stem has no `--dload-pin`"),
+    );
+    let other = "--dload-pin sum=" + ONE.replace_all("7", "8");
+    assert!(opened(home, more + other).contains("does not match a pinned sha256"));
+    assert!(opened(home, more + "--dload-pin sum=1").contains("with 64 hex digits"));
+    remove_dir_all(home)?;
+}
+
+test("one that is not there is the system's to find, or wrong") {
+    let home = folder(["far/libmore.so"]);
+    assert!(
+        opened(home, "--dload-trusted more --dload-trusted sum") ==
+        "libsum.so HOME/./far/libmore.so; sum more",
+    );
+    let none = opened(home, "--dload-trusted more --dload-pin sum=" + ONE);
+    assert!(none.contains("FFI library `sum` not found (tried: HOME/sum, "), none);
+    // One that is linked in any case is not looked for.
+    assert!(
+        opened(home, "--dload-trusted more --link b/libsum.so.2") ==
+        "b/libsum.so.2 HOME/./far/libmore.so; sum more",
+    );
+    remove_dir_all(home)?;
+}
+
+/// What the linker gets for the program, or why there is nothing to link.
+fn given(string home, string os, string flags) -> string {
+    let l = linked();
+    return match match Libraries::of(flags.replace_all("HOME", home).split(" ")) {
+        Result::Ok(from) => from.to_link(l, os, "x86_64"),
+        Result::Err(why) => Result::Err(why),
+    } {
+        Result::Ok(words) => words.join(" ").replace_all(home, "HOME") + "; " +
+                             l.libraries.join(" "),
+        Result::Err(why) => why.replace_all(home, "HOME"),
+    };
+}
+
+test("the linker gets the libraries in the program and those beside it") {
+    let home = folder(["near/libsum.so", "near/libsum.dylib", "near/sum.dll", "a=b/libmore.a"]);
+    let flags = "--link-static HOME/a=b/libmore.a --ffi-native name=sum,version=1,path=HOME/near";
+    assert!(
+        given(home, "linux", flags + " --link-arg -lz") ==
+        "-LHOME/near -l:libsum.so HOME/a=b/libmore.a -Wl,-rpath,$ORIGIN:$ORIGIN/lib -lz; sum more",
+    );
+    assert!(given(home, "windows", flags) == "HOME/near/sum.dll HOME/a=b/libmore.a; sum more");
+    assert!(given(home, "macos", flags).contains("-rpath,@executable_path/lib"));
+    let pinned = given(home, "linux", flags + " --dload-pin sum=" + ONE.replace_all("7", "8"));
+    assert!(pinned.contains("its sha256 is " + ONE + ", but `sum` is pinned to"), pinned);
+    assert!(given(home, "linux", flags + " --dload-pin sum=" + ONE).contains("-l:libsum.so"));
+    let lone = given(home, "linux", "--link-static more=HOME/a=b/libmore.a");
+    assert!(lone.contains("`sum` is loaded but has no `--ffi-native name=sum,…`"), lone);
+    assert!(given(home, "linux", "--link x.o") == "x.o; ");
+    assert!(given(home, "linux", "--link-static sum=HOME/no.a").contains("no file `HOME/no.a`"));
+    remove_dir_all(home)?;
+}
+
+test("a library that comes with a program") {
+    let n = native_of(
+        "name=sum,package=p,version=1.2,path=a\\,b,requires=x;y,requires-hint=get = it",
+    )?;
+    assert!(n.name == "sum" && n.package == "p" && n.path == "a,b");
+    assert!(n.requires.join(" ") == "x y" && n.hint == "get = it");
+    for (spec, why) in [
+        ("name=sum,version=1", "missing `path`"),
+        ("name=sum,version", "`version` is not key=value"),
+        ("nam=sum", "unknown key `nam`"),
+    ] {
+        assert!((native_of(spec).err() ?? "").contains(why), spec);
+    }
+}
+
+test("an executable says which files it comes with") {
+    let home = folder(["libsum.so"]);
+    let all: Vec<Native> = [
+        native_of("name=sum,version=1,path=" + home + ",requires=x")?,
+        native_of("name=gone,version=2,path=" + home)?,
+    ];
+    let bytes = to_bytes(
+        "some code\x00" + (Natives::of(all, "linux", "x86_64")?).packed() + "\x00more",
+    );
+    let found = Natives::inside(bytes) ?? new Natives("", "", []);
+    assert!(
+        found.tsv() == "# os=linux\n# arch=x86_64\nsum\t1\tlibsum.so\t" + ONE +
+                       "\t3\ngone\t2\tlibgone.so\t\t\tmissing\n",
+        found.tsv(),
+    );
+    assert!(
+        found.json().contains("\"requires\": [\"x\"]") && found.json().contains("\"missing\": true"),
+    );
+    assert!(Natives::inside(to_bytes("some code")).is_none());
+    remove_dir_all(home)?;
+}

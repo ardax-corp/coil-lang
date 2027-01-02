@@ -1,0 +1,72 @@
+// A part of an enum value that a call made is kept after the value itself has
+// gone. The part is found in a loop: each `bare` takes off the wraps around it.
+use tests::assert;
+
+enum Tree {
+    Leaf,
+    List(Tree),
+    Wrap(Tree),
+    Pair(int, Tree),
+}
+
+fn bare(Tree t) -> Tree {
+    return match t {
+        Tree::Wrap(of) => bare(of),
+        default => t,
+    };
+}
+
+/// A new tree, that nothing else holds.
+fn copied(Tree t) -> Tree {
+    return match t {
+        Tree::List(x) => Tree::List(copied(x)),
+        Tree::Wrap(x) => Tree::Wrap(copied(x)),
+        default => t,
+    };
+}
+
+fn text(Tree t) -> string {
+    return match t {
+        Tree::Leaf => "leaf",
+        Tree::List(x) => "[" + text(x) + "]",
+        Tree::Wrap(x) => "(" + text(x) + ")",
+        Tree::Pair(n, x) => n.show() + " " + text(x),
+    };
+}
+
+class Names {
+    pub all: Vec<string>,
+}
+
+impl Names {
+    pub fn has(Tree t) -> bool {
+        let own = bare(bare(copied(t)));
+        for name in self.all {
+            if name == text(own) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+test("the part is there after the whole") {
+    let names = new Names(["other", "[[leaf]]"]);
+    let list = Tree::List(Tree::Leaf);
+    let lists = Tree::List(list);
+    let trees = [
+        Tree::Leaf,
+        list,
+        Tree::List(lists),
+        Tree::Wrap(list),
+        lists,
+        Tree::Wrap(Tree::Wrap(lists)),
+        Tree::Pair(1, lists),
+    ];
+    let had: Vec<bool> = [];
+    for t in trees {
+        had.push(names.has(t));
+    }
+    let right: Vec<bool> = [false, false, false, false, true, true, false];
+    assert!(had == right);
+}

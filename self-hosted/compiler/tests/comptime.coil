@@ -4,6 +4,7 @@ use compiler::compile::compile_for;
 use compiler::outside::Grant;
 use compiler::outside::allowed;
 use compiler::outside::grant;
+use compiler::outside::no_keeping;
 use compiler::outside::is_under;
 use compiler::program::Program;
 use compiler::run::machine;
@@ -21,9 +22,16 @@ fn stop() -> Code { panic \"no code today\"; }
 macro over(Expr e) -> Code { let n = 0; while true { n += 1; } return lit(\"\"); }
 ";
 
+const OTHER: string = "
+fn twice(int n) -> int { return n * 2; }
+const FOUR: int = twice(2);
+";
+
 fn module(string path) -> Option<string> {
     return if path == "kit" {
         Option::Some(KIT)
+    } else if path == "other" {
+        Option::Some(OTHER)
     } else {
         Option::None
     };
@@ -96,6 +104,14 @@ test("the branch for the machine is kept") {
     assert!(value("use target; fn f() -> int { return target::value(\"LEVEL\").len(); }") == 1);
 }
 
+test("the constants of a module that imports another one are in the program") {
+    assert!(
+        value(
+            "use other::{FOUR, twice}; const SIX = twice(FOUR - 1); const A = twice(SIX); fn f() -> int { return A + FOUR; }",
+        ) == 16,
+    );
+}
+
 test("values of constants are in the program") {
     let types = "enum E { No, One(int), Two(string, int) }
 #[derive(Eq)] class C { pub n: int, pub s: string, pub o: Option<string>, pub e: E, pub t: (int, int) }
@@ -163,9 +179,9 @@ test("what may be read") {
     assert!(one.map_or("", fn (Grant g) => g.module + "|" + g.what) == "gen::api|tests");
     assert!(two.map_or("", fn (Grant g) => g.module + "|" + g.what) == "A|B");
     if let Option::Some(g) = one {
-        assert!(allowed([g], "gen::api::x", 300).reads.len() == 1);
-        assert!(allowed([g], "gen", 300).reads.len() == 0);
-        let roots = allowed([g], "gen::api", 300).reads;
+        assert!(allowed([g], "gen::api::x", 300, no_keeping()).reads.len() == 1);
+        assert!(allowed([g], "gen", 300, no_keeping()).reads.len() == 0);
+        let roots = allowed([g], "gen::api", 300, no_keeping()).reads;
         assert!(is_under("tests/a/none.txt", roots));
         assert!(!is_under("tests/../src", roots));
         assert!(!is_under("tests/none/../../src/none", roots));

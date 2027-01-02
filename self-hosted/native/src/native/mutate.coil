@@ -21,7 +21,6 @@ use native::coverage::Counted;
 use native::coverage::Coverage;
 use native::coverage::percent;
 use native::json::or_null;
-use native::json::quoted;
 use native::kept::put_int;
 use native::kept::put_text;
 use native::order::seed_in;
@@ -36,6 +35,7 @@ use native::suite::is_run;
 use native::suite::many;
 use native::system::scratch;
 use string::{format, from_bytes, to_bytes};
+use syntax::report::quoted;
 use text::{Joined, Searchable, Text};
 
 /// The flags of `coil test` that `coil mutate` has not.
@@ -644,7 +644,7 @@ fn tried(Suite suite, Changed change, string at) -> Verdict {
                 return new Verdict(UNVIABLE, "");
             },
         };
-        let program = match suite.ready(l, at) {
+        let program = match suite.ready(l, file, at) {
             Result::Ok(program) => program,
             Result::Err(_) => {
                 return new Verdict(UNVIABLE, "");

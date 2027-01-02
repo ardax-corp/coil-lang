@@ -27,33 +27,23 @@ class CShape {
     pub result: Width,
 }
 
-/// The libraries a program is linked with, and the functions of theirs that it calls.
+/// The functions that a program calls of the libraries it is linked with.
 class CLibrary {
-    pub names: Vec<string>,
     pub functions: HashMap<string, CShape>,
 }
 
 impl CLibrary {
     /// Of a program that calls nothing.
     pub static fn none() -> CLibrary {
-        return CLibrary::named(Vec::new());
-    }
-
-    /// The libraries `names`, whose functions need no types.
-    pub static fn named(Vec<string> names) -> CLibrary {
-        return new CLibrary(names, HashMap::new());
+        return new CLibrary(HashMap::new());
     }
 
     pub fn is_empty() -> bool {
         return self.functions.len() == 0;
     }
 
-    /// The libraries `names`, linked as `module`, which exports the `functions`.
-    pub static fn read(
-        Vec<string> names,
-        Vec<string> functions,
-        Vec<byte> module,
-    ) -> Result<CLibrary, string> {
+    /// The libraries linked as `module`, which exports the `functions`.
+    pub static fn read(Vec<string> functions, Vec<byte> module) -> Result<CLibrary, string> {
         let all = exported(module)?;
         let out: HashMap<string, CShape> = HashMap::new();
         for name in functions {
@@ -63,7 +53,7 @@ impl CLibrary {
                 raise "the C function `" + name + "` is in no library";
             }
         }
-        return Result::Ok(new CLibrary(names, out));
+        return Result::Ok(new CLibrary(out));
     }
 }
 

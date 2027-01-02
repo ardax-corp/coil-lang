@@ -31,7 +31,7 @@ fn of(Vec<Width> params, Width result) -> CShape {
 fn with(string name, CShape shape) -> CLibrary {
     let all: HashMap<string, CShape> = HashMap::new();
     all.insert(name, shape);
-    return new CLibrary([], all);
+    return new CLibrary(all);
 }
 
 /// How many numbers C gets, and the type of its result.
@@ -75,9 +75,9 @@ test("the functions a module exports have their types") {
     assert!(second.params.len() == 3 && second.params[1] == Width::F64);
     assert!(second.result == Width::F32);
     assert!(all.get("third").is_none());
-    let library = CLibrary::read(Vec::new(), ["first"], bytes)?;
+    let library = CLibrary::read(["first"], bytes)?;
     assert!(library.functions.len() == 1);
-    assert!(CLibrary::read(Vec::new(), ["third"], bytes).is_err());
+    assert!(CLibrary::read(["third"], bytes).is_err());
     assert!(exported(part(bytes, 0, bytes.len() - 3)).is_err());
     assert!(exported(part(bytes, 4, bytes.len())).is_err());
 }

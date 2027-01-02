@@ -14,6 +14,7 @@ use compiler::writes::has;
 use syntax::ast::AttrValue;
 use syntax::ast::Attribute;
 use syntax::diagnostic::Diagnostic;
+use text::Joined;
 
 /// Stands for all that is no parameter and not new, behind the bits of the
 /// parameters.
@@ -59,6 +60,38 @@ fn escape_mistakes(Checked checked, Instances made) -> Vec<(int, Diagnostic)> {
                     out.push((checked.functions[f].module, d));
                 }
             }
+        }
+    }
+    return out;
+}
+
+/// What the functions `own` keep of what they are given, and whether their results are new, by
+/// their names.
+fn escapes_told(Instances made, Vec<int> own) -> Vec<(string, string)> {
+    let x = new Follower(made.bodies, [], [], true);
+    x.solve(own);
+    let out: Vec<(string, string)> = [];
+    for f in own {
+        if let Option::Some(b) = made.bodies[f] {
+            let r = x.all[f];
+            let parts: Vec<string> = [];
+            for p in 0..b.params {
+                if has(r.kept, p) {
+                    parts.push("keeps `" + b.locals[p].name + "`");
+                }
+            }
+            for p in 0..b.params {
+                if has(r.given, p) {
+                    parts.push("returns `" + b.locals[p].name + "`");
+                }
+            }
+            if r.given == 0 && holds(b.returns) {
+                parts.push("result fresh");
+            }
+            if parts.len() == 0 {
+                parts.push("keeps nothing");
+            }
+            out.push((b.name, ";; escape " + b.name + ": " + parts.join(", ")));
         }
     }
     return out;

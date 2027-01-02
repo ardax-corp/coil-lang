@@ -55,6 +55,9 @@ const STRING: int = 2;
 
 const VOID: int = 3;
 
+/// A struct in the signature of an `extern fn`.
+const STRUCT_CODE: int = 7;
+
 const BOOL: int = 4;
 
 const INT8: int = 5;
@@ -474,7 +477,8 @@ trait Caller<T> {
     fn float_of(T x, int value) -> int {}
     /// Leaves the function when the context says so (`CTX_BAIL`).
     fn check(T x) {}
-    /// The number of the body whose address a value is, where a `CodePtr` made it.
+    /// The label of the function that a value names, where a `CodePtr` made it: the runtime
+    /// finds it by that.
     fn body_of(T x, int value) -> Option<int> {}
     /// Before and after a call in which code of the program may run: what the function
     /// does around any call of its own (its record for a trace, what it has read of
@@ -519,7 +523,8 @@ impl Outside {
     }
 
     pub static fn of(Linked l, Machine machine) -> Outside {
-        let back = false;
+        // A host may call the program from any C function that the program calls.
+        let back = l.exports.len() > 0;
         let looks = false;
         for b in l.section.bodies {
             for block in b.func.blocks {
@@ -1245,20 +1250,22 @@ fn callback_types(int aux) -> Option<CTypes> {
     return Option::Some(new CTypes(params, ret));
 }
 
-/// The types of an `extern fn` (`ExportSig` in `common/src/ffi.rs`).
+/// The types of an `extern fn` (`ExportSig` in `common/src/ffi.rs`). A struct is a pointer
+/// to one, and that it gives goes where the last one of these says.
 fn export_types(int sig) -> Option<CTypes> {
-    // Nothing, `int`, `float`, `bool`, a pointer, a string and a handle.
-    let tags: Vec<int> = [VOID, INT, FLOAT, BOOL, PTR, PTR, PTR];
+    // Nothing, `int`, `float`, `bool`, a pointer, a string, a handle and a struct.
+    let tags: Vec<int> = [VOID, INT, FLOAT, BOOL, PTR, PTR, PTR, PTR];
     let params: Vec<int> = [];
     for i in 0..(sig >> 3 & 31) {
         let code = sig >> 8 + 3 * i & 7;
-        if code == 0 || code >= tags.len() {
+        if code == 0 {
             return Option::None;
         }
         params.push(tags[code]);
     }
-    if sig & 7 >= tags.len() {
-        return Option::None;
+    if sig & 7 == STRUCT_CODE {
+        params.push(PTR);
+        return Option::Some(new CTypes(params, VOID));
     }
     return Option::Some(new CTypes(params, tags[sig & 7]));
 }
@@ -1285,10 +1292,21 @@ fn widths_of(CTypes t, bool wasm) -> Vec<Width> {
 }
 
 /// The code of a C function of types `t` that calls `to` on the number `body`, the word
-/// `sig`, its arguments as words and their count. With `wasm` it is one of WebAssembly.
-fn entry_graph(CTypes t, string to, int body, int sig, bool wasm) -> Result<Graph, string> {
+/// `sig`, its arguments as words with the numbers `more` behind them, and their count. With
+/// `wasm` it is one of WebAssembly.
+fn entry_graph(
+    CTypes t,
+    string to,
+    int body,
+    int sig,
+    Vec<int> more,
+    bool wasm,
+) -> Result<Graph, string> {
     let c = Code::new(widths_of(t, wasm));
-    let slot = c.push(Node::StackSlot(8 * t.params.len() + 8));
+    let slot = c.push(Node::StackSlot(8 * (t.params.len() + more.len()) + 8));
+    for i in 0..more.len() {
+        c.store(slot, 8 * (t.params.len() + i), c.int(more[i]));
+    }
     for i in 0..t.params.len() {
         let given = if c_width(t.params[i], wasm) == Width::I32 {
             c.push(Node::Convert(Conversion::ZeroExtend, i))
@@ -1328,26 +1346,16 @@ class FfiTables {
 }
 
 /// Puts what the calls of a program need into its object, behind the code of all its
-/// functions. `libraries` are the names of those it is linked with besides C's own.
-fn put_ffi_tables(
-    Module m,
-    Linked l,
-    Outside outside,
-    Vec<string> libraries,
-) -> Result<FfiTables, string> {
+/// functions.
+fn put_ffi_tables(Module m, Linked l, Outside outside) -> Result<FfiTables, string> {
     for stack in outside.ways {
         let _ = put(m.define(WAY + stack.show(), variadic_way(stack)))?;
     }
     let rows = open_callbacks(l, outside);
     for k in outside.callbacks {
         if let Option::Some(t) = callback_types(k.aux) {
-            let g = entry_graph(
-                t,
-                "coil_native_callback",
-                label_of(l, k.body),
-                k.aux,
-                m.machine.is_wasm(),
-            )?;
+            let wasm = m.machine.is_wasm();
+            let g = entry_graph(t, "coil_native_callback", k.body, k.aux, [], wasm)?;
             let _ = put(m.graph(outside.callback(k.body, k.aux), g))?;
         } else {
             raise "a callback of signature " + k.aux.show();
@@ -1357,7 +1365,7 @@ fn put_ffi_tables(
         let words: Vec<int> = [];
         let to: Vec<Pointer> = [];
         for k in rows {
-            words.push(label_of(l, k.body));
+            words.push(k.body);
             words.push(k.aux);
             to.push(new Pointer(8 * words.len(), outside.callback(k.body, k.aux), 0));
             words.push(0);
@@ -1369,20 +1377,11 @@ fn put_ffi_tables(
         put_structs(m, shapes)?;
     }
     let linked = if outside.looks_up {
-        put_linked(m, l.externs.all, libraries, outside.library)?
+        put_linked(m, l.externs.all, l.libraries, outside.library)?
     } else {
         0
     };
     return Result::Ok(new FfiTables(shapes.len() > 0, linked, rows.len()));
-}
-
-/// What a value has for the function of body `body`, by which the runtime finds it.
-fn label_of(Linked l, int body) -> int {
-    return if body == CLOSURE {
-        body
-    } else {
-        l.section.bodies[body].entry ?? body
-    };
 }
 
 /// The code that goes on in the function whose address is behind `stack` words on the
@@ -1429,7 +1428,8 @@ fn open_callbacks(Linked l, Outside outside) -> Vec<Callback> {
     }
     for i in 0..l.section.bodies.len() {
         let b = l.section.bodies[i];
-        if !used.contains(b.entry ?? -1) {
+        let label = b.entry ?? -1;
+        if !used.contains(label) {
             continue;
         }
         for aux in outside.open {
@@ -1441,8 +1441,8 @@ fn open_callbacks(Linked l, Outside outside) -> Vec<Callback> {
                     t.params.len()
                 };
                 if b.func.params.len() == n {
-                    let _ = outside.callback(i, aux);
-                    out.push(new Callback(i, aux));
+                    let _ = outside.callback(label, aux);
+                    out.push(new Callback(label, aux));
                 }
             }
         }
@@ -1634,10 +1634,10 @@ fn put_exports(Module m, Linked l) -> Result<unit, string> {
             if !m.declare(x.symbol, widths_of(t, false), c_width(t.ret, false)).unwrap_or(false) {
                 raise taken;
             }
-            let g = entry_graph(t, "coil_native_export", l.exported[i], x.sig, false)?;
+            let g = entry_graph(t, "coil_native_export", x.body, x.sig, x.structs, false)?;
             let _ = put(m.graph(x.symbol, g))?;
         } else {
-            raise "`extern fn " + x.symbol + "` takes or gives a struct";
+            raise "`extern fn " + x.symbol + "` has a type that C has not";
         }
         let name = "coil_aot_export_name_" + i.show();
         let bytes = to_bytes(x.symbol);

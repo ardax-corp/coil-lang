@@ -1,0 +1,236 @@
+// What `coil package --emit` makes: C programs that are linked with it and call it.
+use clock::wall_nanos;
+use compiler::target::{target_of, this_target};
+use env::var;
+use io::file::{read_text, write_text};
+use link::build::Builder;
+use link::link::Linked;
+use native::host::write_for_host;
+use native::host::c_header;
+use native::host::default_name;
+use native::host::header_path;
+use native::host::host_names;
+use native::host::refused;
+use native::host::static_library;
+use native::linker::Linker;
+use native::machine::Machine;
+use native::runtimes::Runtimes;
+use process::exec;
+use string::{format, to_bytes};
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+/// A library: statics that stay, a panic, objects the host holds, texts, structs, and the
+/// start of a runtime by the first call.
+const LIBRARY: string = "use io::{stdout, write};
+use string::{format, to_bytes};
+fn println(string s) { let _ = write(stdout(), to_bytes(s + \"\\n\")); }
+static let total: int = 0;
+extern struct Vec2 { x: float, y: float };
+extern struct Body { at: Vec2, mass: int32, alive: bool, w: float32, m: [float32; 4] };
+class Player { pub name: string, pub hp: int }
+impl Player { fn drop() { println(format(\"drop %s\", self.name)); } }
+extern fn add(float dt, int n) -> int { total = total + n; return total; }
+extern fn greet(string name) { println(format(\"hello, %s\", name)); }
+extern fn boom(int x) -> int { if x > 2 { panic \"boom\"; } return x; }
+extern fn spawn(string name, int hp) -> Player { return new Player(name, hp); }
+extern fn hit(Player p, int dmg) -> int { p.hp = p.hp - dmg; return p.hp; }
+extern fn describe(Player p) -> string { return format(\"%s has %i hp\", p.name, p.hp); }
+extern fn mix(int a, float b, int c, float d, int e, float f, int g, float h, int i, bool j) -> float {
+    let n = a + c + e + g + i;
+    if j { n = n + 1; }
+    return (n as float) + b + d + f + h;
+}
+extern fn step(Body b, float dt) -> Body {
+    return { at: { x: b.at.x + dt, y: b.at.y * 2.0 }, mass: b.mass + 1, alive: !b.alive, w: b.w * 2.0, m: [b.m[3], b.m[2], b.m[1], b.m[0]] };
+}
+extern fn mass(Body b) -> int { return b.mass; }
+";
+
+const HOST: string = "#include <stdio.h>
+#include \"game.h\"
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf(\"first %lld\\n\", (long long)add(0.5, 7));
+    coil_runtime *a = coil_runtime_new();
+    if (!a) { printf(\"no runtime: %s\\n\", coil_last_error()); return 1; }
+    for (int f = 0; f < 4; f++) add(0.5, f);
+    printf(\"total %lld\\n\", (long long)add(0.5, 0));
+    greet(\"host\");
+    long long b = boom(5);
+    printf(\"boom %lld %d\\n\", b, coil_runtime_panicked(a));
+    printf(\"blocked %lld\\n\", (long long)add(0.0, 1));
+    coil_runtime_clear_panic(a);
+    coil_handle p = spawn(\"ana\", 10);
+    long long hp = hit(p, 3);
+    printf(\"hp %lld, %s\\n\", hp, describe(p));
+    printf(\"mix %.1f\\n\", mix(1, 0.5, 2, 0.5, 3, 0.5, 4, 0.5, 5, true));
+    int64_t (*f)(coil_handle, int64_t) = (int64_t (*)(coil_handle, int64_t))coil_export_lookup(\"hit\");
+    printf(\"found %lld %d\\n\", (long long)f(p, 2), coil_export_lookup(\"nope\") == NULL);
+    coil_runtime *c = coil_runtime_new();
+    long long other = hit(p, 1);
+    printf(\"other %lld %d %lld\\n\", other, coil_last_error() != NULL, (long long)add(0.0, 1));
+    coil_runtime_free(c);
+    coil_thread_attach(a);
+    printf(\"released %d\\n\", coil_handle_release(p));
+    Body o, s = {{1.5, 2.0}, 7, true, 0.5f, {1, 2, 3, 4}};
+    step(&s, 0.5, &o);
+    printf(\"%.1f %.1f %d %d %.1f %.0f%.0f\\n\", o.at.x, o.at.y, o.mass, o.alive, o.w, o.m[0], o.m[3]);
+    long long none = mass(NULL);
+    printf(\"mass %lld %lld %d\\n\", (long long)mass(&s), none, coil_last_error() != NULL);
+    spawn(\"bo\", 5);
+    coil_runtime_free(a);
+    return 0;
+}
+";
+
+const SAID: string = "first 7
+total 6
+hello, host
+boom 0 1
+blocked 0
+hp 7, ana has 7 hp
+mix 18.0
+found 5 1
+other 0 1 1
+drop ana
+released 1
+2.0 4.0 8 0 1.0 41
+mass 7 0 1
+drop bo
+";
+
+/// A program that a host may call too.
+const PROGRAM: string = "use io::{stdout, write};
+use string::to_bytes;
+fn println(string s) { let _ = write(stdout(), to_bytes(s + \"\\n\")); }
+extern fn twice(int n) -> int { return n * 2; }
+fn main() { println(\"main \" + twice(21).show()); }
+";
+
+/// Whether a linker here makes and runs programs for what this compiler runs on.
+fn has_cc() -> bool {
+    return target::os() == "linux" &&
+           exec("sh", ["-c", "command -v cc > /dev/null"]).unwrap_or(1) == 0;
+}
+
+fn flags(string folder) -> Vec<string> {
+    return ["--prelude", "../../compiler/src/prelude", "--runtime", folder];
+}
+
+fn linked(string folder, string source) -> Result<Linked, string> {
+    return (Builder::of(flags(folder))).linked_text("prog.coil", source);
+}
+
+/// A folder of its own for a test.
+fn folder(string name) -> string {
+    let out = var("TMPDIR").unwrap_or("/tmp") + "/coil-host-" + wall_nanos().show() + "-" + name;
+    let _ = exec("mkdir", ["-p", out]);
+    return out;
+}
+
+/// Writes `output` of `source` in `at`. Gives how to link it.
+fn made(string emit, string at, string output, string source) -> Result<string, string> {
+    let l = linked(at, source)?;
+    let runtimes = Runtimes::asked(flags(at), Machine::here()?)?;
+    runtimes.debug = true;
+    let code = runtimes.object(l, false)?;
+    let t = this_target();
+    let linker = Linker::of(t, true, "", "", "debug");
+    return write_for_host(emit, at + "/" + output, l, t, code, linker, [], "");
+}
+
+/// What a command of the shell prints in folder `at`, and how it ended if not well.
+fn told(string at, string command) -> string {
+    let code = exec("sh", ["-c", "cd " + at + " && (" + command + ") > said.txt 2> wrong.txt"])
+        .unwrap_or(-1);
+    let out = read_text(at + "/said.txt").unwrap_or("");
+    return if code == 0 {
+        out
+    } else {
+        out + "ended with " + code.show() + "\n" + read_text(at + "/wrong.txt").unwrap_or("")
+    };
+}
+
+test("a program in C calls a library, and one that it opens") {
+    if has_cc() {
+        let at = folder("lib");
+        let how = made("lib", at, "libgame.a", LIBRARY)?;
+        assert!(how == "link it with: cc " + at + "/libgame.a -o app -lm", how);
+        assert!(write_text(at + "/host.c", HOST).is_ok());
+        let out = told(at, "cc host.c libgame.a -lm -o host && ./host");
+        assert!(out == SAID, out);
+        assert!(read_text(at + "/wrong.txt").unwrap_or("").contains("panic: boom"));
+        assert!(made("shared", at, "libgame.so", LIBRARY)? == "");
+        let out = told(at, "cc host.c -L. -lgame -Wl,-rpath,. -o host && ./host");
+        assert!(out == SAID, out);
+        let out = told(
+            at,
+            "nm -D --defined-only libgame.so | grep -c ' T ' && nm -D libgame.so | grep -c coil_strategy || true",
+        );
+        assert!(out == "30\n0\n", out);
+        let _ = exec("rm", ["-r", at]);
+    }
+}
+
+test("a program with `main` is an object or a library too") {
+    if has_cc() {
+        let at = folder("main");
+        let _ = made("obj", at, "app.o", PROGRAM)?;
+        let out = told(
+            at,
+            "cc app.o -lm -o app && ./app && nm -g --defined-only app.o | grep -c -e ' T main$' -e ' T twice$'",
+        );
+        assert!(out == "main 42\n2\n", out);
+        let _ = made("lib", at, "libapp.a", PROGRAM)?;
+        let out = told(at, "cc libapp.a -lm -o app && ./app");
+        assert!(out == "main 42\n", out);
+        let _ = exec("rm", ["-r", at]);
+    }
+}
+
+test("the header has the functions of the program as C has them") {
+    let l = linked("", LIBRARY)?;
+    let h = c_header("out/libmy-game.a", l);
+    for want in [
+        "#ifndef COIL_MY_GAME_H\n",
+        "coil_runtime *coil_runtime_new(void);\n",
+        "typedef struct Vec2 {\n    double x;\n    double y;\n} Vec2;\ntypedef struct Body {\n    Vec2 at;\n    int32_t mass;\n    bool alive;\n    float w;\n    float m[4];\n} Body;\n",
+        "\nint64_t add(double, int64_t);\n",
+        "\nvoid greet(const char *);\n",
+        "\ncoil_handle spawn(const char *, int64_t);\n",
+        "\nconst char * describe(coil_handle);\n",
+        "\ndouble mix(int64_t, double, int64_t, double, int64_t, double, int64_t, double, int64_t, bool);\n",
+        "\nvoid step(const Body *, double, Body *out);\n",
+        "\nint64_t mass(const Body *);\n",
+    ] {
+        assert!(h.contains(want), want + "is not in\n" + h);
+    }
+    assert!(host_names(l).len() == 30);
+}
+
+test("the names of what is made") {
+    assert!(default_name("app", "obj") == "app.o" && default_name("app", "exe") == "app");
+    assert!(
+        default_name("app", "lib") == "libapp.a" && default_name("app", "shared") == "libapp.so",
+    );
+    assert!(header_path("a.b/libgame.a") == "a.b/game.h" && header_path("game.o") == "game.h");
+    assert!(header_path("lib") == "lib.h");
+    let linux = target_of(["--target", "x86_64-unknown-linux-gnu"])?;
+    let mac = target_of(["--target", "aarch64-apple-darwin"])?;
+    assert!(refused("shared", mac, false).contains("--emit lib"));
+    assert!(refused("lib", linux, true).contains("--link-arg"));
+    assert!(refused("shared", linux, true) == "" && refused("exe", mac, true) == "");
+}
+
+test("the list of names in a static library") {
+    let object = to_bytes("the object");
+    let out = static_library(object, ["add", "sub"], "linux");
+    assert!(out.len() == 8 + 60 + 20 + 60 + 10);
+    // Where the part with the object begins, for each name.
+    assert!(out[68 + 3] as int == 2 && out[68 + 7] as int == 88 && out[68 + 11] as int == 88);
+    let mac = static_library(object, ["add", "sub"], "macos");
+    // The head of the object, its name and what it has come behind the list.
+    assert!(mac.len() == 8 + 60 + 20 + 40 + 60 + 20 + 10);
+    assert!(mac[88] as int == 16 && mac[96] as int == 128);
+}

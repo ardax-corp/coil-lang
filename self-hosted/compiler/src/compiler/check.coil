@@ -12,6 +12,10 @@ use compiler::send::Prop;
 use compiler::send::Rule;
 use compiler::send::Use as Crossing;
 use compiler::send::crossings;
+use compiler::target::ALL;
+use compiler::packages::KNOWS_ALL;
+use compiler::packages::Packages;
+use compiler::load::views;
 use compiler::types::applied;
 use compiler::types::args_of;
 use compiler::types::bare_of;
@@ -633,16 +637,21 @@ class Checked {
     pub fixed_patterns: HashMap<int, int>,
     /// The calls without arguments of functions that take a `()`.
     pub units: HashMap<int, bool>,
+    /// Which contracts are checked when the program runs (`compiler::levels`).
+    pub level: int,
     /// How many bytes C's pointers have.
     pub pointer: int,
 }
 
 class Rules {
-    /// Where the class is, and only there they are checked.
+    /// Where the class is, and only there they are checked but for `facts`.
     pub module: int,
     pub clauses: Vec<Contract>,
     /// Whether it is of a `readonly class`.
     pub sealed: bool,
+    /// Whether it is, and they do no more than compare numbers of the object
+    /// (`levels::is_fact`): what the optimizer may rely on, so that each `new` checks them.
+    pub facts: bool,
     /// Its `self` and the names the clauses bind.
     pub locals: Vec<Local>,
     /// The calls in the clauses whose type parameters `given` has.
@@ -765,7 +774,17 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
     let next_id = program.next_id;
     let ends: Vec<int> = [];
     let parts: Vec<Vec<Part>> = [];
+    let owners: Vec<int> = [];
     for m in program.modules {
+        // The compiler's own modules are in no package.
+        owners
+            .push(
+                if m.native {
+                    KNOWS_ALL
+                } else {
+                    m.owner
+                },
+            );
         ends.push(m.end);
         parts.push(m.stage.parts);
     }
@@ -777,6 +796,9 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
         Vec::new(),
         Names::empty(),
         Vec::new(),
+        HashMap::new(),
+        program.packages,
+        owners,
         HashMap::new(),
         HashMap::new(),
         Vec::new(),
@@ -1318,6 +1340,7 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
         ranked,
         c.fixed_patterns,
         c.units,
+        ALL,
         c.pointer,
     );
 }
@@ -2171,6 +2194,12 @@ class Checker {
     /// Those of each module.
     pub all_names: Vec<Names>,
     pub module_by_path: HashMap<string, int>,
+    /// The packages of the program, and that of each module.
+    pub packages: Packages,
+    pub owners: Vec<int>,
+    /// What a package calls a module, by its number and that name, and the name in the
+    /// whole program, or "" where it sees none.
+    pub names_of_modules: HashMap<string, string>,
     /// Which modules are the compiler's and known only where something is imported.
     pub closed_modules: HashMap<int, bool>,
     /// The path of each module.
@@ -4180,6 +4209,7 @@ impl Checker {
                                 self.module,
                                 c.invariants,
                                 c.is_readonly,
+                                false,
                                 Vec::new(),
                                 Vec::new(),
                             ),
@@ -7821,7 +7851,7 @@ impl Checker {
             whole = whole + part;
             i += 1;
         }
-        return match self.module_by_path.get(whole) {
+        return match self.module_by_path.get(self.meant(whole, path.start)) {
             Option::Some(m) => if self.may_name(m, path, n) {
                 Option::Some(self.all_names[m])
             } else {
@@ -7829,6 +7859,32 @@ impl Checker {
             },
             Option::None => Option::None,
         };
+    }
+
+    /// The name in the whole program of the module that is called `whole` at `at`.
+    fn meant(string whole, int at) -> string {
+        if self.packages.is_none() {
+            return whole;
+        }
+        let owners = views(self.written[self.module], self.owners, self.owners[self.module], at);
+        for o in owners {
+            let key = o.show() + " " + whole;
+            let name = match self.names_of_modules.get(key) {
+                Option::Some(known) => known,
+                Option::None => {
+                    let found = match self.packages.seen(o, whole.split("::")) {
+                        Option::Some(path) => path.join("::"),
+                        Option::None => "",
+                    };
+                    self.names_of_modules.insert(key, found);
+                    found
+                },
+            };
+            if name != "" {
+                return name;
+            }
+        }
+        return whole;
     }
 
     /// Whether `path` may name what follows its first `n` names, which are module `m`:
@@ -11325,6 +11381,17 @@ impl Checker {
                         ),
                     );
                 }
+                if let Option::Some(i) = self.alias_at(path) {
+                    // It may be a pointer to a function.
+                    if self.aliases[i].fields.is_none() && args.len() == 0 {
+                        let ty = self.any_type(t)?;
+                        return if is_c_function(ty) {
+                            Option::Some((PTR, ty, ""))
+                        } else {
+                            Option::None
+                        };
+                    }
+                }
                 if self.names.others.contains(name) {
                     // Those of `ffi::types`.
                     return if !lent {
@@ -11351,17 +11418,6 @@ impl Checker {
                 }
                 if args.len() > 0 {
                     return Option::None;
-                }
-                if let Option::Some(i) = self.alias_at(path) {
-                    // It may be a pointer to a function.
-                    if self.aliases[i].fields.is_none() {
-                        let ty = self.any_type(t)?;
-                        return if is_c_function(ty) {
-                            Option::Some((PTR, ty, ""))
-                        } else {
-                            Option::None
-                        };
-                    }
                 }
                 let tag = c_tag(name)?;
                 Option::Some((tag, plain_of(tag)?, number_name(tag).unwrap_or("")))
@@ -17195,7 +17251,7 @@ impl Checker {
     /// are checked.
     fn new_rules(Expr e, int class, Ty made) {
         if let Option::Some(r) = self.rules.get(class) {
-            if r.module == self.module {
+            if r.module == self.module || r.sealed {
                 self.local_of[e.id] = self.locals.len();
                 self.locals.push(new Local("self", made, LocalKind::Let, Option::None));
             }
