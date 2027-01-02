@@ -3,10 +3,10 @@
 // adds it up over all programs, and writes it for people, for lcov and for each test.
 use collections::map::HashMap;
 use collections::sort;
+use compiler::outside::real_path;
 use io::file::read_text;
 use io::file::write_bytes;
 use io::fs::create_dir_all;
-use io::fs::realpath;
 use link::link::Linked;
 use link::probes::Line;
 use link::probes::line_starts;
@@ -60,7 +60,7 @@ shared class Project {
 impl Project {
     /// The one in the folder this process works in.
     pub static fn here() -> Project {
-        return Project::at(realpath(".").unwrap_or(""));
+        return Project::at(real_path(".").unwrap_or(""));
     }
 
     pub static fn at(string root) -> Project {
@@ -80,7 +80,7 @@ impl Project {
             return name;
         }
         let name = "";
-        let real = realpath(file).unwrap_or("");
+        let real = real_path(file).unwrap_or("");
         if real.starts_with(self.root) {
             name = slice_bytes(real, self.root.len(), real.len()).unwrap_or("");
             for part in name.split("/") {
@@ -128,7 +128,7 @@ impl Watch {
     ) -> Result<Watch, string> {
         let counters = Counters::new(l.probes.len())?;
         if l.probes.len() > 0 {
-            program.count_at(counters.at)?;
+            program.count_in(counters)?;
         }
         let w = new Watch(counters, [], new Ran([], []));
         let last = line_starts(source).len();

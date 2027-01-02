@@ -13,6 +13,7 @@ use native::wires::Capture;
 use native::wires::Wire;
 use io::fs::exists;
 use string::{from_bytes, to_bytes};
+use compiler::outside::is_absolute;
 use text::{Joined, Searchable, Text};
 
 /// The thread that stops: the running task.
@@ -214,7 +215,7 @@ impl Server {
             raise "launch requires program";
         }
         if let Option::Some(folder) = given.get("cwd").text() {
-            if !file.starts_with("/") && exists(folder + "/" + file).unwrap_or(false) {
+            if !is_absolute(file) && exists(folder + "/" + file).unwrap_or(false) {
                 file = folder + "/" + file;
             }
         }

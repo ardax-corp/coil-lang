@@ -38,6 +38,8 @@ use io::net::tcp::set_nodelay;
 use io::net::tcp::shutdown;
 use task::timeout;
 use clock::mono_nanos;
+use string::slice_bytes;
+use target;
 use mir::inst::PRODUCT_TAG;
 use text::{Joined, Searchable, Text};
 
@@ -134,13 +136,39 @@ fn for_module(Vec<Grant> grants, string module) -> Vec<Grant> {
     return out;
 }
 
+/// `path` with `/` between its parts. Windows has `\\` there, and may begin a path that it
+/// gives with `\\?\`, which is for those that are long.
+fn slashed(string path) -> string {
+    comptime if target::os() == "windows" {
+        path = path.replace_all("\\", "/");
+        if path.starts_with("//?/UNC/") {
+            return "//" + slice_bytes(path, 8, path.len()).unwrap_or("");
+        }
+        if path.starts_with("//?/") {
+            return slice_bytes(path, 4, path.len()).unwrap_or("");
+        }
+    }
+    return path;
+}
+
+/// The path of a file from the root and without links, with `/` between its parts.
+fn real_path(string path) -> Result<string, IoError> {
+    return Result::Ok(slashed(realpath(path)?));
+}
+
+/// Whether `path` begins at the root of the file system, or of a drive.
+fn is_absolute(string path) -> bool {
+    return path.starts_with("/") || path.len() > 1 && path[1] as int == 58;
+}
+
 /// `path` from the root and without links as far as it exists. What does not exist
 /// yet stays as it is written.
 fn whole(string path) -> string {
-    if path.starts_with("/") || path.len() > 1 && path[1] as int == 58 {
+    path = slashed(path);
+    if is_absolute(path) {
         return resolved(path);
     }
-    let from = cwd().unwrap_or("");
+    let from = slashed(cwd().unwrap_or(""));
     return resolved(if path == "" {
         from
     } else {
@@ -149,7 +177,7 @@ fn whole(string path) -> string {
 }
 
 fn resolved(string path) -> string {
-    if let Result::Ok(real) = realpath(path) {
+    if let Result::Ok(real) = real_path(path) {
         return real;
     }
     let parts = path.split("/");
@@ -158,7 +186,7 @@ fn resolved(string path) -> string {
         rest.insert(0, parts[parts.len() - 1]);
         parts.pop();
         let base = parts.join("/");
-        if let Result::Ok(real) = realpath(
+        if let Result::Ok(real) = real_path(
             if base == "" {
                 "/"
             } else {
