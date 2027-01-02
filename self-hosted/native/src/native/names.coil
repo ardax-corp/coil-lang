@@ -124,6 +124,9 @@ const FRAME_ARRAY: int = 100005;
 
 const FRAME_ARRAY_STORE: int = 100006;
 
+/// An object with more words than this has them elsewhere.
+const INLINE_SLOTS: int = 4;
+
 /// Nothing, the context, or the context and how the result is laid out.
 const BARE: int = 0;
 

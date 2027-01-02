@@ -67,6 +67,7 @@ use native::whole::pad_name;
 use native::constants::table_symbol;
 use native::cold::COLD;
 use native::names::BARE;
+use native::names::INLINE_SLOTS;
 use native::names::{FRAME_ARRAY, FRAME_ARRAY_STORE};
 use native::names::TABLE;
 use native::names::TABLE_LOAD;
@@ -1263,14 +1264,14 @@ impl Maker {
                 },
             },
             Op::ProductLoad { object, slot } => {
-                self.put(x.dest, self.slot_of(object, slot)?);
+                self.put(x.dest, self.slot_of(object, slot, slot >= INLINE_SLOTS)?);
             },
             Op::MatchPayload { scrutinee, index } => {
                 let ty = f.ty(scrutinee);
                 if ty == Ty::NicheOpt || ty == Ty::NicheRes {
                     self.put(x.dest, m.word(scrutinee));
                 } else {
-                    self.put(x.dest, self.slot_of(scrutinee, index)?);
+                    self.put(x.dest, self.slot_of(scrutinee, index, false)?);
                 }
             },
             Op::LoadStatic { slot } => self.put(x.dest, c.load(c.load(0, CTX_STATICS), 8 * slot)),
@@ -1604,10 +1605,15 @@ impl Maker {
         return Result::Ok(true);
     }
 
-    /// Word `slot` of the object that value `v` is.
-    fn slot_of(int v, int slot) -> Result<int, string> {
+    /// Word `slot` of the object that value `v` is, with `far` one that has its words elsewhere.
+    fn slot_of(int v, int slot, bool far) -> Result<int, string> {
         let c = self.m.c;
-        return splice(c, "fast_slot", [self.arg(v), Arg::Is(slot)], self.w.around, -1);
+        let name = if far {
+            "fast_far_slot"
+        } else {
+            "fast_slot"
+        };
+        return splice(c, name, [self.arg(v), Arg::Is(slot)], self.w.around, -1);
     }
 
     /// Whether two strings are the same, or with `ne` whether they are not.

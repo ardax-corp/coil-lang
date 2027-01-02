@@ -469,9 +469,16 @@ const INLINE_SLOTS: int = 4;
 // Slot `slot` of an instance, a tuple or a value of an enum.
 #[no_alloc]
 fn fast_slot(int addr, int slot) -> int {
-    if slot < INLINE_SLOTS && load8(wrapping_add(addr, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
+    if load8(wrapping_add(addr, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
         return load64(wrapping_add(addr, wrapping_add(LAYOUT_STORE_SLOTS_AT, wrapping_mul(slot, 8))));
     }
+    return fast_far_slot(addr, slot);
+}
+
+// The same for an object that has its slots elsewhere. A value of an enum may be of a case
+// with fewer, as a slot is also read before it is known which case it is.
+#[no_alloc]
+fn fast_far_slot(int addr, int slot) -> int {
     return load64(
         wrapping_add(load64(wrapping_add(addr, LAYOUT_STORE_SPILL_PTR_AT)), wrapping_mul(slot, 8)),
     );
