@@ -4,9 +4,11 @@
     self-hosted/check.py                 # the packages' own tests, then the corpus
     self-hosted/check.py packages        # or one of the two
     self-hosted/check.py corpus tests/strings
+    self-hosted/check.py corpus --wasm   # the corpus as modules of WebAssembly, in Node
 
 The corpus is `tests`. What fails there must be in `known_failures.txt`, and
-what is listed there must fail: a line goes when its file passes.
+what is listed there must fail: a line goes when its file passes. As WebAssembly
+what `known_failures_wasm.txt` lists must fail too.
 """
 
 import argparse
@@ -21,11 +23,15 @@ sys.dont_write_bytecode = True
 from bootstrap import ARMATURE, GRANTS, HERE, PARTS, REPO, STDLIB, checkout
 
 KNOWN = HERE / "known_failures.txt"
+# What fails as WebAssembly only.
+WASM = HERE / "known_failures_wasm.txt"
+# Node 22 needs the second flag (`scripts/wasi_coil.mjs`).
+NODE = "node --no-warnings --no-turbo-fast-api-calls scripts/wasi_coil.mjs"
 
 
-def known():
+def known(lists):
     """What is known to fail: a file, or `FILE :: CASE`."""
-    lines = (line for line in KNOWN.read_text().splitlines() if line and not line.startswith("#"))
+    lines = (line for of in lists for line in of.read_text().splitlines() if line and not line.startswith("#"))
     return {line.split(" -- ", 1)[0] for line in lines}
 
 
@@ -45,10 +51,12 @@ def packages(coil, roots):
     return failed
 
 
-def corpus(coil, stdlib, paths):
+def corpus(coil, stdlib, paths, wasm):
     """Whether what fails below `paths` is what is known to."""
-    listed, files, failed, summary, trouble = known(), set(), set(), None, False
-    run = subprocess.Popen([coil, "test", "--json", "--allow-read", "--allow-write", "--allow-net", "--allow-env", "--opt",
+    lists = [KNOWN, WASM] if wasm else [KNOWN]
+    listed, files, failed, summary, trouble = known(lists), set(), set(), None, False
+    target = ["--target", "wasm32-wasip1", "--host", NODE] if wasm else []
+    run = subprocess.Popen([coil, "test", "--json", "--allow-read", "--allow-write", "--allow-net", "--allow-env", "--opt", *target,
                             "--root", stdlib / "src", "--root", "examples/src", *paths],
                            cwd=REPO, stdout=subprocess.PIPE, text=True, errors="replace")
     for line in run.stdout:
@@ -75,12 +83,12 @@ def corpus(coil, stdlib, paths):
     # It ends with 1 when a case fails. Anything else is the runner's own end, also after the summary.
     if run.returncode != (0 if summary["ok"] else 1):
         sys.exit(f"the tests ended with {run.returncode} after a result of {summary['failed']} failures")
-    where = KNOWN.relative_to(REPO)
+    where = " and ".join(str(of.relative_to(REPO)) for of in lists)
     # One whose file is gone is never run again.
     fixed = sorted(n for n in listed - failed if n.split(" :: ")[0] in files or not (REPO / n.split(" :: ")[0]).exists())
     for name in fixed:
         print(f"{name} does not fail: remove its line from {where}")
-    print(f"corpus: {summary['passed']} of {summary['total']} pass, {len(failed & listed)} fail as {where} says, "
+    print(f"corpus: {summary['passed']} of {summary['total']} pass, {len(failed & listed)} fail as {where} say{"" if wasm else "s"}, "
           f"{len(failed - listed)} more fail")
     return not failed - listed and not fixed and not trouble
 
@@ -92,7 +100,10 @@ def main():
     ap.add_argument("--coil", type=Path, default=REPO / "target/self-hosted/coil")
     ap.add_argument("--armature", type=Path, metavar="DIR", help="a checkout of Armature")
     ap.add_argument("--stdlib", type=Path, metavar="DIR", help="a checkout of coil-stdlib")
+    ap.add_argument("--wasm", action="store_true", help="the corpus as WebAssembly")
     args = ap.parse_args()
+    if args.wasm and args.what != "corpus":
+        ap.error("--wasm is for the corpus")
     coil = args.coil.resolve()
     if not coil.exists():
         sys.exit(f"no {coil}: self-hosted/bootstrap.py makes it")
@@ -103,7 +114,7 @@ def main():
     if args.what != "corpus":
         right = not packages(coil, roots)
     if args.what != "packages":
-        right = corpus(coil, stdlib, args.paths or ["tests"]) and right
+        right = corpus(coil, stdlib, args.paths or ["tests"], args.wasm) and right
     sys.exit(not right)
 
 

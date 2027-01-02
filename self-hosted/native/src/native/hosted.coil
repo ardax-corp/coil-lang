@@ -1,0 +1,70 @@
+// A program of tests as a module of WebAssembly, which another program runs: each test is the
+// module with its number in it, so what runs it needs to know nothing of tests.
+use io::file::write_bytes;
+use native::children::become;
+use string::to_bytes;
+
+/// What the number of the test that `_start` runs comes behind, as 8 bytes.
+const MARK: string = "\x01coil: this test";
+
+/// Where `mark` is in `bytes`, or -1.
+fn place_of(Vec<byte> bytes, Vec<byte> mark) -> int {
+    for i in 0..bytes.len() - mark.len() + 1 {
+        let k = 0;
+        while k < mark.len() && bytes[i + k] == mark[k] {
+            k += 1;
+        }
+        if k == mark.len() {
+            return i;
+        }
+    }
+    return -1;
+}
+
+shared class Hosted {
+    bytes: Vec<byte>,
+    /// Where the number is, or -1 in a program without tests.
+    at: int,
+    /// The program that runs it, and what comes before the name of the module.
+    host: Vec<string>,
+}
+
+impl Hosted {
+    pub static fn new(Vec<byte> bytes, Vec<string> host) -> Hosted {
+        let mark = to_bytes(MARK);
+        let at = place_of(bytes, mark);
+        return new Hosted(
+            bytes,
+            if at < 0 {
+                at
+            } else {
+                at + mark.len()
+            },
+            host,
+        );
+    }
+
+    /// Writes the module that runs test `n`, or `main` with -1, to `path`.
+    pub fn put(string path, int n) -> Result<unit, string> {
+        if n >= 0 && self.at < 0 {
+            raise "a program without tests";
+        }
+        if self.at >= 0 {
+            for k in 0..8 {
+                self.bytes[self.at + k] = (n + 1 >> 8 * k & 255) as byte;
+            }
+        }
+        if write_bytes(path, self.bytes).is_err() {
+            raise "cannot write " + path;
+        }
+        return Result::Ok(());
+    }
+
+    /// Runs the module at `path` in place of this process. Comes back only with an error.
+    pub fn run(string path) -> string {
+        let line = self.host;
+        line.push(path);
+        become(line);
+        return "cannot run `" + line[0] + "`";
+    }
+}

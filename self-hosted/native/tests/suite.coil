@@ -30,9 +30,11 @@ test("what the header says") {
 }
 
 test("what a file needs, and the old spelling") {
-    assert!(has_needs("// @needs unix sockets\n")?);
-    assert!(!has_needs("// @needs wasm\n")?);
-    assert!(has_needs("// @needs wings\n").is_err());
+    assert!(has_needs("// @needs unix sockets\n", false)?);
+    assert!(!has_needs("// @needs unix sockets\n", true)?);
+    assert!(has_needs("// @needs word64\n", true)?);
+    assert!(!has_needs("// @needs wasm\n", false)?);
+    assert!(has_needs("// @needs wings\n", false).is_err());
     assert!(old_spelling("// Output: 3\n").is_some());
     assert!(old_spelling("// The output: 3\n").is_none());
 }
