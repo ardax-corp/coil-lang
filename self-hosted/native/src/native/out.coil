@@ -22,6 +22,7 @@ use collections::map::HashMap;
 use native::code::said;
 use native::machine::Machine;
 use native::wasm::Web;
+use native::webc::CLibrary;
 
 shared class Module {
     pub machine: Machine,
@@ -32,6 +33,8 @@ shared class Module {
     told: Option<Told>,
     /// A module of WebAssembly.
     web: Option<Web>,
+    /// The C it is linked with.
+    pub library: CLibrary,
 }
 
 /// Such an object, and what it calls the function or the data with each symbol.
@@ -55,6 +58,7 @@ impl Module {
                     Option::None,
                     Option::None,
                     Option::Some(web),
+                    CLibrary::none(),
                 ),
             );
         }
@@ -67,6 +71,7 @@ impl Module {
                 Option::None,
                 Option::None,
                 Option::None,
+                CLibrary::none(),
             ),
         );
     }
@@ -94,6 +99,7 @@ impl Module {
                 Option::None,
                 Option::Some(new Told(s, name)),
                 Option::None,
+                CLibrary::none(),
             ),
         );
     }
@@ -109,6 +115,7 @@ impl Module {
                 Option::Some(s),
                 Option::None,
                 Option::None,
+                CLibrary::none(),
             ),
         );
     }
@@ -194,6 +201,17 @@ impl Module {
     pub fn export(string name) {
         if let Option::Some(web) = self.web {
             web.export(name);
+        }
+    }
+
+    /// Says what it is linked with. A module of WebAssembly that calls C in the `library` becomes
+    /// an object for a linker.
+    pub fn link_c(CLibrary library) {
+        self.library = library;
+        if let Option::Some(web) = self.web {
+            if !library.is_empty() {
+                web.link_c();
+            }
         }
     }
 

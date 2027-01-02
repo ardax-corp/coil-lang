@@ -1,0 +1,168 @@
+// Links C into a module of WebAssembly with LLVM's linker: the libraries the program is given,
+// and the C library and the functions of the compiler from the target's folder, as
+// `scripts/build_target_kit.py` makes it.
+use env::var;
+use io::file::read_bytes;
+use io::file::write_bytes;
+use io::fs::is_file;
+use io::fs::read_link;
+use io::fs::remove_file;
+use link::link::Linked;
+use native::calls::library_stem;
+use native::driver::folder_of;
+use native::runtimes::Runtimes;
+use native::webc::CLibrary;
+use native::webc::called_c;
+use native::webc::wanted_of_c;
+use process::exec;
+
+/// The folder of this target among those of all.
+const TARGET: string = "wasm32-wasip1";
+
+const C_LIBRARY: string = "libc.a";
+
+const BUILTINS: string = "libcompiler_builtins.a";
+
+/// As large as the stack of a module without C.
+const STACK: int = 1048576;
+
+/// What a program is linked with.
+class WebLinker {
+    /// The program that links, and what it gets before all else.
+    command: string,
+    first: Vec<string>,
+    /// The libraries and objects the program names, then those of every one.
+    given: Vec<string>,
+    own: Vec<string>,
+}
+
+impl WebLinker {
+    /// What there is on this computer.
+    pub static fn find(Vec<string> given) -> Result<WebLinker, string> {
+        let roots = target_folders();
+        let own: Vec<string> = [];
+        for root in roots {
+            let folder = root + "/" + TARGET + "/";
+            if own.len() == 0 && is_there(folder + C_LIBRARY) && is_there(folder + BUILTINS) {
+                own = [folder + C_LIBRARY, folder + BUILTINS];
+            }
+        }
+        if own.len() == 0 {
+            raise "no `" + TARGET + "/" + C_LIBRARY +
+                  "` to link C with: a release of coil has it in its folder " +
+                  "`targets`, and `COIL_TARGETS_DIR` names another one";
+        }
+        let command = var("COIL_LLD").unwrap_or("");
+        let first: Vec<string> = [];
+        for root in roots {
+            if command == "" && is_there(root + "/lld/ld.lld") {
+                command = root + "/lld/ld.lld";
+            }
+        }
+        if command == "" {
+            command = "wasm-ld";
+        } else {
+            first = ["-flavor", "wasm"];
+        }
+        return Result::Ok(new WebLinker(command, first, given, own));
+    }
+
+    /// The module of `more` and the libraries, which is in the file `out` for a moment.
+    fn run(Vec<string> more, string out) -> Result<Vec<byte>, string> {
+        let line: Vec<string> = [];
+        let own: Vec<string> = [
+            "--no-entry",
+            "--stack-first",
+            "-z",
+            "stack-size=" + STACK.show(),
+            "--gc-sections",
+            "-O2",
+            "--strip-all",
+        ];
+        let last: Vec<string> = ["-o", out];
+        for part in [self.first, own, more, self.given, self.own, last] {
+            for word in part {
+                line.push(word);
+            }
+        }
+        match exec(self.command, line) {
+            Result::Ok(0) => {},
+            Result::Ok(n) => {
+                raise "`" + self.command + "` ended with " + n.show();
+            },
+            Result::Err(_) => {
+                raise "cannot run `" + self.command +
+                      "`, which links C into the program: install lld, or set COIL_LLD";
+            },
+        }
+        let module = read_bytes(out);
+        let _ = remove_file(out);
+        return match module {
+            Result::Ok(bytes) => Result::Ok(bytes),
+            Result::Err(_) => Result::Err("cannot read " + out),
+        };
+    }
+
+    /// The C that `l` calls, linked without it, which has its types.
+    pub fn library(Linked l, string at) -> Result<CLibrary, string> {
+        let called = called_c(l);
+        let names: Vec<string> = [];
+        for path in self.given {
+            names.push(library_stem(path));
+        }
+        let more: Vec<string> = [];
+        for name in wanted_of_c(called) {
+            more.push("--export=" + name);
+        }
+        return CLibrary::read(names, called, self.run(more, at + ".c.wasm")?);
+    }
+
+    /// The program with the object `code`.
+    pub fn link(Vec<byte> code, string at) -> Result<Vec<byte>, string> {
+        let object = at + ".o";
+        if write_bytes(object, code).is_err() {
+            raise "cannot write " + object;
+        }
+        let done = self.run([object], at + ".linked.wasm");
+        let _ = remove_file(object);
+        return done;
+    }
+}
+
+/// The folders that may have those of the targets, the first one first.
+fn target_folders() -> Vec<string> {
+    let out: Vec<string> = [];
+    let named = var("COIL_TARGETS_DIR").unwrap_or("");
+    if named != "" {
+        out.push(named);
+    }
+    out.push(folder_of(read_link("/proc/self/exe").unwrap_or("")) + "/targets");
+    for (name, more) in [("COIL_HOME", "/targets"), ("HOME", "/.coil/targets")] {
+        let at = var(name).unwrap_or("");
+        if at != "" {
+            out.push(at + more);
+        }
+    }
+    return out;
+}
+
+fn is_there(string path) -> bool {
+    return is_file(path).unwrap_or(false);
+}
+
+/// The module of the program `l`, linked with C if it calls any. `given` are the libraries, and
+/// `at` is what the names of the files begin with that are there meanwhile.
+fn web_program(
+    Runtimes runtimes,
+    Linked l,
+    bool opt,
+    Vec<string> given,
+    string at,
+) -> Result<Vec<byte>, string> {
+    if called_c(l).len() == 0 {
+        return runtimes.object(l, opt);
+    }
+    let linker = WebLinker::find(given)?;
+    let library = linker.library(l, at)?;
+    return linker.link(runtimes.object_with(l, opt, library)?, at);
+}

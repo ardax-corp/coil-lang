@@ -303,7 +303,7 @@ fn object() -> Result<Vec<byte>, string> {
     o.calls_back = true;
     put_call(m, o, "t_each", sig([CALLBACK, CALLBACK, INT], INT))?;
     let types = new CTypes([FLOAT, BOOL, FLOAT32, PTR], FLOAT32);
-    let _ = put(m.graph("t_callback", entry_graph(types, "coil_native_callback", 9, 9)?))?;
+    let _ = put(m.graph("t_callback", entry_graph(types, "coil_native_callback", 9, 9, false)?))?;
     // `fn(int) -> int`, for the one function of that kind that is a value.
     o.open = [7];
     let tables = put_ffi_tables(m, l, o, ["libour.so"])?;

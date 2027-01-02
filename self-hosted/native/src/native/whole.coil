@@ -25,6 +25,7 @@ use native::tables::label_places;
 use native::trail::Trail;
 use opt::host::{LEAF, MAKES, PURE, host_effects};
 use string::format;
+use native::webc::CLibrary;
 use text::{Searchable, Text};
 
 static let SIGNAL_ON: int = host_id("signal_on");
@@ -72,6 +73,7 @@ class Program {
     pub machine: Machine,
     /// Whether C may call the program while it runs.
     pub calls_back: bool,
+    pub library: CLibrary,
     /// The types with a `drop`.
     pub dropped: HashMap<int, bool>,
     pub kit: Kit,
@@ -171,6 +173,7 @@ impl Program {
             calls_host(l.section, SIGNAL_ON) || calls_host(l.section, SPAWN_SHARED),
             outside.machine,
             outside.calls_back,
+            outside.library,
             facts.dropped,
             kit,
         );
@@ -179,6 +182,13 @@ impl Program {
         p.makes = makes;
         p.waits = waits;
         return p;
+    }
+
+    /// What one of its functions says of C, which is nothing yet.
+    pub fn outside() -> Outside {
+        let out = Outside::new(self.machine, self.calls_back, false);
+        out.library = self.library;
+        return out;
     }
 }
 
@@ -265,7 +275,7 @@ impl Whole {
             Around::of(p.kit),
             -1,
             HashMap::new(),
-            Outside::new(p.machine, p.calls_back, false),
+            p.outside(),
             [],
             [],
             [],
@@ -279,7 +289,7 @@ impl Whole {
     pub fn begin(int index) {
         self.index = index;
         self.numbers = HashMap::new();
-        self.outside = Outside::new(self.program.machine, self.program.calls_back, false);
+        self.outside = self.program.outside();
         self.lanes_of = Vec::new();
         self.sites = Vec::new();
         self.graphs = Vec::new();

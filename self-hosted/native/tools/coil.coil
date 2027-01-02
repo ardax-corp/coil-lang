@@ -25,7 +25,8 @@
 // is the folder `prelude` beside this program, and a folder `runtime` there, if it is one, is
 // for `--runtime`. `--link` names an object or a library for `cc`. With `--target TRIPLE`
 // `package` makes a program for another machine, which the C compiler that CC names links, or
-// else the usual one for that machine, and `--strip-symbols none` puts debug information in it.
+// else the usual one for that machine. LLVM's linker links one of WebAssembly that calls C
+// (`native::weblink`), and `--strip-symbols none` puts debug information in it.
 // `test --target wasm32-wasip1 --host "COMMAND"` runs the tests as modules of WebAssembly with
 // that command, which gets the name of the module.
 // `--runtime DIR` keeps the runtime's code in a folder, which is for this program and this
@@ -58,6 +59,8 @@ use native::work::run_case;
 use native::system::own_path;
 use native::system::page_size;
 use native::system::processors;
+use native::webc::CLibrary;
+use native::weblink::web_program;
 use process::{ProcessError, exec};
 use text::{Searchable, Text};
 
@@ -177,20 +180,17 @@ fn run(Vec<string> argv) -> Result<unit, string> {
             1
         });
     }
-    let code = runtimes.object(l, make.faster)?;
     if machine.is_wasm() {
-        // It is whole as it is.
-        if what.linked.len() > 0 {
-            raise "a module of WebAssembly with C libraries is not possible yet";
-        }
         if !what.out.ends_with(".wasm") {
             what.out = what.out + ".wasm";
         }
+        let code = web_program(runtimes, l, make.faster, what.linked, what.out)?;
         return match write_bytes(what.out, code) {
             Result::Ok(_) => Result::Ok(()),
             Result::Err(_) => Result::Err("cannot write " + what.out),
         };
     }
+    let code = runtimes.object_with(l, make.faster, CLibrary::named(what.linked))?;
     if machine.is_windows() && !what.out.ends_with(".exe") {
         what.out = what.out + ".exe";
     }

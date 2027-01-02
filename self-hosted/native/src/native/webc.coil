@@ -1,0 +1,589 @@
+// The C that a module of WebAssembly is linked with, and how its functions are called: what
+// clang does for wasm32.
+//
+// An integer of 32 bits or fewer, a `bool` and a pointer are an `i32`, and the rest as it is. A
+// struct of one number is that number. Any other is the address of a copy of it, and as a
+// result C writes it where the first argument says. What goes to a `...` is in a block of
+// memory, each at its own size, whose address is the last argument.
+//
+// The C is linked without the program first, to learn the type of each function: where the
+// program says `int` C often has 32 bits, and a call has to fit what is there.
+use armature::ir::{Binary, Conversion, Node, Width};
+use collections::map::HashMap;
+use link::link::Linked;
+use mir::inst::{CField, CStruct, Op};
+use native::code::Code;
+use native::conventions::CValue;
+use native::conventions::number_size;
+use string::from_bytes;
+
+/// What the names of C's functions begin with in the module: the runtime has some of its own with
+/// the same names.
+const C_NAME: string = "c:";
+
+/// What a function takes and gives.
+class CShape {
+    pub params: Vec<Width>,
+    pub result: Width,
+}
+
+/// The libraries a program is linked with, and the functions of theirs that it calls.
+class CLibrary {
+    pub names: Vec<string>,
+    pub functions: HashMap<string, CShape>,
+}
+
+impl CLibrary {
+    /// Of a program that calls nothing.
+    pub static fn none() -> CLibrary {
+        return CLibrary::named(Vec::new());
+    }
+
+    /// The libraries `names`, whose functions need no types.
+    pub static fn named(Vec<string> names) -> CLibrary {
+        return new CLibrary(names, HashMap::new());
+    }
+
+    pub fn is_empty() -> bool {
+        return self.functions.len() == 0;
+    }
+
+    /// The libraries `names`, linked as `module`, which exports the `functions`.
+    pub static fn read(
+        Vec<string> names,
+        Vec<string> functions,
+        Vec<byte> module,
+    ) -> Result<CLibrary, string> {
+        let all = exported(module)?;
+        let out: HashMap<string, CShape> = HashMap::new();
+        for name in functions {
+            if let Option::Some(shape) = all.get(name) {
+                out.insert(name, shape);
+            } else {
+                raise "the C function `" + name + "` is in no library";
+            }
+        }
+        return Result::Ok(new CLibrary(names, out));
+    }
+}
+
+/// What the runtime of a program with C leaves to C's library, so that both have one heap
+/// and one end: each function with what it takes.
+static let LEFT_TO_C: Vec<(string, int)> = [
+    ("malloc", 1),
+    ("realloc", 2),
+    ("free", 1),
+    ("exit", 1),
+];
+
+/// What sets C up.
+const CONSTRUCTORS: string = "__wasm_call_ctors";
+
+/// The names of the C functions the program `l` calls, and those of them that it frees with what
+/// another one gave.
+fn called_c(Linked l) -> Vec<string> {
+    let named: HashMap<string, bool> = HashMap::new();
+    for b in l.section.bodies {
+        for block in b.func.blocks {
+            for x in block.insts {
+                if let Op::ExternCall { sig, args: _ } = x.op {
+                    named.insert(sig.symbol, true);
+                }
+            }
+        }
+    }
+    let out: Vec<string> = [];
+    let taken: HashMap<string, bool> = HashMap::new();
+    for x in l.externs.all {
+        // One that is only known by a pointer has no name.
+        if x.pointer != "" || !named.contains(x.symbol) {
+            continue;
+        }
+        let all: Vec<string> = [x.symbol];
+        if x.free >= 0 {
+            all.push(l.externs.all[x.free].symbol);
+        }
+        for name in all {
+            if !taken.contains(name) {
+                taken.insert(name, true);
+                out.push(name);
+            }
+        }
+    }
+    return out;
+}
+
+/// What the C of a program that calls `called` is linked for.
+fn wanted_of_c(Vec<string> called) -> Vec<string> {
+    let out: Vec<string> = [CONSTRUCTORS];
+    for (name, _) in LEFT_TO_C {
+        out.push(name);
+    }
+    for name in called {
+        let there = false;
+        for known in out {
+            there = there || known == name;
+        }
+        if !there {
+            out.push(name);
+        }
+    }
+    return out;
+}
+
+/// The bytes of a part of a module, and how far they are read.
+shared class Reader {
+    bytes: Vec<byte>,
+    pub at: int,
+}
+
+impl Reader {
+    pub fn done() -> bool {
+        return self.at >= self.bytes.len();
+    }
+
+    pub fn next() -> Result<int, string> {
+        if self.done() {
+            raise "a module of WebAssembly that ends too early";
+        }
+        self.at += 1;
+        return Result::Ok(self.bytes[self.at - 1] as int);
+    }
+
+    pub fn number() -> Result<int, string> {
+        let b = self.next()?;
+        let out = b & 127;
+        let shift = 7;
+        while b >= 128 {
+            if shift > 28 {
+                raise "a module of WebAssembly with a number that is too long";
+            }
+            b = self.next()?;
+            out |= (b & 127) << shift;
+            shift += 7;
+        }
+        return Result::Ok(out);
+    }
+
+    pub fn take(int n) -> Result<Vec<byte>, string> {
+        if n > self.bytes.len() - self.at {
+            raise "a module of WebAssembly that ends too early";
+        }
+        let out: Vec<byte> = [];
+        for i in self.at..self.at + n {
+            out.push(self.bytes[i]);
+        }
+        self.at += n;
+        return Result::Ok(out);
+    }
+
+    pub fn name() -> Result<string, string> {
+        let bytes = self.take(self.number()?)?;
+        if let Result::Ok(name) = from_bytes(bytes) {
+            return Result::Ok(name);
+        }
+        raise "a module of WebAssembly with a name that is no text";
+    }
+
+    pub fn limits() -> Result<unit, string> {
+        let flags = self.next()?;
+        let _ = self.number()?;
+        if flags & 1 != 0 {
+            let _ = self.number()?;
+        }
+        return Result::Ok(());
+    }
+
+    pub fn widths() -> Result<Vec<Width>, string> {
+        let out: Vec<Width> = [];
+        for _ in 0..self.number()? {
+            out.push(
+                match self.next()? {
+                    0x7f => Width::I32,
+                    0x7e => Width::I64,
+                    0x7d => Width::F32,
+                    0x7c => Width::F64,
+                    // No number.
+                    default => Width::Void,
+                },
+            );
+        }
+        return Result::Ok(out);
+    }
+}
+
+/// The functions that `module` exports, by their names.
+fn exported(Vec<byte> module) -> Result<HashMap<string, CShape>, string> {
+    let out: HashMap<string, CShape> = HashMap::new();
+    let all = new Reader(module, 0);
+    for c in [0, 0x61, 0x73, 0x6d] {
+        if all.next()? != c {
+            raise "no module of WebAssembly";
+        }
+    }
+    let _ = all.take(4)?;
+    let shapes: Vec<CShape> = [];
+    // The type of each function.
+    let types: Vec<int> = [];
+    while !all.done() {
+        let id = all.next()?;
+        let size = all.number()?;
+        let r = new Reader(all.take(size)?, 0);
+        if id == 1 {
+            for _ in 0..r.number()? {
+                if r.next()? != 0x60 {
+                    raise "a module of WebAssembly with a type that is no function's";
+                }
+                let params = r.widths()?;
+                let gives = r.widths()?;
+                shapes
+                    .push(
+                        new CShape(
+                            params,
+                            if gives.len() == 1 {
+                                gives[0]
+                            } else {
+                                Width::Void
+                            },
+                        ),
+                    );
+            }
+        } else if id == 2 {
+            for _ in 0..r.number()? {
+                let _ = r.name()?;
+                let _ = r.name()?;
+                let kind = r.next()?;
+                if kind == 0 {
+                    types.push(r.number()?);
+                } else if kind == 1 {
+                    let _ = r.next()?;
+                    r.limits()?;
+                } else if kind == 2 {
+                    r.limits()?;
+                } else {
+                    let _ = r.take(2)?;
+                }
+            }
+        } else if id == 3 {
+            for _ in 0..r.number()? {
+                types.push(r.number()?);
+            }
+        } else if id == 7 {
+            for _ in 0..r.number()? {
+                let name = r.name()?;
+                let kind = r.next()?;
+                let index = r.number()?;
+                if kind == 0 && index < types.len() && types[index] < shapes.len() {
+                    out.insert(name, shapes[types[index]]);
+                }
+            }
+        }
+    }
+    return Result::Ok(out);
+}
+
+/// What a call gives a C function: a word, of which C has so many bytes, a float, or the
+/// address of the bytes of a struct.
+enum Passed {
+    Word(int, int),
+    Float(int),
+    Single(int),
+    Bytes(int, CStruct),
+}
+
+/// A call as code: the node, what it gives, and a slot that C has the address of, -1 for none.
+class WebCall {
+    pub node: Node,
+    pub gives: Width,
+    pub lent: int,
+}
+
+/// The call of the function `symbol`, or with "" of that at the address `to`. Those of
+/// `args` from `named` on are for its `...`, which it has unless that is -1. C writes a struct
+/// it gives to `buffer`.
+fn web_call(
+    Code c,
+    CLibrary library,
+    string symbol,
+    int to,
+    Vec<Passed> args,
+    int named,
+    Option<CValue> ret,
+    int buffer,
+) -> Result<WebCall, string> {
+    let passed: Vec<int> = [];
+    let widths: Vec<Width> = [];
+    let lent = -1;
+    let gives = match ret {
+        Option::None => Width::Void,
+        Option::Some(CValue::Word(size)) => width_for(size),
+        Option::Some(CValue::Float(size)) => if size == 4 {
+            Width::F32
+        } else {
+            Width::F64
+        },
+        Option::Some(CValue::Struct(s)) => if s.fields.len() == 1 {
+            width_in(s.fields[0])
+        } else {
+            passed.push(buffer);
+            widths.push(Width::I32);
+            lent = buffer;
+            Width::Void
+        },
+    };
+    let rest: Vec<Passed> = [];
+    for i in 0..args.len() {
+        if named >= 0 && i >= named {
+            rest.push(args[i]);
+            continue;
+        }
+        let (v, w, slot) = alone(c, args[i]);
+        passed.push(v);
+        widths.push(w);
+        if slot >= 0 {
+            lent = slot;
+        }
+    }
+    if named >= 0 {
+        let block = block_for(c, rest);
+        passed.push(block);
+        widths.push(Width::I32);
+        lent = block;
+    }
+    let real = library.functions.get(symbol);
+    if let Option::Some(shape) = real {
+        if shape.params.len() != widths.len() {
+            raise "`" + symbol + "` takes " + shape.params.len().show() +
+                  " numbers in WebAssembly, and its declaration says " + widths.len().show();
+        }
+        for i in 0..widths.len() {
+            if is_float(widths[i]) != is_float(shape.params[i]) ||
+               is_float(widths[i]) && widths[i] != shape.params[i] {
+                raise "parameter " + (i + 1).show() + " of `" + symbol +
+                      "` has another type in C than in its declaration";
+            }
+        }
+        if gives != Width::Void &&
+           (shape.result == Width::Void ||
+            is_float(gives) != is_float(shape.result) ||
+            is_float(gives) && gives != shape.result) {
+            raise "the result of `" + symbol + "` has another type in C than in its declaration";
+        }
+        widths = shape.params;
+        gives = shape.result;
+    }
+    for i in 0..widths.len() {
+        if widths[i] == Width::I32 {
+            passed[i] = c.push(Node::Convert(Conversion::Truncate, passed[i]));
+        }
+    }
+    return Result::Ok(
+        new WebCall(
+            if real.is_some() {
+                Node::Direct(C_NAME + symbol, passed, gives)
+            } else {
+                Node::Call(to, passed, gives)
+            },
+            gives,
+            lent,
+        ),
+    );
+}
+
+/// The number that C gave as `gives`, `r`, as a word, or as the float it is. The number that is
+/// all of a struct goes to `buffer`.
+fn web_result(Code c, Option<CValue> ret, Width gives, int r, int buffer) -> int {
+    return match ret {
+        Option::None => 0,
+        Option::Some(CValue::Word(size)) => if gives == Width::I32 {
+            // An `int` of the program for one of C's.
+            c.push(
+                Node::Convert(
+                    if size == 8 {
+                        Conversion::SignExtend
+                    } else {
+                        Conversion::ZeroExtend
+                    },
+                    r,
+                ),
+            )
+        } else {
+            r
+        },
+        Option::Some(CValue::Float(_)) => r,
+        Option::Some(CValue::Struct(s)) => {
+            if s.fields.len() == 1 {
+                let f = s.fields[0];
+                if is_float(gives) {
+                    let _ = c.push(Node::StoreAt(buffer, f.offset, r));
+                } else {
+                    let w = if gives == Width::I32 {
+                        c.push(Node::Convert(Conversion::ZeroExtend, r))
+                    } else {
+                        r
+                    };
+                    put_number(c, buffer, f.offset, bytes_in(f), w);
+                }
+            }
+            0
+        },
+    };
+}
+
+/// An argument by itself: the value, its type and the slot it is the address of, or -1.
+/// A value of 32 bits is a word still.
+fn alone(Code c, Passed p) -> (int, Width, int) {
+    return match p {
+        Passed::Word(v, size) => (v, width_for(size), -1),
+        Passed::Float(v) => (v, Width::F64, -1),
+        Passed::Single(v) => (v, Width::F32, -1),
+        Passed::Bytes(at, s) => if s.fields.len() == 1 {
+            let f = s.fields[0];
+            (number_at(c, at, f), width_in(f), -1)
+        } else {
+            (at, Width::I32, at)
+        },
+    };
+}
+
+/// The block with what goes to a `...`.
+fn block_for(Code c, Vec<Passed> args) -> int {
+    let size = 0;
+    let places: Vec<int> = [];
+    for p in args {
+        let n = match p {
+            Passed::Word(_, n) => at_least_four(n),
+            Passed::Float(_) => 8,
+            Passed::Single(_) => 4,
+            Passed::Bytes(_, s) => if s.fields.len() == 1 {
+                at_least_four(bytes_in(s.fields[0]))
+            } else {
+                4
+            },
+        };
+        size = (size + n - 1) / n * n;
+        places.push(size);
+        size += n;
+    }
+    let block = c.push(Node::StackSlot((size + 15) / 16 * 16 + 16));
+    for i in 0..args.len() {
+        let (v, w, _) = alone(c, args[i]);
+        if is_float(w) {
+            let _ = c.push(Node::StoreAt(block, places[i], v));
+        } else {
+            put_number(
+                c,
+                block,
+                places[i],
+                if w == Width::I64 {
+                    8
+                } else {
+                    4
+                },
+                v,
+            );
+        }
+    }
+    return block;
+}
+
+fn at_least_four(int n) -> int {
+    return if n < 4 {
+        4
+    } else {
+        n
+    };
+}
+
+/// The number that is field `f` of the struct at `at`, as a word with its sign.
+fn number_at(Code c, int at, CField f) -> int {
+    let w = width_in(f);
+    if is_float(w) {
+        return c.push(Node::LoadAt(w, at, f.offset));
+    }
+    let size = bytes_in(f);
+    if size == 8 {
+        return c.load(at, f.offset);
+    }
+    if size == 4 {
+        return c.load32(at, f.offset);
+    }
+    let v = if size == 1 {
+        c.load8(at, f.offset)
+    } else {
+        c.load16(at, f.offset)
+    };
+    return if is_signed(f) {
+        let shift = 64 - 8 * size;
+        c.with(Binary::ShrS, c.with(Binary::Shl, v, shift), shift)
+    } else {
+        v
+    };
+}
+
+fn put_number(Code c, int at, int off, int size, int v) {
+    if size == 8 {
+        c.store(at, off, v);
+    } else if size == 4 {
+        c.store32(at, off, v);
+    } else if size == 2 {
+        c.store16(at, off, v);
+    } else {
+        c.store8(at, off, v);
+    }
+}
+
+// The tags of C's types (`common::ffi::tag`).
+const INT: int = 0;
+
+const FLOAT: int = 1;
+
+const INT8: int = 5;
+
+const UINT8: int = 8;
+
+const UINT64: int = 11;
+
+const FLOAT32: int = 17;
+
+/// The bytes of a number or a pointer with this tag in WebAssembly.
+fn bytes_of_tag(int tag) -> int {
+    return if tag == INT || tag == FLOAT || tag == UINT64 {
+        8
+    } else if number_size(tag) < 8 {
+        number_size(tag)
+    } else {
+        4
+    };
+}
+
+fn bytes_in(CField f) -> int {
+    return bytes_of_tag(f.tag & 31);
+}
+
+fn is_signed(CField f) -> bool {
+    return f.tag & 31 >= INT8 && f.tag & 31 < UINT8;
+}
+
+fn width_for(int size) -> Width {
+    return if size == 8 {
+        Width::I64
+    } else {
+        Width::I32
+    };
+}
+
+fn width_in(CField f) -> Width {
+    let tag = f.tag & 31;
+    return if tag == FLOAT {
+        Width::F64
+    } else if tag == FLOAT32 {
+        Width::F32
+    } else {
+        width_for(bytes_in(f))
+    };
+}
+
+fn is_float(Width w) -> bool {
+    return w == Width::F32 || w == Width::F64;
+}

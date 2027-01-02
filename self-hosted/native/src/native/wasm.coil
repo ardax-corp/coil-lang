@@ -7,6 +7,7 @@
 use armature::data::Pointer;
 use armature::graph::Graph;
 use armature::ir::Binary;
+use armature::ir::Conversion;
 use armature::ir::Error;
 use armature::ir::Node;
 use armature::ir::Width;
@@ -21,6 +22,10 @@ use native::layout::CTX_BAIL;
 use native::layout::CTX_STACK_LIMIT;
 use native::pow::POW_TABLES;
 use native::wasi::host;
+use native::webc::CLibrary;
+use native::webc::CONSTRUCTORS;
+use native::webc::LEFT_TO_C;
+use native::webc::C_NAME;
 use string::slice_bytes;
 use text::Searchable;
 
@@ -48,6 +53,15 @@ const HEAP: string = "coil_wasm_heap";
 
 const ENVIRON: string = "environ";
 
+/// What the names of the functions begin with that stand for those C's library does instead of
+/// the runtime, and how large a block is at most.
+const LEFT: string = "coil_c_";
+
+const MOST_BLOCK: int = 0xffff0000;
+
+/// Says where the memory for the runtime is, and sets up C's library where there is one.
+const CONSTRUCTED: string = "coil_wasm_constructed";
+
 const POWERS: string = "coil_wasm_powers";
 
 /// Where in the context the fields are that `coil_wasm_park_at` names by these numbers
@@ -71,13 +85,12 @@ shared class Web {
 
 impl Web {
     pub static fn new(string name) -> Web {
-        let m = Wasm::with_target(Option::None, name);
-        // All come from `malloc`, from data or from the stack.
-        m.trust_pointers();
-        m.count_calls();
-        m.tail_calls();
-        m.export_only([MODULE_START]);
-        return new Web(new Session(m), HashMap::new(), [MODULE_START], Vec::new());
+        return new Web(new Session(opened(name)), HashMap::new(), [MODULE_START], Vec::new());
+    }
+
+    /// Makes an object of it, before anything is in it.
+    pub fn link_c() {
+        self.to.writer = opened("wasm32-object");
     }
 
     /// The host may call `name` too.
@@ -163,6 +176,16 @@ impl Web {
     }
 }
 
+fn opened(string name) -> Wasm {
+    let m = Wasm::with_target(Option::None, name);
+    // All come from `malloc`, from data or from the stack.
+    m.trust_pointers();
+    m.count_calls();
+    m.tail_calls();
+    m.export_only([MODULE_START]);
+    return m;
+}
+
 /// The bytes of the module, once all that is in it is there.
 fn ended(Session<Wasm> m) -> Result<Vec<byte>, Error> {
     let _ = m.writer.zeroed(STATE, STATE_BYTES, 16)?;
@@ -188,8 +211,27 @@ fn in_place(Code c, string name, Option<int> first) -> Option<int> {
 
 /// A function that the program or the runtime calls and neither has: what is machine code
 /// elsewhere, and the two of C's that work on floats. Nothing for one that `wasi.coil` has.
-fn own_graph(string name) -> Result<Option<Graph>, string> {
+fn own_graph(string name, CLibrary library) -> Result<Option<Graph>, string> {
     let w = Width::I64;
+    if name.starts_with(LEFT) {
+        return Result::Ok(
+            Option::Some(left_graph(slice_bytes(name, LEFT.len(), name.len()).unwrap_or(""))?),
+        );
+    }
+    if name == CONSTRUCTED {
+        let c = Code::new(Vec::new());
+        if library.is_empty() {
+            let state = c.push(Node::Address(STATE));
+            c.store(state, STATE_BREAK, c.push(Node::Address(HEAP)));
+            let pages = c.call("coil_wasm_pages", Vec::new());
+            c.store(state, STATE_END, c.with(Binary::Shl, pages, 16));
+        } else {
+            // C's library has the rest of the memory, and the runtime asks for more.
+            let _ = c.push(Node::Direct(C_NAME + CONSTRUCTORS, Vec::new(), Width::Void));
+        }
+        c.ret(c.int(0));
+        return Result::Ok(Option::Some(c.finish(w)?));
+    }
     if name == "fmod" || name == "pow" {
         let c = Code::new([Width::F64, Width::F64]);
         c.ret(c.float(c.call(SHIM + name, [c.bits(0), c.bits(1)])));
@@ -225,6 +267,57 @@ fn own_data(string name) -> Option<Vec<byte>> {
         }
     }
     return Option::Some(out);
+}
+
+/// The functions of the runtime that a program with C leaves to C's library, and what stands
+/// for each.
+fn left_to_c(CLibrary library) -> Vec<(string, string)> {
+    let out: Vec<(string, string)> = [];
+    if !library.is_empty() {
+        for (name, _) in LEFT_TO_C {
+            out.push((name, LEFT + name));
+            out.push((SHIM + name, LEFT + name));
+        }
+    }
+    return out;
+}
+
+/// Calls the function `name` of C's library on words. No block is as large as the memory can be.
+fn left_graph(string name) -> Result<Graph, string> {
+    let takes = 1;
+    for (known, count) in LEFT_TO_C {
+        if known == name {
+            takes = count;
+        }
+    }
+    let c = Code::new(times(takes));
+    let passed: Vec<int> = [];
+    for k in 0..takes {
+        passed.push(c.push(Node::Convert(Conversion::Truncate, k)));
+    }
+    let gives = name == "malloc" || name == "realloc";
+    if !gives {
+        let _ = c.push(Node::Direct(C_NAME + name, passed, Width::Void));
+        c.ret(c.int(0));
+        return c.finish(Width::I64);
+    }
+    let fits = c.label();
+    let none = c.label();
+    c.branch(c.op(Binary::LtU, takes - 1, c.int(MOST_BLOCK)), fits, none);
+    c.at(none);
+    c.ret(c.int(0));
+    c.at(fits);
+    let p = c.push(Node::Direct(C_NAME + name, passed, Width::I32));
+    c.ret(c.push(Node::Convert(Conversion::ZeroExtend, p)));
+    return c.finish(Width::I64);
+}
+
+fn times(int n) -> Vec<Width> {
+    let out: Vec<Width> = [];
+    for _ in 0..n {
+        out.push(Width::I64);
+    }
+    return out;
 }
 
 /// The names `rt.coil` has for functions of C: each with the function that it is.
@@ -264,9 +357,7 @@ fn module_start(
     fn(Code, int, int) -> int ends,
 ) -> Result<Graph, string> {
     let c = Code::new(Vec::new());
-    let state = c.push(Node::Address(STATE));
-    c.store(state, STATE_BREAK, c.push(Node::Address(HEAP)));
-    c.store(state, STATE_END, c.with(Binary::Shl, c.call("coil_wasm_pages", Vec::new()), 16));
+    let _ = c.call(CONSTRUCTED, Vec::new());
     let ctx = c.push(Node::Address("coil_rt_ctx"));
     let ready = c.call(SHIM + "start", [ctx]);
     let go = c.label();

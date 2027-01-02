@@ -85,9 +85,7 @@ fn with_folders(Vec<string> argv, string own) -> Vec<string> {
         kept = kept || a == "--runtime";
         out.push(a);
     }
-    let parts = own.split("/");
-    parts.pop();
-    let home = parts.join("/");
+    let home = folder_of(own);
     if !is_dir(home + "/prelude").unwrap_or(false) {
         return argv;
     }
@@ -120,6 +118,13 @@ fn with_jobs(Vec<string> argv, int cores) -> Vec<string> {
             .show(),
     );
     return argv;
+}
+
+/// The folder a file is in.
+fn folder_of(string path) -> string {
+    let parts = path.split("/");
+    parts.pop();
+    return parts.join("/");
 }
 
 /// What was asked for.

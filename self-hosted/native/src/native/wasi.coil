@@ -15,6 +15,7 @@ use armature::wasm_ops::get;
 use armature::wasm_ops::index32;
 use armature::wasm_target::host_import;
 use armature::wasm_target::preview1;
+use native::webc::C_NAME;
 use text::{Searchable, Text};
 
 /// What the names of the functions of WASI begin with in `rt.coil`, and in Armature.
@@ -165,6 +166,10 @@ fn resolve(string _, string name, Prototype given) -> Result<Option<Helper>, Err
 }
 
 fn bind(string _, string name, Prototype given) -> Result<(string, string), Error> {
+    if name.starts_with(C_NAME) {
+        // For the linker to find.
+        return Result::Ok(("env", name.slice(C_NAME.len(), name.len()).unwrap_or("")));
+    }
     return host_import(true, false, name, given.params, given.result);
 }
 
