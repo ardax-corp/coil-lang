@@ -309,7 +309,7 @@ impl Twins {
         }
         for h in held {
             if h.owned && !read_words(f, h.sum, h.words, true) {
-                panic("a value of several cases was left in " + f.name);
+                panic ("a value of several cases was left in " + f.name);
             }
         }
         return found;
@@ -901,7 +901,9 @@ impl Look {
                     return false;
                 }
                 for y in twins.of.get(target).unwrap_or(nothing()).takes {
-                    if y.writes.len() > 0 && y.at < args.len() && args[y.at] == x &&
+                    if y.writes.len() > 0 &&
+                       y.at < args.len() &&
+                       args[y.at] == x &&
                        (s.block[i.dest] != s.block[x] || !is_made(s, x)) {
                         return false;
                     }
@@ -1398,7 +1400,10 @@ impl Look {
                         owned,
                     } => {
                         let t = self.f.ty(value);
-                        if object != x || value == x || !scalar || owned.is_some() ||
+                        if object != x ||
+                           value == x ||
+                           !scalar ||
+                           owned.is_some() ||
                            t != Ty::I64 && t != Ty::F64 && t != Ty::Bool {
                             return Option::None;
                         }
@@ -1499,8 +1504,7 @@ impl Look {
 /// Whether `op` gives another name to the object it reads.
 fn is_name(Op op) -> bool {
     return match op {
-        Op::Cast { kind, to, src: _ } => kind == CastKind::Word &&
-                                         to != Ty::F64 && to != Ty::Bool,
+        Op::Cast { kind, to, src: _ } => kind == CastKind::Word && to != Ty::F64 && to != Ty::Bool,
         Op::GcBarrier { object: _ } => true,
         default => false,
     };
@@ -1844,17 +1848,18 @@ fn case_returned(
         words[gives.plain] = m.plain;
     }
     for k in gives.width..gives.types.len() {
-        words.push(
-            if k == gives.plain && m.plain >= 0 {
-                as_type(g, insts, m.plain, gives.types[k])
-            } else if k == gives.case {
-                number_of(g, insts, m.case)
-            } else if k == gives.plain {
-                zero_of(g, insts, gives.types[k])
-            } else {
-                hi.unwrap_or(0)
-            },
-        );
+        words
+            .push(
+                if k == gives.plain && m.plain >= 0 {
+                    as_type(g, insts, m.plain, gives.types[k])
+                } else if k == gives.case {
+                    number_of(g, insts, m.case)
+                } else if k == gives.plain {
+                    zero_of(g, insts, gives.types[k])
+                } else {
+                    hi.unwrap_or(0)
+                },
+            );
     }
     return words;
 }
@@ -2076,18 +2081,19 @@ fn call_twin(
             }
             let w = f.value(x.types[k]);
             outs.push(w);
-            stores.push(
-                new Inst(
-                    f.value(x.types[k]),
-                    Op::HeapFieldStore {
-                        object: look.first(old[x.at]),
-                        value: w,
-                        index: s,
-                        scalar: true,
-                        owned: Option::None,
-                    },
-                ),
-            );
+            stores
+                .push(
+                    new Inst(
+                        f.value(x.types[k]),
+                        Op::HeapFieldStore {
+                            object: look.first(old[x.at]),
+                            value: w,
+                            index: s,
+                            scalar: true,
+                            owned: Option::None,
+                        },
+                    ),
+                );
         }
     }
     if t.gives.is_none() {
@@ -2110,9 +2116,9 @@ fn call_twin(
         }
         return insts;
     }
-    let gives = t.gives.unwrap_or(
-        new Gives(AllocKind::Array, 0, [], [], Kind::Object, 0, 0, -1, -1),
-    );
+    let gives = t
+        .gives
+        .unwrap_or(new Gives(AllocKind::Array, 0, [], [], Kind::Object, 0, 0, -1, -1));
     let words: Vec<int> = [];
     for ty in gives.types {
         words.push(f.value(ty));

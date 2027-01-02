@@ -9,7 +9,8 @@ use mir::inst::Op;
 use mir::inst::PhiArg;
 use mir::inst::Term;
 use native::frame::Frame;
-use native::names::{ALL_BYTES, VIEW_LOAD};
+use native::names::ALL_BYTES;
+use native::names::VIEW_LOAD;
 
 /// A bound this far out says nothing. The sum of two within it is a 64-bit integer.
 const FAR = 2305843009213693952;
@@ -514,7 +515,11 @@ fn result(BinOp op, Bounds a, Bounds b) -> Bounds {
             return joined(a, b);
         },
         BinOp::Shl => {
-            if a.low >= 0 && a.roof() && b.low == b.high && b.low >= 0 && b.low < 61 &&
+            if a.low >= 0 &&
+               a.roof() &&
+               b.low == b.high &&
+               b.low >= 0 &&
+               b.low < 61 &&
                a.high <= FAR >> b.low {
                 return within(a.low << b.low, a.high << b.low);
             }

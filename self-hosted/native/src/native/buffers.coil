@@ -2,10 +2,7 @@
 // types say what the object is, so there is nothing that the runtime could find out. Each
 // element is as `host_cells` in `rt.coil` has it. What writes or reads one at the same time is
 // another thread, which sees the old value or the new one.
-use armature::ir::Binary;
-use armature::ir::Conversion;
-use armature::ir::Node;
-use armature::ir::Width;
+use armature::ir::{Binary, Conversion, Node, Width};
 use mir::host::host_id;
 use native::code::Code;
 

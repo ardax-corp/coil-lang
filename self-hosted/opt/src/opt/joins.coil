@@ -220,7 +220,10 @@ fn web_of(Seen s, int start, fn(Inst, int) -> bool goes) -> Option<Web> {
                     index,
                     scalar,
                     owned,
-                } => object == v && holds(w.roots, v) && index < n && !in_it.contains(value) &&
+                } => object == v &&
+                     holds(w.roots, v) &&
+                     index < n &&
+                     !in_it.contains(value) &&
                      scalar &&
                      owned.is_none(),
                 Op::Call {
@@ -313,7 +316,9 @@ fn made_words(Seen s, int r, int n, HashMap<int, bool> names) -> Option<Vec<int>
             }
         }
         for k in 0..elems.len() {
-            if s.f.ty(elems[k]) == Ty::I64 && (kinds >> 2 * k) & 3 != 1 && !s.known.contains(elems[k]) {
+            if s.f.ty(elems[k]) == Ty::I64 &&
+               (kinds >> 2 * k) & 3 != 1 &&
+               !s.known.contains(elems[k]) {
                 return Option::None;
             }
             out[k] = elems[k];
@@ -490,7 +495,9 @@ fn take_apart(Func f, Web w) {
                 now.insert(
                     i.dest,
                     if of >= 0 {
-                        now.get(roots.get(of).unwrap_or(-1)).unwrap_or(w.words.get(of).unwrap_or(Vec::new()))
+                        now
+                            .get(roots.get(of).unwrap_or(-1))
+                            .unwrap_or(w.words.get(of).unwrap_or(Vec::new()))
                     } else {
                         elems_of(i.op, n)
                     },

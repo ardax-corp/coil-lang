@@ -113,7 +113,8 @@ fn exits_of(Func f, int v, int own, Vec<int> kept) -> Vec<Exit> {
                 out.push(new Exit(b, k));
                 continue;
             }
-            let fine = is_quiet(i.op, kept) || match i.op {
+            let fine = is_quiet(i.op, kept) ||
+                       match i.op {
                 Op::ProductLoad { object: _, slot: _ } => true,
                 Op::MatchPayload { scrutinee: _, index: _ } => true,
                 Op::HeapFieldStore {

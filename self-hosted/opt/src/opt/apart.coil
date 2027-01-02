@@ -660,9 +660,7 @@ impl Object {
                 let fine = match i.op {
                     Op::Cast { kind, to, src: _ } => {
                         self.names.push(i.dest);
-                        kind == CastKind::Word &&
-                        to != Ty::F64 &&
-                        to != Ty::Bool
+                        kind == CastKind::Word && to != Ty::F64 && to != Ty::Bool
                     },
                     Op::GcBarrier { object: _ } => {
                         self.names.push(i.dest);

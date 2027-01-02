@@ -83,7 +83,15 @@ fn nested(Inner a, int n) -> string {
             o.other.name += "x";
         }
     }
-    return format("%i%s %i%s %i%s", o.inner.at, o.inner.name, o.other.at, o.other.name, a.at, a.name);
+    return format(
+        "%i%s %i%s %i%s",
+        o.inner.at,
+        o.inner.name,
+        o.other.at,
+        o.other.name,
+        a.at,
+        a.name,
+    );
 }
 
 test("objects in an object") {

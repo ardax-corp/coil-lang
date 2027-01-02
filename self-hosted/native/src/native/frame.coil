@@ -31,7 +31,8 @@ use native::counters::count_one;
 use native::homes::Due;
 use native::homes::Homes;
 use native::names::LAYOUT_VALUES;
-use native::names::{VIEW_LOAD, VIEW_STORE};
+use native::names::VIEW_LOAD;
+use native::names::VIEW_STORE;
 use prelude::num::{wrapping_add, wrapping_mul, wrapping_sub};
 
 /// Where a value is that has no place in memory yet, but gets one.

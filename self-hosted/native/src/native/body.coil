@@ -20,7 +20,10 @@ use mir::inst::Term;
 use mir::inst::defines;
 use mir::inst::Ty;
 use mir::inst::UnaryOp;
-use native::buffers::{BUFFER_GET, BUFFER_SET, cell_read, cell_write};
+use native::buffers::BUFFER_GET;
+use native::buffers::BUFFER_SET;
+use native::buffers::cell_read;
+use native::buffers::cell_write;
 use native::calls::Caller;
 use native::calls::extern_call;
 use native::calls::ffi_op;
@@ -56,7 +59,8 @@ use native::values::entrance;
 use native::values::entrance_graph;
 use native::values::taking;
 use native::vectors::vector_op;
-use native::ranges::{LONGEST, Ranges};
+use native::ranges::LONGEST;
+use native::ranges::Ranges;
 use native::stops::AT_OPERATION;
 use native::stops::HOOK;
 use native::stops::LEAVES;
@@ -72,7 +76,8 @@ use native::constants::table_symbol;
 use native::cold::COLD;
 use native::names::BARE;
 use native::names::INLINE_SLOTS;
-use native::names::{FRAME_ARRAY, FRAME_ARRAY_STORE};
+use native::names::FRAME_ARRAY;
+use native::names::FRAME_ARRAY_STORE;
 use native::names::TABLE;
 use native::names::TABLE_LOAD;
 use native::names::ALL_BYTES;
@@ -2329,17 +2334,7 @@ impl Maker {
         self
             .others
             .push(
-                new Other(
-                    other,
-                    end,
-                    args[0],
-                    at,
-                    from,
-                    len,
-                    value,
-                    self.way(TRAP_HELPER),
-                    layout,
-                ),
+                new Other(other, end, args[0], at, from, len, value, self.way(TRAP_HELPER), layout),
             );
         if let Option::Some(t) = c.trail {
             t.note(other);
@@ -2641,8 +2636,7 @@ impl Maker {
             } else {
                 Width::I64
             };
-            let r = c
-                .push(Node::Indirect(c.load(value, CODE), all, new Prototype(widths, width)));
+            let r = c.push(Node::Indirect(c.load(value, CODE), all, new Prototype(widths, width)));
             if pair.is_some() {
                 c.jump(end, [c.push(Node::Word(r, 0)), c.push(Node::Word(r, 1))]);
             } else {

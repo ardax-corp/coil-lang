@@ -4241,7 +4241,8 @@ impl Lower {
                 // A write to a part of an object looks at the mark that what the function
                 // gives has, and makes a copy while two have it.
                 again = again ||
-                        root(self.body, x[1]) < -1 && has(effect.gives, x[2]) &&
+                        root(self.body, x[1]) < -1 &&
+                        has(effect.gives, x[2]) &&
                         (within || around || !self.is_loaded(x[1]));
                 if effect.replaces || within || around {
                     // The function may put another object there, and has this one

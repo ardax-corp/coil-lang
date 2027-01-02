@@ -100,7 +100,12 @@ impl Seen {
         if x < 0 {
             return -1;
         }
-        if let Op::Bin { op, ty: _, lhs, rhs } = self.made[x].unwrap_or(Op::KeepAlive { value: x }) {
+        if let Op::Bin {
+            op,
+            ty: _,
+            lhs,
+            rhs,
+        } = self.made[x].unwrap_or(Op::KeepAlive { value: x }) {
             if op == BinOp::Xor && self.known.get(rhs) == Option::Some(1) {
                 return self.cast_of(lhs);
             }
@@ -226,7 +231,12 @@ impl Sum {
     /// Whether `cond` is that the case of a pair is the one with the object, or
     /// that it is not.
     fn says_full(Seen s, int cond) -> Option<bool> {
-        if let Op::Cmp { op, ty: _, lhs, rhs } = s.made[cond]? {
+        if let Op::Cmp {
+            op,
+            ty: _,
+            lhs,
+            rhs,
+        } = s.made[cond]? {
             let n = if lhs == self.beside {
                 s.known.get(rhs)?
             } else if rhs == self.beside {
@@ -246,7 +256,12 @@ impl Sum {
 
     /// Whether `cond` is that the case is another one.
     fn says_other(Seen s, int cond) -> bool {
-        if let Op::Cmp { op, ty: _, lhs, rhs } = s.made[cond].unwrap_or(Op::KeepAlive { value: 0 }) {
+        if let Op::Cmp {
+            op,
+            ty: _,
+            lhs,
+            rhs,
+        } = s.made[cond].unwrap_or(Op::KeepAlive { value: 0 }) {
             let n = if lhs == self.beside {
                 s.known.get(rhs)
             } else if rhs == self.beside {
@@ -301,10 +316,15 @@ impl Sum {
                 }
             },
             Op::GcBarrier { object: _ } => Act::Name,
-            Op::Select { ty: _, cond, yes, no } => if self.kind == Kind::Pair && yes == x &&
-                                                      s.is_zero(no) &&
-                                                      self.says_full(s, cond) ==
-                                                      Option::Some(true) {
+            Op::Select {
+                ty: _,
+                cond,
+                yes,
+                no,
+            } => if self.kind == Kind::Pair &&
+                    yes == x &&
+                    s.is_zero(no) &&
+                    self.says_full(s, cond) == Option::Some(true) {
                 Act::Name
             } else {
                 Act::No
@@ -345,25 +365,44 @@ impl Sum {
             } else {
                 Act::No
             },
-            Op::Cmp { op, ty: _, lhs, rhs } => {
-                let n = s.known.get(if lhs == x {
-                    rhs
-                } else {
-                    lhs
-                });
-                if self.kind == Kind::Some && n == Option::Some(0) &&
+            Op::Cmp {
+                op,
+                ty: _,
+                lhs,
+                rhs,
+            } => {
+                let n = s
+                    .known
+                    .get(
+                        if lhs == x {
+                            rhs
+                        } else {
+                            lhs
+                        },
+                    );
+                if self.kind == Kind::Some &&
+                   n == Option::Some(0) &&
                    (op == CmpOp::Eq || op == CmpOp::Ne) {
                     Act::Is(0, op == CmpOp::Eq)
                 } else {
                     Act::No
                 }
             },
-            Op::Bin { op, ty: _, lhs, rhs } => {
-                let one = s.known.get(if lhs == x {
-                    rhs
-                } else {
-                    lhs
-                }) == Option::Some(1);
+            Op::Bin {
+                op,
+                ty: _,
+                lhs,
+                rhs,
+            } => {
+                let one = s
+                    .known
+                    .get(
+                        if lhs == x {
+                            rhs
+                        } else {
+                            lhs
+                        },
+                    ) == Option::Some(1);
                 if self.kind != Kind::Ok || !one {
                     Act::No
                 } else if op == BinOp::BitAnd {
@@ -537,7 +576,10 @@ fn is_counted(Ty t) -> bool {
 
 /// Whether the bits of a `from` may be taken for a `to` by `as_type`.
 fn can_be(Ty from, Ty to) -> bool {
-    return from == to || from == Ty::I64 || to == Ty::I64 || from == Ty::MaybeObj ||
+    return from == to ||
+           from == Ty::I64 ||
+           to == Ty::I64 ||
+           from == Ty::MaybeObj ||
            to == Ty::MaybeObj ||
            is_heap_word(from) && is_heap_word(to);
 }
@@ -548,8 +590,11 @@ fn as_type(Func f, Vec<Inst> out, int v, Ty to) -> int {
     if from == to {
         return v;
     }
-    let direct = from == Ty::I64 || to == Ty::I64 ||
-                 (from == Ty::MaybeObj || to == Ty::MaybeObj || from == Ty::HeapRef ||
+    let direct = from == Ty::I64 ||
+                 to == Ty::I64 ||
+                 (from == Ty::MaybeObj ||
+                  to == Ty::MaybeObj ||
+                  from == Ty::HeapRef ||
                   to == Ty::HeapRef);
     if !direct {
         v = as_type(f, out, v, Ty::I64);
