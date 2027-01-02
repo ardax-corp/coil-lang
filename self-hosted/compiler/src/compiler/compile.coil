@@ -28,6 +28,7 @@ use compiler::hir::Body;
 use compiler::hir::literal;
 use compiler::mono::instances;
 use compiler::load::Module;
+use compiler::load::Length;
 use compiler::load::Modules;
 use compiler::load::imported_first;
 use compiler::load::read;
@@ -45,6 +46,7 @@ use compiler::fold::fold;
 use compiler::outside::for_module;
 use compiler::escape::escape_mistakes;
 use compiler::later::Later;
+use compiler::lengths::computed;
 use compiler::later::lost_to_c;
 use compiler::lower::Tables;
 use compiler::externs::Externs;
@@ -134,6 +136,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         } else {
             macros.target.may
         },
+        HashMap::new(),
     );
     let found = mistakes(program.modules);
     if any_error(found) {
@@ -155,8 +158,32 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
     }
     let options = choose(program.modules, program.may);
     program.next_id = inherit(program.modules, program.next_id);
-    found = mistakes(program.modules);
+    return built(program, options, macros);
+}
+
+/// What the constant `x` of `program` is, if it may be a length.
+fn length_in(Modules program, Length x, Vec<int> options, Macros macros) -> Option<int> {
+    let build = fn (Modules m) use (options, macros) => built(m, options, macros);
+    return computed(program, x, macros.target, build);
+}
+
+/// The same for modules that are read and whole.
+fn built(Modules program, Vec<int> options, Macros macros) -> Program {
+    let grants = macros.target.grants;
+    let found = mistakes(program.modules);
+    // To check is to add to it.
+    let before = program;
     let checked = check(program);
+    // Another one may need such a length for its own.
+    while checked.unmeasured.len() > 0 {
+        for x in checked.unmeasured {
+            before.lengths.insert(x.key(), Option::None);
+            let n = length_in(before, x, options, macros);
+            before.lengths.insert(x.key(), n);
+        }
+        program = before;
+        checked = check(program);
+    }
     let m = 0;
     for list in checked.diagnostics {
         for d in list {
