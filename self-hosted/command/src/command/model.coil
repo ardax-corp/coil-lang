@@ -19,16 +19,18 @@ class Flag {
     pub hidden: bool,
     /// Whether the value may be left out, and stands behind a `=` otherwise.
     pub joined: bool,
+    /// The names of the flags that it cannot be with.
+    pub against: Vec<string>,
 }
 
 /// A flag without a value.
 fn switch(string long, string short, string help) -> Flag {
-    return new Flag(long, short, "", "", help, false, false, false);
+    return new Flag(long, short, "", "", help, false, false, false, Vec::new());
 }
 
 /// A flag with one.
 fn valued(string long, string short, string value, string hint, string help) -> Flag {
-    return new Flag(long, short, value, hint, help, false, false, false);
+    return new Flag(long, short, value, hint, help, false, false, false, Vec::new());
 }
 
 impl Flag {
@@ -47,6 +49,12 @@ impl Flag {
     pub fn optional() -> Flag {
         let f = self;
         f.joined = true;
+        return f;
+    }
+
+    pub fn not_with(Vec<string> names) -> Flag {
+        let f = self;
+        f.against = names;
         return f;
     }
 

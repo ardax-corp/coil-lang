@@ -56,7 +56,17 @@ class Target {
     pub ends: bool,
     /// Whether to note the statement that each operation is for, as debuggers want it.
     pub marks: bool,
+    /// Which contracts are checked when the program runs (`compiler::levels`).
+    pub contracts: int,
 }
+
+/// No clause is checked.
+const OFF: int = 0;
+
+/// Those that a caller must see to.
+const REQUIRES: int = 1;
+
+const ALL: int = 2;
 
 /// So many end in a few seconds.
 const STEPS: int = 100000000;
@@ -78,6 +88,7 @@ fn this_target() -> Target {
         nothing(),
         false,
         false,
+        ALL,
     );
 }
 
@@ -127,6 +138,16 @@ fn target_of(Vec<string> words) -> Result<Target, string> {
     return Result::Ok(t);
 }
 
+/// The level that `--contracts NAME` names.
+fn level_of(string name) -> Option<int> {
+    for (known, level) in [("off", OFF), ("requires", REQUIRES), ("all", ALL)] {
+        if known == name {
+            return Option::Some(level);
+        }
+    }
+    return Option::None;
+}
+
 /// `NAME` or `NAME=VALUE`.
 fn define(string text) -> (string, string) {
     let parts = text.split("=");
@@ -164,6 +185,8 @@ impl Target {
                 self.defines.push(define(words[i + 1]));
             } else if words[i] == "--strip-symbols" {
                 self.marks = words[i + 1] == "none";
+            } else if words[i] == "--contracts" {
+                self.contracts = level_of(words[i + 1]).unwrap_or(self.contracts);
             } else if words[i] == "--comptime-steps" {
                 self.steps = parse_int(words[i + 1]).unwrap_or(STEPS);
             } else if words[i] == "--comptime-mem" {

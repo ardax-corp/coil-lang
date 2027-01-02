@@ -41,6 +41,8 @@ class Builder {
     prelude: string,
     roots: Vec<string>,
     pub faster: bool,
+    /// Whether its programs say nothing of the source in a backtrace.
+    bare: bool,
     cases: bool,
     memory: string,
     /// Those with what its programs may do among them.
@@ -73,12 +75,16 @@ impl Builder {
         let roots: Vec<string> = [];
         let prelude = "";
         let memory = "";
+        let bare = false;
         for i in 0..argv.len() - 1 {
             if argv[i] == "--root" {
                 roots.push(argv[i + 1]);
             }
             if argv[i] == "--prelude" {
                 prelude = argv[i + 1];
+            }
+            if argv[i] == "-g" {
+                bare = argv[i + 1] == "0";
             }
             if argv[i] == "--memory" {
                 memory = argv[i + 1];
@@ -88,6 +94,7 @@ impl Builder {
             prelude,
             roots,
             has(argv, "--opt"),
+            bare,
             has(argv, "--cases"),
             memory,
             argv,
@@ -225,6 +232,7 @@ impl Builder {
         }
         l.settle();
         l.warnings = program.errors(file);
+        l.bare = self.bare;
         return Result::Ok(l);
     }
 }

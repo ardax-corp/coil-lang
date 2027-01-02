@@ -5,6 +5,7 @@
 use command::model::Command;
 use command::parse::Parsed;
 use io::fs::is_dir;
+use collections::vec::VecEq;
 use text::{Joined, Searchable};
 
 /// `argv` with what is beside the program `own`, unless it names a `--prelude`: the folder
@@ -31,6 +32,74 @@ fn with_folders(Vec<string> argv, string own) -> Vec<string> {
     if !kept && is_dir(home + "/runtime").unwrap_or(false) {
         out.push("--runtime");
         out.push(home + "/runtime");
+    }
+    return out;
+}
+
+/// The flags of command `name` as the parts of the compiler read them: in place of a profile
+/// or a level they have `--opt` for faster code, the level of `--contracts`, and `-g 0` where a
+/// backtrace is to tell nothing. The folder `src` here is the first that modules are in.
+fn settled(string name, Parsed p, Vec<string> flags) -> Vec<string> {
+    let level = p.get("opt-level").unwrap_or("");
+    let plain = level == "none" || level == "basic" || level == "0" || level == "1";
+    let profile = if p.has("release") {
+        "release"
+    } else {
+        p
+            .get("profile")
+            .unwrap_or(
+                if name == "package" {
+                    "release"
+                } else {
+                    "dev"
+                },
+            )
+    };
+    let all = if level != "" {
+        plain || name == "test" || name == "mutate"
+    } else {
+        profile == "dev"
+    };
+    let contracts = p
+        .get("contracts")
+        .unwrap_or(if all {
+            "all"
+        } else {
+            "requires"
+        });
+    let pairs: Vec<string> = ["--profile", "--opt-level", "--contracts", "-g"];
+    let alone: Vec<string> = ["--release", "--opt", "--strip-debug"];
+    let out: Vec<string> = [];
+    if is_dir("src").unwrap_or(false) && !p.all("root").contains("src") {
+        out.push("--root");
+        out.push("src");
+    }
+    let i = 0;
+    while i < flags.len() {
+        let f = flags[i];
+        if pairs.contains(f) {
+            i += 1;
+        } else if !alone.contains(f) {
+            out.push(f);
+        }
+        i += 1;
+    }
+    out.push("--contracts");
+    out.push(contracts);
+    if contracts == "off" && (name == "test" || name == "mutate") {
+        // Then there is nothing that a call for a try could break.
+        out.push("--contract-runs");
+        out.push("0");
+    }
+    // A debugger shows each operation as the source has it, and where it is.
+    if name != "debug" {
+        if !plain {
+            out.push("--opt");
+        }
+        if p.has("strip-debug") || p.get("g").unwrap_or("") == "0" {
+            out.push("-g");
+            out.push("0");
+        }
     }
     return out;
 }
@@ -82,7 +151,7 @@ fn asked(Command root, Parsed p) -> Result<Package, string> {
         "",
         p.all("link"),
         p.rest,
-        p.flag_words(root),
+        settled(name, p, p.flag_words(root)),
     );
     if tests {
         return Result::Ok(out);

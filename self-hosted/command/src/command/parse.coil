@@ -160,6 +160,14 @@ impl Reader {
         return Result::Ok(2);
     }
 
+    /// The flag that `Flag.name` calls `name`.
+    fn named(string name) -> Result<Flag, string> {
+        return match self.command.spelled(name, name.len() > 1) {
+            Option::Some(f) => Result::Ok(f),
+            Option::None => Result::Err(unexpected(name)),
+        };
+    }
+
     fn word(string w) -> Result<unit, string> {
         let n = self.command.words.len();
         let here = self.out.words.len();
@@ -211,6 +219,16 @@ impl Reader {
         }
         if self.out.has("help") || self.out.has("version") {
             return Result::Ok(self.out);
+        }
+        for (name, _) in self.out.flags {
+            let f = self.named(name)?;
+            for other in f.against {
+                if self.out.has(other) {
+                    let g = self.named(other)?;
+                    raise "the argument '" + f.shown() + "' cannot be used with '" + g.shown() +
+                          "'";
+                }
+            }
         }
         for w in 0..self.command.words.len() {
             if self.command.words[w].needed && w >= self.out.words.len() {

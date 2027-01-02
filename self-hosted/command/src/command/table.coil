@@ -113,10 +113,64 @@ fn while_compiling() -> Vec<Flag> {
     ];
 }
 
+/// How the program is made: what is checked when it runs, and what it can tell of itself.
+fn levels() -> Vec<Flag> {
+    return [
+        switch(
+            "release",
+            "",
+            "Build for shipping: fast code, only `requires` checked, function names and lines for backtraces (`--profile release`)",
+        )
+            .not_with(["profile", "opt-level"]),
+        valued(
+            "profile",
+            "",
+            "NAME",
+            "values:dev,release,size",
+            "Build profile: dev (fast code, every contract checked; the default but for `package`), release (the default of `package`) or size (as release)",
+        )
+            .not_with(["opt-level"]),
+        // For tests of the compiler: 0 and 1 leave the code as it is written.
+        valued(
+            "opt-level",
+            "O",
+            "LEVEL",
+            "values:none,basic,standard,aggressive,size,0,1,2,3,s",
+            "How much to optimize, in place of a profile",
+        )
+            .unseen(),
+        // What `-O 2` is now: for scripts that ask an older `coil` for fast code.
+        switch("opt", "", "Make faster code, which is the default").repeated().unseen(),
+        valued(
+            "contracts",
+            "",
+            "LEVEL",
+            "values:all,requires,off",
+            "Contract checks: all, requires or off (default: all in the dev profile, requires in release and size)",
+        ),
+        valued(
+            "",
+            "g",
+            "LEVEL",
+            "values:0,1,2",
+            "What a backtrace tells: 0 nothing, 1 and 2 function names and lines (default)",
+        ),
+        switch("strip-debug", "", "Leave out function names, lines and source paths: -g0")
+            .not_with(["g"]),
+    ];
+}
+
 /// What every command takes that makes a program.
 fn making() -> Vec<Flag> {
     let out: Vec<Flag> = [
-        valued("root", "", "DIR", "dir", "A folder to look for modules in (repeatable)").repeated(),
+        valued(
+            "root",
+            "",
+            "DIR",
+            "dir",
+            "A folder to look for modules in, after `src` here (repeatable)",
+        )
+            .repeated(),
         valued(
             "define",
             "",
@@ -132,7 +186,6 @@ fn making() -> Vec<Flag> {
             "",
             "Memory strategy the program is compiled for: rc (reference counts and the cycle collector, default), arena (an arena per heap; only resource objects are counted), gc (a tracing collector; only resource objects are counted) or none (nothing is counted or freed; experimental), or a registered name or qualified strategy type",
         ),
-        switch("opt", "", "Make faster code, which takes longer").repeated(),
         valued(
             "link",
             "",
@@ -147,6 +200,9 @@ fn making() -> Vec<Flag> {
         valued("prelude", "", "DIR", "dir", "The text of the runtime").unseen(),
         valued("runtime", "", "DIR", "dir", "Keep the code of the runtime in DIR").unseen(),
     ];
+    for f in levels() {
+        out.push(f);
+    }
     for f in grants() {
         out.push(f);
     }
@@ -171,7 +227,7 @@ fn with_making(Vec<Flag> own) -> Vec<Flag> {
     for f in making() {
         let same = false;
         for o in own {
-            same = same || o.long == f.long;
+            same = same || o.name() == f.name();
         }
         if !same {
             out.push(f);

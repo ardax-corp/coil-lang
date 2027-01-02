@@ -82,11 +82,13 @@ The command itself makes and maps code, so it needs two more grants:
 
     coil package -A --allow-libc --allow-memory (the roots above) --root ../command/src \
         -o coil tools/coil.coil
-    ./coil run --root ../../../coil-stdlib/src --prelude ../../compiler/src/prelude --opt \
+    ./coil run --root ../../../coil-stdlib/src --prelude ../../compiler/src/prelude \
         --runtime DIR hello.coil -- its arguments
 
 Without `--prelude` it takes the folder `prelude` beside itself, and then a folder `runtime`
-there, if it is one, for `--runtime`.
+there, if it is one, for `--runtime`. It makes faster code unless `-O0` says not to: its profiles
+(`native::driver::settled`) become the flags `--opt`, `--contracts` and `-g 0` that the parts of
+the compiler read.
 
 `tools/compare.py` builds the corpus as archives, which `coil run` runs, and as objects, runs
 both, and compares what they print and how they end. With `--jit COIL` it takes `COIL run`, the
@@ -101,11 +103,11 @@ ever. gdb, `addr2line` and `objdump -l` then know the functions, files and lines
 the optimizer put in place show as frames of their own, and the tables for the unwinder let a
 debugger go up the stack. The runtime's functions have their names and nothing else.
 
-gdb can print the locals of a program made without `--opt`: numbers and `bool` as they are, and
-everything else as the word that it is. A value that takes more than one word is not there. With
-`--opt` there are none.
+gdb can print the locals of a program made with `-O0`: numbers and `bool` as they are, and
+everything else as the word that it is. A value that takes more than one word is not there. In
+faster code there are none.
 
-    ./coil package --prelude ../../compiler/src/prelude --strip-symbols none hello.coil -o hello
+    ./coil package --prelude ../../compiler/src/prelude --strip-symbols none -O0 hello.coil -o hello
     gdb -ex 'break hello.coil:3' -ex run -ex bt -ex 'info locals' hello
 
 ## `coil debug`

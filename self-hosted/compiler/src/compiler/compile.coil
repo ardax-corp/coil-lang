@@ -35,6 +35,7 @@ use compiler::expand::Macros;
 use compiler::expand::expand;
 use compiler::expand::no_macros;
 use compiler::stage::settle;
+use compiler::levels::keep_level;
 use compiler::target::Target;
 use compiler::target::this_target;
 use compiler::lower::OUTSIDE;
@@ -182,6 +183,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             Vec::new(),
         );
     }
+    keep_level(checked, macros.target.contracts);
     let labels: Vec<int> = [];
     let bodies: Vec<Option<Body>> = [];
     let natives: Vec<string> = [];

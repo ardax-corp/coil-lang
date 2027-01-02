@@ -53,6 +53,7 @@ use compiler::hir::is_total;
 use compiler::hir::un_text;
 use compiler::hir::vec_method;
 use compiler::power::byte_power;
+use compiler::levels::at_level;
 use compiler::types::Ty;
 use compiler::types::full_text;
 use compiler::types::cases;
@@ -1702,7 +1703,8 @@ impl Builder {
             StmtKind::Continue => self.add(Ty::Never, s.start, s.end, Kind::Continue),
             StmtKind::While(w) => {
                 let first: Vec<int> = [];
-                let checks = self.turn_checks(w.contracts, first);
+                let clauses = at_level(w.contracts, self.checked.level);
+                let checks = self.turn_checks(clauses, first);
                 // loop { if cond { body } else { break } }
                 let test = match w.cond {
                     Condition::Test(c) => {
@@ -1728,13 +1730,13 @@ impl Builder {
                 turns.push(test);
                 let turn = self.add(Ty::Unit, s.start, s.end, Kind::Block(turns, Option::None));
                 let whole = self.add(Ty::Unit, s.start, s.end, Kind::Loop(turn));
-                if w.contracts.len() > 0 {
+                if clauses.len() > 0 {
                     self.led(s, first, whole, Vec::new())
                 } else {
                     whole
                 }
             },
-            StmtKind::For(f) => if f.contracts.len() > 0 {
+            StmtKind::For(f) => if at_level(f.contracts, self.checked.level).len() > 0 {
                 let first: Vec<int> = [];
                 let checks = self.turn_checks(f.contracts, first);
                 let whole = self.for_(s, f, checks);

@@ -88,6 +88,8 @@ class Linked {
     pub idle: Vec<Line>,
     /// What the compiler warns of.
     pub warnings: string,
+    /// Whether the program is to have no names, files and lines for a backtrace.
+    pub bare: bool,
 }
 
 /// What runs before `main`: it tells the runtime of the classes, and makes the
@@ -435,6 +437,7 @@ impl Linker {
                 [],
                 [],
                 "",
+                false,
             ),
         );
     }

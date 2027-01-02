@@ -23,7 +23,7 @@ test("run takes a file, flags and what the program gets") {
     assert!(p.run);
     assert!(p.file == "a.coil");
     assert!(p.args.join(" ") == "--root -- b.coil");
-    assert!(p.flags.join(" ") == "--root src");
+    assert!(p.flags.join(" ") == "--root src --contracts all --opt");
     assert!(why(["run", "a.coil", "b.coil"]).contains("unexpected argument 'b.coil'"));
     assert!(why(["run", "--", "a.coil"]).contains("missing input file"));
 }
@@ -31,7 +31,7 @@ test("run takes a file, flags and what the program gets") {
 test("a file alone is run") {
     let p = from(["--root=src", "a.coil", "--", "x"])?;
     assert!(p.run && p.file == "a.coil" && p.args.len() == 1);
-    assert!(p.flags.join(" ") == "--root src");
+    assert!(p.flags.join(" ") == "--root src --contracts all --opt");
     let q = from(["--entry", "b.coil"])?;
     assert!(q.run && q.file == "b.coil");
     assert!(why(["--entry", "b.coil", "a.coil"]).contains("not both"));
@@ -43,11 +43,42 @@ test("package takes a file, flags and the name of the program") {
     assert!(p.file == "dir/a.coil");
     assert!(p.out == "a");
     assert!(p.linked.len() == 1);
-    assert!(p.flags.join(" ") == "--root src --allow-all --link b.o");
+    assert!(p.flags.join(" ") == "--root src --allow-all --link b.o --contracts requires --opt");
     let q = from(["package", "a.coil", "-o", "x"])?;
     assert!(q.out == "x");
     assert!(why(["package"]).contains("missing input file"));
     assert!(why(["package", "a.coil", "-o"]).contains("a value is required"));
+}
+
+/// The flags that stay of `line`, a command line with `--root src`.
+fn flags(string line) -> Result<string, string> {
+    let p = from(line.split(" "))?;
+    return Result::Ok(p.flags.join(" ").replace_all("--root src ", ""));
+}
+
+test("a profile is a level of contracts and of code") {
+    for (line, want) in [
+        ("run --root src a.coil", "--contracts all --opt"),
+        ("run --root src --opt a.coil", "--contracts all --opt"),
+        ("run --root src --release a.coil", "--contracts requires --opt"),
+        ("run --root src --profile size a.coil", "--contracts requires --opt"),
+        ("package --root src --profile dev a.coil", "--contracts all --opt"),
+        ("package --root src -O0 a.coil", "--contracts all"),
+        ("package --root src -O basic --contracts off a.coil", "--contracts off"),
+        ("run --root src -O2 a.coil", "--contracts requires --opt"),
+        ("test --root src -O2 a.coil", "--contracts all --opt"),
+        ("test --root src --release a.coil", "--contracts requires --opt"),
+        ("test --root src --contracts off a.coil", "--contracts off --contract-runs 0 --opt"),
+        ("run --root src -g0 a.coil", "--contracts all --opt -g 0"),
+        ("run --root src -g 2 a.coil", "--contracts all --opt"),
+        ("run --root src --strip-debug a.coil", "--contracts all --opt -g 0"),
+        ("debug --root src -g0 a.coil", "--contracts all"),
+    ] {
+        assert!(flags(line)? == want, line);
+    }
+    assert!(why(["--release", "--profile", "dev", "a.coil"]).contains("cannot be used with"));
+    assert!(why(["--strip-debug", "-g1", "a.coil"]).contains("cannot be used with '-g <LEVEL>'"));
+    assert!(why(["--profile", "fast", "a.coil"]).contains("(dev, release, size)"));
 }
 
 test("each machine has its own C compiler") {

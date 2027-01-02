@@ -34,7 +34,7 @@ def packages(coil, roots):
     failed = []
     for part in reversed(PARTS):
         before = time.time()
-        done = subprocess.run([coil, "test", *GRANTS, "--allow-ffi-exec", *roots, "tests"],
+        done = subprocess.run([coil, "test", "-O0", *GRANTS, "--allow-ffi-exec", *roots, "tests"],
                               cwd=HERE / part, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, errors="replace")
         last = [line for line in done.stdout.splitlines() if line.startswith("test result")]
@@ -48,7 +48,7 @@ def packages(coil, roots):
 def corpus(coil, stdlib, paths):
     """Whether what fails below `paths` is what is known to."""
     listed, files, failed, summary, trouble = known(), set(), set(), None, False
-    run = subprocess.Popen([coil, "test", "--json", "--allow-read", "--allow-write", "--allow-net", "--allow-env", "--opt",
+    run = subprocess.Popen([coil, "test", "--json", "--allow-read", "--allow-write", "--allow-net", "--allow-env",
                             "--root", stdlib / "src", "--root", "examples/src", *paths],
                            cwd=REPO, stdout=subprocess.PIPE, text=True, errors="replace")
     for line in run.stdout:

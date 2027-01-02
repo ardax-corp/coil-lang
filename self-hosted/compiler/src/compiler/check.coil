@@ -12,6 +12,7 @@ use compiler::send::Prop;
 use compiler::send::Rule;
 use compiler::send::Use as Crossing;
 use compiler::send::crossings;
+use compiler::target::ALL;
 use compiler::types::applied;
 use compiler::types::args_of;
 use compiler::types::bare_of;
@@ -634,6 +635,8 @@ class Checked {
     pub fixed_patterns: HashMap<int, int>,
     /// The calls without arguments of functions that take a `()`.
     pub units: HashMap<int, bool>,
+    /// Which contracts are checked when the program runs (`compiler::levels`).
+    pub level: int,
 }
 
 class Rules {
@@ -1316,6 +1319,7 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
         ranked,
         c.fixed_patterns,
         c.units,
+        ALL,
     );
 }
 
