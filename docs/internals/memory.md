@@ -471,7 +471,7 @@ pointer, length and capacity.
 - **`COIL_RC_LEAKS=1`** (the `leak-smoke` cell): at exit the program prints what is still allocated
   that no static reaches (`coil rc-leaks: N objects, B bytes (kinds)`; under another strategy than
   `Counting` the line names it, `coil rc-leaks (gc): …`, and only counted objects can be left);
-  `tests/rc_leaks_cli.rs`.
+  `tests/cli/leaks.coil`.
 - **`coil debug`**: `info memory` shows the strategy, the live objects by kind and by what frees
   them, the collections run and the regions open ([debugger.md](debugger.md)).
 - Debug builds and `COIL_MIR_VERIFY=1` check the count ops like any other MIR op.

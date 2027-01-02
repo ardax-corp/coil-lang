@@ -118,7 +118,13 @@ fn runtime_flags(Memory memory, bool library) -> Vec<string> {
 
 /// The text of the runtime for those. `source` is that of `rt.coil`.
 fn runtime_text(Memory memory, bool library, string source) -> Result<string, string> {
-    return runtime_source(source, runtime_flags(memory, library));
+    let leaks = match memory.strategy {
+        Strategy::Counting => "MSG_LEAK_OF",
+        Strategy::NoFree => "MSG_LEAK_NONE",
+        Strategy::Arena => "MSG_LEAK_ARENA",
+        Strategy::MarkSweep => "MSG_LEAK_GC",
+    };
+    return runtime_source(source.replace_all("MSG_LEAK_OF", leaks), runtime_flags(memory, library));
 }
 
 /// The object file of `l`, which `put_program` fills.

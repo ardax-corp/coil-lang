@@ -67,8 +67,15 @@ fn main() {
 test("what is left is reported") {
     let f = Folder::new("leaks-left");
     f.holds("main.coil", LEFT);
-    let r = reported(f, with_library(["run", "main.coil"]));
-    assert!(r.is_fine() && r.err.contains("coil rc-leaks"), r.told());
+    for (memory, told) in [
+        ("rc", "coil rc-leaks: 2 objects"),
+        ("arena", "coil rc-leaks (arena): "),
+        ("gc", "coil rc-leaks (gc): "),
+        ("none", "coil rc-leaks (none): "),
+    ] {
+        let r = reported(f, with_library(["run", "--memory", memory, "main.coil"]));
+        assert!(r.is_fine() && r.err.contains(told), memory + ": " + r.told());
+    }
 }
 
 /// A value stored into a place of its own object is its old value: the store does not

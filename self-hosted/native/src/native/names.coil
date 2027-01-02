@@ -571,6 +571,10 @@ static let TEXTS: Vec<(string, string)> = [
     ("LEAK_CORO", "generator "),
     ("LEAK_OTHER", "other "),
     ("LEAK_COMMA", ", "),
+    // In place of `LEAK_OF` where the memory is not counted.
+    ("LEAK_NONE", "coil rc-leaks (none): "),
+    ("LEAK_ARENA", "coil rc-leaks (arena): "),
+    ("LEAK_GC", "coil rc-leaks (gc): "),
 ];
 
 /// The bodies `main` calls.
