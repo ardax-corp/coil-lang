@@ -18305,6 +18305,12 @@ fn eq_words(int ctx, int a, int b) -> int {
     if oa == 0 || ob == 0 {
         return 0;
     }
+    // Different variants, as of a field and a unit variant: no walk.
+    if load8(oa) == KIND_ENUM &&
+       load8(ob) == KIND_ENUM &&
+       load32(wrapping_add(oa, LAYOUT_ENUM_TAG_AT)) != load32(wrapping_add(ob, LAYOUT_ENUM_TAG_AT)) {
+        return 0;
+    }
     let path = wrapping_add(state(ctx), RT_EQ);
     let n = load64(wrapping_add(path, 8));
     let i = 0;
