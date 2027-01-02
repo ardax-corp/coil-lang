@@ -2564,3 +2564,71 @@ test("an object is pushed at once to an array with one name") {
     assert!(run.call(0, [50, 0]) == 51, func_text(s.bodies[0].func));
     assert!(run.steps < 40, func_text(s.bodies[0].func));
 }
+
+/// How many counts go up or down in `f`, and how many words it stores for its clean-up.
+fn owned_steps(Func f) -> (int, int) {
+    let counts = 0;
+    let homes = 0;
+    for b in f.blocks {
+        for i in b.insts {
+            match i.op {
+                Op::RcInc { src: _, guard: _ } => {
+                    counts += 1;
+                },
+                Op::RcDec { src: _, guard: _ } => {
+                    counts += 1;
+                },
+                Op::HomeStore { home: _, value: _ } => {
+                    homes += 1;
+                },
+                default => {},
+            }
+        }
+    }
+    return (counts, homes);
+}
+
+test("a walk through what the caller holds counts nothing") {
+    // The last of a list: 0 and the next one, or its number and 0.
+    let f = func(
+        "f",
+        [Ty::HeapRef],
+        "
+        bb0
+        v1 heapref = share v0
+        v2 bool = inc v1
+        v3 i64 = const 0
+        jump bb1
+        bb1
+        v4 heapref = phi 0:v1 2:v7
+        v5 i64 = load v4 0
+        v6 bool = eq v5 v3
+        br v6 bb2 bb3
+        bb2
+        v7 heapref = load v4 1
+        v8 bool = inc v7
+        v9 i64 = word v7
+        v10 bool = home 0 v9
+        v11 bool = dec v4
+        jump bb1
+        bb3
+        v12 bool = home 0 v3
+        v13 bool = dec v4
+        return v5",
+    );
+    f.homes = [Ty::I64];
+    let s = new Section([], [new Body("f", Option::Some(0), Option::Some(0), f)]);
+    optimize(s);
+    let now = s.bodies[0].func;
+    let (counts, _) = owned_steps(now);
+    assert!(counts == 0 && marks(now) == 0, func_text(now));
+    let run = Run::of(s);
+    let last: Vec<int> = [9, 0];
+    let middle: Vec<int> = [0, 0];
+    let first: Vec<int> = [0, 1];
+    run.objects = [last, middle, first];
+    let ones: Vec<int> = [1, 1, 1];
+    run.owners = ones;
+    assert!(run.call(0, [2]) == 9, func_text(now));
+    assert!(run.owners == ones, func_text(now));
+}
