@@ -58,13 +58,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [packages, corpus]
+        what: [packages, corpus, debugger]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: coil-self-hosted-x86_64-linux
       - run: mkdir -p target && tar -C target -xzf self-hosted.tar.gz
+      - if: matrix.what == 'debugger'
+        run: command -v gdb || (sudo apt-get update && sudo apt-get install -y gdb)
       - run: self-hosted/check.py ${{ matrix.what }}
 
   across:
@@ -109,7 +111,11 @@ jobs:
           name: coil-self-hosted-across
           path: target/across
       - run: python3 self-hosted/across.py link ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: command -v gdb || (sudo apt-get update && sudo apt-get install -y gdb)
+      - run: python3 self-hosted/check.py debugger
       - run: python3 self-hosted/check.py corpus
+        if: ${{ !cancelled() }}
       - run: python3 self-hosted/check.py packages
         if: ${{ !cancelled() }}
 

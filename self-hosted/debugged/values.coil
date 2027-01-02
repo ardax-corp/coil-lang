@@ -1,0 +1,39 @@
+// The debugger of each system stops in this one: `self-hosted/check.py debugger`. A value is
+// freed after its last use, so each has one below the second stop.
+use io::sync::println;
+
+enum Shape {
+    Dot,
+    Circle(float),
+    Box(int, int),
+}
+
+class Point {
+    pub x: int,
+    pub label: string,
+}
+
+class Node {
+    pub next: Option<Node>,
+    pub point: Point,
+}
+
+fn twice(int n) -> int {
+    let m = n * 2;
+    return m;
+}
+
+fn main() {
+    let p = new Point(6, "origin");
+    let node = new Node(Option::Some(new Node(Option::None, new Point(7, "end"))), p);
+    let xs: Vec<int> = [10, 20, 30];
+    let some = Option::Some(41);
+    let pair = (5, 2.5);
+    let text = "a text that is longer than thirty bytes";
+    let shape = Shape::Box(3, 4);
+    let n = twice(p.x + xs.len());
+    let _ = println((n + p.x + node.point.x + pair[0] + some.unwrap_or(0)).show() + text);
+    if let Shape::Box(a, b) = shape {
+        let _ = println((a + b + xs[0]).show());
+    }
+}
