@@ -28,6 +28,7 @@ use armature::targets::macho_object;
 use collections::map::HashMap;
 use native::code::said;
 use native::machine::Machine;
+use native::wasm::Web;
 
 shared class Module {
     pub machine: Machine,
@@ -36,6 +37,8 @@ shared class Module {
     image: Option<Session<Image>>,
     /// An object with debug information.
     told: Option<Told>,
+    /// A module of WebAssembly.
+    web: Option<Web>,
 }
 
 /// Such an object, and what it calls the function or the data with each symbol.
@@ -47,18 +50,40 @@ class Told {
 }
 
 impl Module {
-    /// An object file.
+    /// An object file, or a whole module of WebAssembly.
     pub static fn object(Machine machine) -> Result<Module, string> {
-        let w = machine.spec.open_compiled(false)?;
+        if machine.is_wasm() {
+            let web = Web::new(machine.module_name());
+            return Result::Ok(
+                new Module(
+                    machine,
+                    web.writer(),
+                    fn (string _, Body _) => Result::Err(
+                        Error::Unsupported("machine code in a module of WebAssembly"),
+                    ),
+                    Option::None,
+                    Option::None,
+                    Option::Some(web),
+                ),
+            );
+        }
+        let w = (machine.native()?).open_compiled(false)?;
         return Result::Ok(
-            new Module(machine, w.object, w.define_compiled, Option::None, Option::None),
+            new Module(
+                machine,
+                w.object,
+                w.define_compiled,
+                Option::None,
+                Option::None,
+                Option::None,
+            ),
         );
     }
 
     /// An object file that says how to unwind its functions, for `finish_told`. It has the
     /// names that `name` gives for the symbols.
     pub static fn debugged(Machine machine, string -> string name) -> Result<Module, string> {
-        let spec = machine.spec;
+        let spec = machine.native()?;
         if let Option::Some(cpu) = spec.linux_abi() {
             let s = new Session(
                 if spec.riscv_v {
@@ -80,6 +105,7 @@ impl Module {
                             fn (DebugInfo info) use (s) => s.writer.finish_debug_info(info),
                         ),
                     ),
+                    Option::None,
                 ),
             );
         }
@@ -98,6 +124,7 @@ impl Module {
                             fn (DebugInfo info) use (s) => s.writer.finish_debug_info(info),
                         ),
                     ),
+                    Option::None,
                 ),
             );
         }
@@ -121,19 +148,21 @@ impl Module {
                         fn (DebugInfo info) use (s) => s.writer.finish_debug_info(info),
                     ),
                 ),
+                Option::None,
             ),
         );
     }
 
     /// An image for the memory of a process.
     pub static fn image(Machine machine) -> Result<Module, string> {
-        let s = new Session(Image::for_target(machine.spec, false)?);
+        let s = new Session(Image::for_target(machine.native()?, false)?);
         return Result::Ok(
             new Module(
                 machine,
                 image_writer(s, 4096, 0, HashMap::new()),
                 fn (string name, Body body) use (s) => s.writer.define_compiled(name, body),
                 Option::Some(s),
+                Option::None,
                 Option::None,
             ),
         );
@@ -154,7 +183,9 @@ impl Module {
 
     pub fn graph(string name, Graph g) -> Result<int, Error> {
         if self.told.is_some() {
-            return self.define_compiled(name, compile(self.machine.spec, true, g)?);
+            if let Option::Some(spec) = self.machine.spec {
+                return self.define_compiled(name, compile(spec, true, g)?);
+            }
         }
         return self.to.code.graph(name, g);
     }
@@ -214,8 +245,25 @@ impl Module {
         return self.to.zeroed(name, size, align);
     }
 
+    /// A host may call `name`, in a module of WebAssembly, which shows nothing else.
+    pub fn export(string name) {
+        if let Option::Some(web) = self.web {
+            web.export(name);
+        }
+    }
+
+    /// What calls `name` from now on calls `other`, in a module of WebAssembly.
+    pub fn rename(string name, string other) {
+        if let Option::Some(web) = self.web {
+            web.rename(name, other);
+        }
+    }
+
     /// Where function `id` names what, an error past the last one.
     pub fn symbol_sites(int id) -> Result<Vec<(int, string)>, string> {
+        if let Option::Some(web) = self.web {
+            return web.sites(id);
+        }
         if let Option::Some(s) = self.image {
             return s.writer.symbol_sites(id);
         }

@@ -16,6 +16,11 @@ the tests.
 - `native::fast` has the short ways of what programs do most (an element, a push, a count, a
   new object, a lookup or an insert in a map), in Coil. `native::plain` compiles a function on plain numbers, which the runtime
   and the memory strategy are, and puts such a function in place where it is called.
+- `native::values` makes the code that a function value carries, so that a call which gives all
+  arguments enters it without the runtime.
+- `native::constants` puts arrays of known numbers that nothing writes to among the data of the
+  program, and small arrays of numbers that no one else sees in the frame. `native::buffers` reads
+  and writes the cells of a `SharedBuffer` in place.
 - `native::hooks` has the functions of the program's memory strategy.
 - `native::loops` and `native::vectors` make loops on vectors and searches in bytes.
 - `native::views` has a loop look at its arrays once, before it: where their elements are and
@@ -198,6 +203,7 @@ It does not have `// @spills`, and contract tests of a function that an attribut
 | `x86_64-pc-windows-gnu` | as on x86-64 Linux, under wine: every fourth program |
 | `riscv64gc-unknown-linux-gnu` | as on x86-64, under qemu: every fourth program |
 | `x86_64-apple-darwin`, `aarch64-apple-darwin` | links with lld; no program was run yet |
+| `wasm32-wasip1` | all of the corpus that WASI has what it needs for, in Node |
 
 `coil run`, `test`, `mutate` and `debug` are for the machine that `coil` itself is made for.
 `../across.py` makes it here for another one, which then only links it, and CI runs the packages'
@@ -209,7 +215,27 @@ with the same programs for this machine. `tests/host/process_unix.coil` and
 `process_spawn.coil` fail now and then under qemu, whose `posix_spawn` does not say that there is
 no such program.
 
+### WebAssembly
+
+`package --target wasm32-wasip1` writes a module that imports WASI preview 1 and nothing else.
+There is no linker: Armature writes the whole module. The same graphs are made as for a
+processor, and the runtime is the same `rt.coil`, whose block for WASI is its C library
+(`docs/internals/wasm.md`). What is different:
+
+- Nothing can switch stacks. A function in which a generator yields, and with tasks each one
+  that may wait, leaves and is called again later (`native::waits`).
+- The host's stack ends where the host says, and nobody can ask where. Each function takes as much of the
+  stack in memory as it may take of that one, so the check at its start holds for both.
+- There is one thread, no process, no socket and no C function.
+
+A module shows its `extern fn`s to the host, which calls them once `_start` is back, and the
+functions a page drives `main` with, one turn for each `task::next_frame()` (`native::page`).
+
+`test --target wasm32-wasip1 --host "COMMAND"` runs each test as a module with that command.
+`../check.py corpus --wasm` does it with the corpus in Node.
+
 What is missing:
 
+- C libraries, debug information and threads for WebAssembly.
 - A generator always has a stack of its own.
 - `#[memory(MarkSweep)]` does not collect in one test of pressure (`tests/mem/marksweep_collect.coil`).

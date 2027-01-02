@@ -1,0 +1,159 @@
+// Function values carry the code that their calls enter: it takes the arguments of the call as
+// they are and adds what the value holds. A call that gives as many as the code takes goes there
+// at once. All others, as one that gives fewer, go through the runtime, which can tell what to do
+// (`call_value` in `rt.coil`).
+use armature::graph::Graph;
+use armature::ir::Binary;
+use armature::ir::Node;
+use armature::ir::Width;
+use mir::inst::Ty;
+use native::code::Code;
+use native::whole::Whole;
+use native::whole::body_name;
+
+/// Where the object of a function value has these, and its words (`FN_*` in `rt.coil`,
+/// `common::rt_layout`).
+const TAKES: int = 14;
+
+const CODE: int = 32;
+
+const WORDS: int = 40;
+
+/// The most words that are in the object itself, and not in a block of their own.
+const INSIDE: int = 27;
+
+/// The code gives two words.
+const GIVES_TWO: int = 0x8000;
+
+/// The most arguments that the object can tell of.
+const MOST_GIVEN: int = 4000;
+
+/// A word that the code gives to the body: word `at` of the value, or argument `at` of the call.
+enum From {
+    Held(int),
+    Given(int),
+}
+
+/// The code of a function value.
+class Entrance {
+    /// The number of the body it calls, and what that gets.
+    pub body: int,
+    pub words: Vec<From>,
+    /// How many words the value holds, and how many arguments a call gives.
+    pub held: int,
+    pub given: int,
+    pub two: bool,
+}
+
+/// What the object says of a value whose code takes `given` arguments.
+fn taking(int given, bool two) -> int {
+    return given + 1 | if two {
+        GIVES_TWO
+    } else {
+        0
+    };
+}
+
+/// The code of a value of the body with entry `label` that holds `held` words: what it
+/// captures, and then the parameters in `mask`. `shape` has the count of its parameters. None
+/// where only the runtime can tell what the body gets.
+fn entrance(Whole w, int label, int shape, int mask, int held) -> Option<Entrance> {
+    let body = w.of(label);
+    if body < 0 {
+        return Option::None;
+    }
+    let f = w.callee(body);
+    // With bit 8 the last parameter takes the rest of the arguments.
+    let params = shape >> 16 & 511;
+    let filled = 0;
+    for i in 0..32 {
+        filled += mask >> i & 1;
+    }
+    if params > 255 || filled > params || filled > held || f.generator || f.more {
+        return Option::None;
+    }
+    let words: Vec<From> = [];
+    for i in 0..held - filled {
+        words.push(From::Held(i));
+    }
+    let given = 0;
+    for i in 0..params {
+        if i < 32 && mask >> i & 1 != 0 {
+            words.push(From::Held(words.len() - given));
+        } else {
+            words.push(From::Given(given));
+            given += 1;
+        }
+    }
+    if words.len() < f.reads || given > MOST_GIVEN {
+        return Option::None;
+    }
+    let two = f.twin >= 0;
+    return Option::Some(
+        new Entrance(
+            if two {
+                f.twin
+            } else {
+                body
+            },
+            words,
+            held,
+            given,
+            two,
+        ),
+    );
+}
+
+/// Its function: on the context, the arguments and the value itself.
+fn entrance_graph(Whole w, Entrance e) -> Result<Graph, string> {
+    let f = w.callee(e.body);
+    let all: Vec<Width> = [];
+    for _ in 0..e.given + 2 {
+        all.push(Width::I64);
+    }
+    let c = Code::new(all);
+    let value = e.given + 1;
+    let (from, at) = if e.held > INSIDE {
+        (c.load(value, WORDS), 0)
+    } else {
+        (value, WORDS)
+    };
+    let args: Vec<int> = [0];
+    let k = 0;
+    for ty in f.params {
+        let word = if k >= e.words.len() {
+            // It does not read this one.
+            c.int(0)
+        } else {
+            match e.words[k] {
+                From::Held(i) => c.load(from, at + 8 * i),
+                From::Given(i) => i + 1,
+            }
+        };
+        args.push(as_param(c, ty, word));
+        k += 1;
+    }
+    let r = c.push(Node::Direct(body_name(e.body), args, f.width));
+    if f.width == Width::F64 {
+        r = c.bits(r);
+    }
+    c.ret(r);
+    return c.finish(
+        if f.width == Width::I64Pair {
+            Width::I64Pair
+        } else {
+            Width::I64
+        },
+    );
+}
+
+/// The word `word` of the runtime as a parameter of type `ty`.
+fn as_param(Code c, Ty ty, int word) -> int {
+    return if ty == Ty::F64 {
+        c.float(word)
+    } else if ty == Ty::Bool {
+        c.word(c.with(Binary::Eq, c.with(Binary::And, word, 0xff), 1))
+    } else {
+        word
+    };
+}

@@ -105,7 +105,27 @@ const VIEW: int = 100000;
 
 const VIEW_LOAD: int = 100001;
 
+/// The `layout` of these for an array that is taken for one of bytes, and of a load of
+/// which only a byte is used.
+const BYTES: int = 1;
+
+const ALL_BYTES: int = 2;
+
 const VIEW_STORE: int = 100002;
+
+/// What `native::constants` puts in place of an array of known numbers: where its words are,
+/// and one of them. The layout of that is how many there are.
+const TABLE: int = 100003;
+
+const TABLE_LOAD: int = 100004;
+
+/// A small array of numbers in the frame, and a write to one of its elements.
+const FRAME_ARRAY: int = 100005;
+
+const FRAME_ARRAY_STORE: int = 100006;
+
+/// An object with more words than this has them elsewhere.
+const INLINE_SLOTS: int = 4;
 
 /// Nothing, the context, or the context and how the result is laid out.
 const BARE: int = 0;
@@ -117,7 +137,7 @@ const WITH_HOW: int = 2;
 /// The natives that are called at their own function of the runtime, that function, and
 /// what it takes before the native's words. None is of a stream and none may block.
 static let DIRECT: Vec<(string, string, int)> = [
-    ("vec_drain", "coil_rt::vec_drain", WITH_CTX),
+    ("vec_drain", "coil_rt::fast_vec_drain", WITH_CTX),
     ("vec_rotate_in", "coil_rt::vec_rotate_in", WITH_CTX),
     ("vec_clear", "coil_rt::vec_clear", WITH_CTX),
     ("vec_insert", "coil_rt::vec_insert", WITH_CTX),

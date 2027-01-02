@@ -1,0 +1,90 @@
+// An object that leaves its function on a few ways only, is changed before that or after it, and
+// holds objects itself.
+use tests::assert;
+
+class Point {
+    pub x: int,
+    pub y: float,
+    pub name: string,
+}
+
+fn step(int i, Vec<Point> keep) -> int {
+    let p = new Point(i, i as float / 2.0, "p" + i.show());
+    if i % 10 == 3 {
+        p.x += 1;
+        keep.push(p);
+    }
+    return p.x + p.name.len();
+}
+
+test("pushed now and then") {
+    let keep: Vec<Point> = [];
+    let sum = 0;
+    for i in 0..40 {
+        sum += step(i, keep);
+    }
+    assert!(sum == 780 + 4 + 10 * 2 + 30 * 3);
+    assert!(keep.len() == 4);
+    assert!(keep[2].x == 24 && keep[2].y == 11.5 && keep[2].name == "p23");
+}
+
+fn changed_after(int i, Vec<Point> keep) -> int {
+    let p = new Point(i, 0.0, "q");
+    if i % 2 == 1 {
+        keep.push(p);
+        p.x = 100;
+    }
+    return p.x;
+}
+
+test("changed after it was pushed") {
+    let keep: Vec<Point> = [];
+    assert!(changed_after(1, keep) == 100);
+    assert!(changed_after(2, keep) == 2);
+    assert!(keep.len() == 1 && keep[0].x == 1);
+}
+
+#[inline(never)]
+fn first_above(Vec<int> xs, int least) -> Point {
+    for i in 0..xs.len() {
+        let p = new Point(xs[i], i as float, "found");
+        if p.x > least {
+            return p;
+        }
+    }
+    return new Point(-1, 0.0, "none");
+}
+
+test("returned from a loop") {
+    let p = first_above([3, 1, 7, 9], 5);
+    assert!(p.x == 7 && p.y == 2.0 && p.name == "found");
+    assert!(first_above([3, 1], 5).name == "none");
+}
+
+shared class Cell {
+    pub value: int,
+}
+
+class Holder {
+    pub cells: Vec<Cell>,
+    pub last: Option<Cell>,
+}
+
+#[inline(never)]
+fn held(Holder h, int i) -> int {
+    let c = new Cell(i);
+    if i > 2 {
+        h.last = Some(c);
+        h.cells.push(c);
+        c.value += 10;
+    }
+    return c.value;
+}
+
+test("one that all its names share") {
+    let h = new Holder([], None);
+    assert!(held(h, 1) == 1);
+    assert!(held(h, 3) == 13);
+    h.cells[0].value += 1;
+    assert!(h.last.unwrap_or(new Cell(0)).value == 14);
+}

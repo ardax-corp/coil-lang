@@ -1,0 +1,93 @@
+// The elements of a `Vec` of tuples of numbers are read, written and added
+// without the runtime, except where the array grows, where an index is out of
+// range, and where its elements are objects (coil-lang#3939).
+use tests::assert;
+use task::{scope, Scope, TaskError};
+
+type Three = (int, float, bool);
+
+#[inline(never)]
+fn second(Vec<(int, int)> v, int i) -> int {
+    let (_, b) = v[i];
+    return b;
+}
+
+#[inline(never)]
+fn first<T>(Vec<(T, int)> v, int i) -> T {
+    let (a, _) = v[i];
+    return a;
+}
+
+#[inline(never)]
+fn weight(Vec<Three> v, int i) -> float {
+    let (n, x, on) = v[i];
+    return if on {
+        x * n as float
+    } else {
+        0.0
+    };
+}
+
+fn message(unit -> int body) -> string {
+    let r = scope(fn (Scope s) use (body) {
+        let _ = s.spawn(body);
+        0
+    });
+    return match r {
+        Result::Ok(_) => "ok",
+        Result::Err(TaskError::Panicked(m)) => m,
+        Result::Err(_) => "other",
+    };
+}
+
+test("pairs grow, and each element is its own") {
+    let v: Vec<(int, int)> = Vec::new();
+    for i in 0..100 {
+        v.push((i, i * i));
+    }
+    let sum = 0;
+    for i in 0..v.len() {
+        let (a, b) = v[i];
+        sum += a - b;
+    }
+    assert!(sum == 4950 - 328350);
+    v[7] = (1, 2);
+    assert!(second(v, 7) == 2);
+    assert!(second(v, 6) == 36 && second(v, 8) == 64);
+}
+
+test("three words of three types") {
+    let v: Vec<Three> = [(1, 0.5, true), (2, 0.25, false)];
+    v.push((3, 1.5, true));
+    v[1] = (4, 0.25, true);
+    assert!(weight(v, 0) == 0.5);
+    assert!(weight(v, 1) == 1.0);
+    assert!(weight(v, 2) == 4.5);
+}
+
+test("a write to one name leaves the other") {
+    let v: Vec<(int, int)> = [(1, 2), (3, 4)];
+    let w = v;
+    w[0] = (5, 6);
+    w.push((7, 8));
+    assert!(v.len() == 2 && first(v, 0) == 1);
+    assert!(w.len() == 3 && second(w, 0) == 6 && first(w, 2) == 7);
+}
+
+test("elements with strings keep them") {
+    let v: Vec<(string, int)> = Vec::new();
+    for i in 0..20 {
+        v.push((i.show() + "x", i));
+    }
+    v[3] = ("three", 3);
+    assert!(first(v, 3) == "three" && first(v, 19) == "19x");
+}
+
+test("an index out of range panics, also one that wraps around") {
+    let v: Vec<(int, int)> = [(1, 2), (3, 4)];
+    assert!(message(fn () use (v) => second(v, 1)) == "ok");
+    assert!(message(fn () use (v) => second(v, 2)) == "index out of bounds");
+    assert!(message(fn () use (v) => second(v, -1)) == "index out of bounds");
+    // Twice this is 0 in 64 bits.
+    assert!(message(fn () use (v) => second(v, -9223372036854775807 - 1)) == "index out of bounds");
+}

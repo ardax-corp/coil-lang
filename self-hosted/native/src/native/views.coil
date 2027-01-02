@@ -3,9 +3,12 @@
 // loop that changes no length and keeps no array another way leaves both as they are, so
 // they are read before it: a `View`, two words more. For an array of bytes the count is
 // less than 0, and for anything else it is 0, so that every element of it goes the long way.
+// Of an array whose elements are cut to a byte, the count of words is less than 0 instead.
 use collections::map::HashMap;
 use mir::func::Block;
 use mir::func::Func;
+use mir::inst::BinOp;
+use mir::inst::Const;
 use mir::inst::Inst;
 use mir::inst::Op;
 use mir::inst::PhiArg;
@@ -13,11 +16,14 @@ use mir::inst::Term;
 use mir::inst::Ty;
 use mir::inst::defines;
 use mir::inst::is_int;
-use native::names::{VIEW, VIEW_LOAD, VIEW_STORE};
+use mir::inst::reads;
+use native::names::{ALL_BYTES, BYTES, VIEW, VIEW_LOAD, VIEW_STORE};
+use opt::apart::rename_all;
 use opt::effects::LENGTHS;
 use opt::effects::SHRINKS;
 use opt::effects::World;
 use opt::optimize::may_change;
+use opt::settle::themselves;
 use opt::shape::Shape;
 use opt::shape::retargeted;
 
@@ -52,6 +58,7 @@ fn viewed(Func f, World world) -> Func {
     }
     let types = f.types;
     let blocks = f.blocks;
+    let bytes = Cuts::of(f);
     // The loop and the array of each view, and its words.
     let views: Vec<(int, int, int, int)> = [];
     // Where those of each loop go.
@@ -99,15 +106,25 @@ fn viewed(Func f, World world) -> Func {
                 before = made;
             }
             places.insert(u.head, before);
-            let op = Op::HostInvoke { hi: Option::Some(len), id: VIEW, layout: 0, args: [u.array] };
+            let op = Op::HostInvoke {
+                hi: Option::Some(len),
+                id: VIEW,
+                layout: bytes.layout(u.array),
+                args: [u.array],
+            };
             blocks[before].insts.push(new Inst(ptr, op));
         }
         let x = blocks[u.block].insts[u.place];
+        let layout = bytes.layout(u.array);
+        if layout == BYTES && bytes.only_cut(x.dest) {
+            layout = ALL_BYTES;
+            bytes.cut.insert(x.dest, true);
+        }
         let op = match x.op {
             Op::Index { array, index, unchecked: _ } => Op::HostInvoke {
                 hi: Option::None,
                 id: VIEW_LOAD,
-                layout: 0,
+                layout: layout,
                 args: [array, index, ptr, len],
             },
             Op::StoreIndex {
@@ -120,7 +137,7 @@ fn viewed(Func f, World world) -> Func {
             } => Op::HostInvoke {
                 hi: Option::None,
                 id: VIEW_STORE,
-                layout: 0,
+                layout: bytes.layout(u.array),
                 args: [array, index, ptr, len, value],
             },
             default => x.op,
@@ -133,7 +150,143 @@ fn viewed(Func f, World world) -> Func {
     let out = f;
     out.types = types;
     out.blocks = blocks;
+    bytes.without_cuts(out);
     return out;
+}
+
+/// What a function cuts to a byte.
+shared class Cuts {
+    /// How often each value is read, and how often to take its last byte.
+    uses: Vec<int>,
+    cuts: Vec<int>,
+    /// Of each array, whether more of what it does with its elements looks like bytes.
+    votes: HashMap<int, int>,
+    full: HashMap<int, bool>,
+    /// The elements that are a byte already.
+    pub cut: HashMap<int, bool>,
+}
+
+impl Cuts {
+    pub static fn of(Func f) -> Cuts {
+        let uses: Vec<int> = [];
+        let cuts: Vec<int> = [];
+        for _ in f.types {
+            uses.push(0);
+            cuts.push(0);
+        }
+        let c = new Cuts(uses, cuts, HashMap::new(), HashMap::new(), HashMap::new());
+        for b in f.blocks {
+            for x in b.insts {
+                if let Op::Const { value } = x.op {
+                    if let Const::I64(n) = value {
+                        if n == 255 {
+                            c.full.insert(x.dest, true);
+                        }
+                    }
+                }
+            }
+        }
+        let made: HashMap<int, bool> = HashMap::new();
+        for b in f.blocks {
+            for x in b.insts {
+                for v in reads(x.op) {
+                    c.uses[v] += 1;
+                }
+                let v = c.cut_by(x.op);
+                if v >= 0 {
+                    c.cuts[v] += 1;
+                    made.insert(x.dest, true);
+                }
+            }
+            for v in b.end().uses() {
+                c.uses[v] += 1;
+            }
+        }
+        for b in f.blocks {
+            for x in b.insts {
+                match x.op {
+                    Op::Index { array, index: _, unchecked: _ } => {
+                        if c.cuts[x.dest] > 0 {
+                            c.vote(array, 1);
+                        }
+                    },
+                    Op::StoreIndex {
+                        array,
+                        index: _,
+                        value,
+                        unchecked: _,
+                        scalar: _,
+                        owned: _,
+                    } => c.vote(
+                        array,
+                        if made.contains(value) {
+                            1
+                        } else {
+                            -1
+                        },
+                    ),
+                    default => {},
+                }
+            }
+        }
+        return c;
+    }
+
+    fn vote(int array, int by) {
+        self.votes.insert(array, self.votes.get(array).unwrap_or(0) + by);
+    }
+
+    /// The value whose last byte `op` is, or -1.
+    fn cut_by(Op op) -> int {
+        if let Op::Bin {
+            op: how,
+            ty: _,
+            lhs,
+            rhs,
+        } = op {
+            if how == BinOp::BitAnd && self.full.contains(rhs) {
+                return lhs;
+            }
+            if how == BinOp::BitAnd && self.full.contains(lhs) {
+                return rhs;
+            }
+        }
+        return -1;
+    }
+
+    /// The `layout` of what looks at `array`.
+    pub fn layout(int array) -> int {
+        return if self.votes.get(array).unwrap_or(0) > 0 {
+            BYTES
+        } else {
+            0
+        };
+    }
+
+    pub fn only_cut(int v) -> bool {
+        return self.uses[v] > 0 && self.uses[v] == self.cuts[v];
+    }
+
+    /// Leaves out the cuts of what is a byte already.
+    pub fn without_cuts(Func f) {
+        if self.cut.len() == 0 {
+            return;
+        }
+        let to = themselves(f);
+        for b in 0..f.blocks.len() {
+            let insts: Vec<Inst> = [];
+            for x in f.blocks[b].insts {
+                let v = self.cut_by(x.op);
+                if v >= 0 && self.cut.contains(v) {
+                    to[x.dest] = v;
+                } else {
+                    insts.push(x);
+                }
+            }
+            f.blocks[b].insts = insts;
+        }
+        rename_all(f, to);
+    }
 }
 
 /// `blocks` with one more, number `made`, on the way from block `from` to `to`.

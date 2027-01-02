@@ -117,7 +117,9 @@ test("derives and bounds that do not hold") {
 
 test("the items of a tuple as arguments") {
     let g = "class P { pub x: int } fn cut(P a, P b) { b.x = 0; } ";
-    assert!(errors(g + "fn f((P, P) t) { cut(...t); }") == "");
+    let why = "E0107 Cannot pass a tuple element to `cut`: it mutates parameter `b` (writes field `x`); a tuple cannot be changed in place";
+    assert!(errors(g + "fn f((P, P) t) { cut(...t); }") == why);
+    assert!(errors(g + "fn f(P a) { cut(...(a, a)); }") == "");
     assert!(
         errors(g + "fn f((P, P) t) { cut(t[0], t[1]); }") == "E0107 Cannot pass a tuple element to `cut`: it mutates parameter `b` (writes field `x`); a tuple cannot be changed in place",
     );
@@ -143,9 +145,9 @@ test("a function that never returns is of the type its use wants") {
     );
 }
 
-test("a change of an item of `f(...t)` is compiled") {
+test("a change of an item of `f(...(a, b))` is compiled") {
     let program = compile(
-        "class P { pub x: int } fn cut(P a, P b) { b.x = 0; } fn see(P a, P b) -> int { return b.x; } fn f((P, P) t) { cut(...t); } fn g((P, P) t) -> int { return see(...t); }",
+        "class P { pub x: int } fn cut(P a, P b) { b.x = 0; } fn see(P a, P b) -> int { return b.x; } fn f(P a) { cut(...(a, a)); } fn g((P, P) t) -> int { return see(...t); }",
     );
     for f in program.functions {
         if f.name == "f" || f.name == "g" {

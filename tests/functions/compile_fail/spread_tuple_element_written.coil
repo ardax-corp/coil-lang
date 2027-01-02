@@ -1,0 +1,15 @@
+// @expected E0107
+// The items of a tuple go to the parameters as `t[0]` and `t[1]` do: one that the
+// callee changes is refused, for a tuple cannot be changed in place (#3870).
+class A {
+    pub n: int,
+}
+
+fn put(A a, A b) {
+    b.n = 9;
+}
+
+fn main() {
+    let t = (new A(0), new A(1));
+    put(...t);
+}

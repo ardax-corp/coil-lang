@@ -1,0 +1,137 @@
+// What a function may keep of what it gets.
+//
+// An object that only one name has stays so over a call that reads or writes it
+// but gives it no other name: does not return it, put it in another object or
+// mark it shared.
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::func::Section;
+use mir::inst::CastKind;
+use mir::inst::Op;
+use mir::inst::Ty;
+use mir::inst::defines;
+use mir::inst::reads;
+use opt::alone::looks_only;
+use opt::effects::World;
+use opt::shape::filled;
+use opt::shape::holds;
+
+/// The parameters told apart: a bit each. Others are thought to be kept.
+const MOST: int = 60;
+
+/// An object of `bit` is argument `at` of a call of `label`.
+class Given {
+    pub bit: int,
+    pub label: int,
+    pub at: int,
+}
+
+/// Finds the parameters that each function of `s` may keep.
+fn find_keeps(Section s, World world) {
+    let given: Vec<Vec<Given>> = [];
+    for b in s.bodies {
+        let list: Vec<Given> = [];
+        let bits = kept_here(b.func, world, list);
+        given.push(list);
+        if let Option::Some(label) = b.entry {
+            world.keeps.insert(label, bits);
+        }
+    }
+    let again = true;
+    while again {
+        again = false;
+        for k in 0..s.bodies.len() {
+            if given[k].len() == 0 {
+                continue;
+            }
+            if let Option::Some(label) = s.bodies[k].entry {
+                let old = world.keeps.get(label).unwrap_or(-1);
+                let now = old;
+                for g in given[k] {
+                    if world.is_kept(g.label, g.at) {
+                        now |= g.bit;
+                    }
+                }
+                if now != old {
+                    world.keeps.insert(label, now);
+                    again = true;
+                }
+            }
+        }
+    }
+}
+
+/// The parameters that `f` keeps whatever the functions do that it calls. Those it gives to one go
+/// into `given`.
+fn kept_here(Func f, World world, Vec<Given> given) -> int {
+    // The bit of the object that each value is.
+    let bit = filled(f.types.len(), 0);
+    let all = 0;
+    for k in 0..f.params.len() {
+        if k < MOST && f.ty(f.params[k]) == Ty::HeapRef {
+            bit[f.params[k]] = 1 << k;
+            all |= 1 << k;
+        }
+    }
+    if all == 0 || f.refusal.is_some() {
+        return -1;
+    }
+    let again = true;
+    while again {
+        again = false;
+        for b in f.blocks {
+            for i in b.insts {
+                let from = match i.op {
+                    Op::Cast { kind, to: _, src } => if kind == CastKind::Word {
+                        bit[src]
+                    } else {
+                        0
+                    },
+                    Op::ArrayPush { array, value: _, owned: _ } => bit[array],
+                    Op::GcBarrier { object } => bit[object],
+                    Op::HomeLoad { home: _ } => {
+                        return -1;
+                    },
+                    default => 0,
+                };
+                if from & ~bit[i.dest] != 0 {
+                    bit[i.dest] |= from;
+                    again = true;
+                }
+            }
+        }
+    }
+    let kept = ~all;
+    for b in f.blocks {
+        for i in b.insts {
+            let looks: Vec<int> = Vec::new();
+            let looked = false;
+            let at = 0;
+            for v in reads(i.op) {
+                if bit[v] != 0 {
+                    if let Op::Call {
+                        hi: _,
+                        more: _,
+                        target,
+                        args: _,
+                    } = i.op {
+                        given.push(new Given(bit[v], target, at));
+                    } else {
+                        if !looked {
+                            looks = looks_only(i.op, world);
+                            looked = true;
+                        }
+                        if !holds(looks, v) {
+                            kept |= bit[v];
+                        }
+                    }
+                }
+                at += 1;
+            }
+        }
+        for v in b.end().uses() {
+            kept |= bit[v];
+        }
+    }
+    return kept;
+}

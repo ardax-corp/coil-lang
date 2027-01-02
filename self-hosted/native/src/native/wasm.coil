@@ -1,0 +1,309 @@
+// Programs as modules of WebAssembly for hosts with WASI preview 1. The graphs are those of
+// native code; here is what such a module has in place of a C library, of the machine code in
+// `stubs.coil` and of `main`.
+//
+// The module has no C library: a C function that the runtime calls is the function
+// `wasi_…` of `rt.coil` with that name, which works on the imports of `wasi.coil`.
+use armature::data::Pointer;
+use armature::graph::Graph;
+use armature::ir::Binary;
+use armature::ir::Error;
+use armature::ir::Node;
+use armature::ir::Width;
+use armature::targets::Emitter;
+use armature::targets::ObjectWriter;
+use armature::targets::Session;
+use armature::wasm::Module as Wasm;
+use collections::map::HashMap;
+use native::code::Code;
+use native::code::said;
+use native::layout::CTX_BAIL;
+use native::layout::CTX_STACK_LIMIT;
+use native::pow::POW_TABLES;
+use native::wasi::host;
+use string::slice_bytes;
+use text::Searchable;
+
+/// What the names of those functions begin with.
+const SHIM: string = "coil_rt::wasi_";
+
+/// What the host calls.
+const MODULE_START: string = "_start";
+
+/// Those for functions that wait (`native::waits`).
+const PARK: string = "coil_rt::wasm_park_";
+
+/// The state of that part of the runtime (`WS_…` in `rt.coil`), and in it where the bytes for
+/// `malloc` start and where the pages it has end.
+const STATE: string = "coil_wasm_block";
+
+const STATE_BYTES: int = 4096;
+
+const STATE_BREAK: int = 0;
+
+const STATE_END: int = 408;
+
+/// Is behind all data, so the memory from there on is for `malloc`.
+const HEAP: string = "coil_wasm_heap";
+
+const ENVIRON: string = "environ";
+
+const POWERS: string = "coil_wasm_powers";
+
+/// Where in the context the fields are that `coil_wasm_park_at` names by these numbers
+/// (`PK_…` in `rt.coil`, `NATIVE_CTX_PARK` and on in `common/src/rt_layout.rs`).
+static let PARK_AT: Vec<int> = [312, 336, 352, 360, 368];
+
+/// How much of the host's stack the calls of a program may take. Each function takes as much
+/// of the stack in memory as it may take of that one, which nothing here can ask for.
+const BUDGET: int = 393216;
+
+/// Takes the place of `Module::object` for such a program.
+shared class Web {
+    to: Session<Wasm>,
+    /// The names that functions call by others.
+    others: HashMap<string, string>,
+    /// What a host sees of it.
+    exports: Vec<string>,
+    /// What each function names, by its number.
+    names: Vec<Vec<string>>,
+}
+
+impl Web {
+    pub static fn new(string name) -> Web {
+        let m = Wasm::with_target(Option::None, name);
+        // All come from `malloc`, from data or from the stack.
+        m.trust_pointers();
+        m.count_calls();
+        m.tail_calls();
+        m.export_only([MODULE_START]);
+        return new Web(new Session(m), HashMap::new(), [MODULE_START], Vec::new());
+    }
+
+    /// The host may call `name` too.
+    pub fn export(string name) {
+        self.exports.push(name);
+        self.to.writer.export_only(self.exports);
+    }
+
+    /// What calls `name` from now on calls `other`.
+    pub fn rename(string name, string other) {
+        self.others.insert(name, other);
+    }
+
+    fn known(string name) -> string {
+        return self.others.get(name).unwrap_or(name);
+    }
+
+    pub fn graph(string name, Graph g) -> Result<int, Error> {
+        let named: Vec<string> = [];
+        for i in 0..g.blocks.len() {
+            for j in 0..g.blocks[i].nodes.len() {
+                match g.blocks[i].nodes[j] {
+                    Node::Direct(to, args, width) => {
+                        let other = self.known(to);
+                        named.push(other);
+                        if other != to {
+                            g.blocks[i].nodes[j] = Node::Direct(other, args, width);
+                        }
+                    },
+                    Node::Address(to) => {
+                        let other = self.known(to);
+                        named.push(other);
+                        if other != to {
+                            g.blocks[i].nodes[j] = Node::Address(other);
+                        }
+                    },
+                    default => {},
+                }
+            }
+        }
+        let id = self.to.writer.graph(name, g)?;
+        self.names.push(named);
+        return Result::Ok(id);
+    }
+
+    /// The names in function `id`, an error past the last one.
+    pub fn sites(int id) -> Result<Vec<(int, string)>, string> {
+        if id >= self.names.len() {
+            raise "no function with this number";
+        }
+        let out: Vec<(int, string)> = [];
+        for name in self.names[id] {
+            out.push((0, name));
+        }
+        return Result::Ok(out);
+    }
+
+    /// What takes the data of the program, its functions and the end.
+    pub fn writer() -> ObjectWriter {
+        let m = self.to;
+        let web = self;
+        return new ObjectWriter(
+            new Emitter(
+                fn (string name, Vec<Width> params, Width result) use (m) => m
+                    .writer
+                    .declare(name, params, result),
+                fn (string name, armature::ir::Function f) use (m) => m.writer.function(name, f),
+                fn (string name, Graph g) use (web) => web.graph(name, g),
+                fn () use (m) => ended(m),
+                Option::None,
+            ),
+            fn (string name, Vec<byte> bytes, int align, bool writable) use (m) => m
+                .writer
+                .data(name, bytes, align, writable),
+            fn (string name, Vec<byte> bytes, int align, Vec<Pointer> pointers) use (m) => m
+                .writer
+                .data_with_pointers(name, bytes, align, pointers),
+            fn (string name, int size, int align) use (m) => m.writer.zeroed(name, size, align),
+            fn (string name, armature::Artifact _) => Result::Err(
+                Error::Unsupported("machine code in a module of WebAssembly"),
+            ),
+        );
+    }
+}
+
+/// The bytes of the module, once all that is in it is there.
+fn ended(Session<Wasm> m) -> Result<Vec<byte>, Error> {
+    let _ = m.writer.zeroed(STATE, STATE_BYTES, 16)?;
+    let _ = m.writer.zeroed(ENVIRON, 8, 8)?;
+    let _ = m.writer.zeroed(HEAP, 64, 64)?;
+    return m.writer.finish_with(host());
+}
+
+/// What `coil_wasm_…` `name`, which takes the numbers `args` so far as they are known, is where
+/// it is an address or a number. Code makes of it what it gives.
+fn in_place(Code c, string name, Option<int> first) -> Option<int> {
+    if name == "coil_wasm_state" || name == "coil_wasm_shared" {
+        return Option::Some(c.push(Node::Address(STATE)));
+    }
+    if name == "coil_wasm_pow_tables" {
+        return Option::Some(c.push(Node::Address(POWERS)));
+    }
+    if name == "coil_wasm_park_at" {
+        return first.map(fn (int k) use (c) => c.int(PARK_AT[k]));
+    }
+    return Option::None;
+}
+
+/// A function that the program or the runtime calls and neither has: what is machine code
+/// elsewhere, and the two of C's that work on floats. Nothing for one that `wasi.coil` has.
+fn own_graph(string name) -> Result<Option<Graph>, string> {
+    let w = Width::I64;
+    if name == "fmod" || name == "pow" {
+        let c = Code::new([Width::F64, Width::F64]);
+        c.ret(c.float(c.call(SHIM + name, [c.bits(0), c.bits(1)])));
+        return Result::Ok(Option::Some(c.finish(Width::F64)?));
+    }
+    // One thread is all there is.
+    if name == "coil_atomic_add" {
+        let c = Code::new([w, w]);
+        let was = c.load(0, 0);
+        c.store(0, 0, c.op(Binary::Add, was, 1));
+        c.ret(was);
+        return Result::Ok(Option::Some(c.finish(w)?));
+    }
+    if name == "coil_atomic_cas" {
+        let c = Code::new([w, w, w]);
+        let was = c.load(0, 0);
+        c.store(0, 0, c.pick(c.op(Binary::Eq, was, 1), 2, was));
+        c.ret(was);
+        return Result::Ok(Option::Some(c.finish(w)?));
+    }
+    return Result::Ok(Option::None);
+}
+
+/// The bytes of data `name`, if the module has such of its own.
+fn own_data(string name) -> Option<Vec<byte>> {
+    if name != POWERS {
+        return Option::None;
+    }
+    let out: Vec<byte> = [];
+    for n in POW_TABLES {
+        for k in 0..8 {
+            out.push((n >> 8 * k & 255) as byte);
+        }
+    }
+    return Option::Some(out);
+}
+
+/// The names `rt.coil` has for functions of C: each with the function that it is.
+fn shims(Vec<string> names) -> Vec<(string, string)> {
+    let out: Vec<(string, string)> = [];
+    for name in names {
+        if name.starts_with(SHIM) {
+            let of = slice_bytes(name, SHIM.len(), name.len()).unwrap_or("");
+            if of != "fmod" && of != "pow" {
+                out.push((of, name));
+            }
+        }
+    }
+    return out;
+}
+
+/// The functions of the text of the runtime that only a module of WebAssembly calls.
+fn own_names(string source) -> Vec<string> {
+    let out: Vec<string> = [];
+    for own in [SHIM, PARK] {
+        let parts = source.split("\n    fn " + own.split("::")[1]);
+        for k in 1..parts.len() {
+            out.push(own + parts[k].split("(")[0]);
+        }
+    }
+    return out;
+}
+
+/// `_start`: `memory` for the runtime, then what `main` does elsewhere (`start::main_graph`).
+/// `code` is the word of the program's code, and `ends` what comes after it, with the context and
+/// the limit of the stack. `first` goes before it with the same, and may be all there is. With `calls` the host
+/// goes on with the module after a start without a panic.
+fn module_start(
+    bool calls,
+    fn(Code, int, int) -> unit first,
+    fn(Code) -> int code,
+    fn(Code, int, int) -> int ends,
+) -> Result<Graph, string> {
+    let c = Code::new(Vec::new());
+    let state = c.push(Node::Address(STATE));
+    c.store(state, STATE_BREAK, c.push(Node::Address(HEAP)));
+    c.store(state, STATE_END, c.with(Binary::Shl, c.call("coil_wasm_pages", Vec::new()), 16));
+    let ctx = c.push(Node::Address("coil_rt_ctx"));
+    let ready = c.call(SHIM + "start", [ctx]);
+    let go = c.label();
+    let fail = c.label();
+    c.branch(c.with(Binary::Ne, ready, 0), go, fail);
+    c.at(fail);
+    let _ = c.call(SHIM + "exit", [c.int(1)]);
+    c.ret(c.int(0));
+    c.at(go);
+    let here = c.push(Node::StackSlot(16));
+    let limit = c.with(Binary::Sub, here, BUDGET);
+    c.store(ctx, CTX_STACK_LIMIT, limit);
+    first(c, ctx, limit);
+    let _ = c.push(Node::Call(code(c), [ctx, c.int(0)], Width::I64));
+    if calls {
+        let stays = c.label();
+        let stops = c.label();
+        c.branch(c.with(Binary::Ne, c.load(ctx, CTX_BAIL), 0), stops, stays);
+        c.at(stays);
+        let _ = c.call(SHIM + "embed", [ctx]);
+        c.ret(c.int(0));
+        c.at(stops);
+    }
+    let failed = ends(c, ctx, limit);
+    // A page that drives a program without frames goes on, and there is nothing to run.
+    let page = c.op(
+        Binary::And,
+        c.with(Binary::Xor, failed, 1),
+        c.call(SHIM + "driven", Vec::new()),
+    );
+    let gone = c.label();
+    let over = c.label();
+    c.branch(c.with(Binary::Ne, page, 0), over, gone);
+    c.at(gone);
+    let _ = c.call(SHIM + "exit", [failed]);
+    c.jump(over, Vec::new());
+    c.at(over);
+    c.ret(c.int(0));
+    return c.finish(Width::Void);
+}

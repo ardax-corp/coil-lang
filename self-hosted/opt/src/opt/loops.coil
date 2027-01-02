@@ -788,13 +788,13 @@ impl Mover {
             Op::Call {
                 hi,
                 more: _,
-                target: _,
-                args,
+                target,
+                args: _,
             } => early &&
                  hi.is_none() &&
-                 holds(self.f.sets.pure_calls, i.dest) &&
                  self.is_number(i.dest) &&
-                 (changes == 0 || self.are_numbers(args)),
+                 self.world.answer_of(target).unwrap_or(changes) & changes == 0 &&
+                 self.world.answer_of(target).is_some(),
             Op::HostInvoke {
                 hi,
                 id,
@@ -991,9 +991,6 @@ fn lets_go_only(Option<Func> pad) -> bool {
 
 /// What is known of the value `from` holds for `to`.
 fn copy_facts(Func f, int from, int to) {
-    if holds(f.sets.pure_calls, from) {
-        f.sets.pure_calls.push(to);
-    }
     if holds(f.sets.invariant_loads, from) {
         f.sets.invariant_loads.push(to);
     }
