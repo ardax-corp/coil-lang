@@ -1,0 +1,49 @@
+// library sum of examples/sum.c
+// prints 1021 1223 2 3 6 1 100 0\n
+use io::sync::println;
+use string::format;
+
+extern struct Point {
+    x: int32,
+    y: int32,
+};
+
+extern struct Flag {
+    at: Point,
+    on: bool,
+};
+
+extern "sum" {
+    fn flags_sum(Vec<Flag> f, int n) -> int;
+    fn flags_flip(Vec<Flag> f, int n, int skip);
+    fn point_make(int x, int y) -> Point;
+}
+
+fn main() {
+    let v = Vec::from(
+        [
+            { at: { x: 1, y: 2 }, on: false },
+            { at: { x: 3, y: 4 }, on: true },
+            { at: { x: 5, y: 6 }, on: false },
+        ],
+    );
+    let kept = v[0];
+    let a = flags_sum(v, 3);
+    flags_flip(v, 3, 1);
+    let b = flags_sum(v, 3);
+    let p = point_make(100, 200);
+    let e: Vec<Flag> = Vec::new();
+    let _ = println(
+        format(
+            "%i %i %i %i %i %i %i %i",
+            a,
+            b,
+            v[0].at.x,
+            v[1].at.x,
+            v[2].at.x,
+            kept.at.x,
+            p.x,
+            flags_sum(e, 0),
+        ),
+    );
+}

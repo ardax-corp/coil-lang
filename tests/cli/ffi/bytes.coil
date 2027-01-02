@@ -1,0 +1,92 @@
+// library sum of examples/sum.c
+// prints nothing
+use ffi::types::{Bytes, ConstBytes, Float32Buf};
+use string::{format, to_bytes};
+
+extern "sum" {
+    fn sum_bytes(ConstBytes buf, int n) -> int;
+    fn copy_bytes(Bytes dst, ConstBytes src, int n);
+    fn fill_bytes(bytes buf, int n, int v);
+    fn scale_ints(Vec<int> xs, int n, int k);
+    fn sum_array(Vec<int> xs, int n) -> int;
+    fn scale_doubles(Vec<float> xs, int n, float k);
+    fn scale_floats(Bytes xs, int n, float32 k);
+    fn sum_floats(ConstBytes xs, int n) -> float;
+}
+
+fn main() {
+    if sum_bytes(format("%s%s", "AB", "C"), 3) != 65 + 66 + 67 {
+        panic "string view failed";
+    }
+    let v: Vec<byte> = to_bytes("ab");
+    if sum_bytes(v, 2) != 97 + 98 || v[0] != (97 as byte) {
+        panic "Vec<byte> view failed";
+    }
+    fill_bytes(v, 2, 120);
+    if v[0] != (120 as byte) || v[1] != (120 as byte) {
+        panic "Bytes write failed";
+    }
+    let d: Vec<byte> = to_bytes("..");
+    copy_bytes(d, "yz", 2);
+    if d[0] != (121 as byte) || d[1] != (122 as byte) {
+        panic "Bytes copy failed";
+    }
+    copy_bytes(d, d, 2);
+    if d[0] != (121 as byte) || d[1] != (122 as byte) {
+        panic "same-array copy failed";
+    }
+    let xs = [1, 2, 3];
+    scale_ints(xs, 3, 10);
+    if xs[0] != 10 || xs[2] != 30 || sum_array(xs, 3) != 60 {
+        panic "Vec<int> write-back failed";
+    }
+    // A number array is lent in place: the callee's writes are the array's,
+    // and a copy made before the call keeps its values.
+    let fs = [1.5, 2.5];
+    let before = fs;
+    scale_doubles(fs, 2, 2.0);
+    if fs[0] != 3.0 || fs[1] != 5.0 || before[0] != 1.5 {
+        panic "Vec<float> write failed";
+    }
+    let big = Vec::new();
+    let i = 0;
+    while i < 1000 {
+        big.push(0);
+        i = i + 1;
+    }
+    big[999] = 7;
+    scale_ints(big, 1000, 3);
+    if big[999] != 21 || sum_array(big, 1000) != 21 {
+        panic "large Vec<int> write failed";
+    }
+    // A Float32Buf is a C `float *` through a byte parameter.
+    let f = Float32Buf::from([1.5, -2.0, 0.25]);
+    scale_floats(f.bytes(), f.len(), 4.0);
+    if f.get(0) != 6.0 || f.get(1) != -8.0 || f.get(2) != 1.0 || sum_floats(f.bytes(), 3) != -1.0 {
+        panic "Float32Buf as float* failed";
+    }
+    // A function returning an `Option` / `Result` around an extern's int
+    // result: the int cannot hold the buffer, so the caller does not share
+    // it and the `Bytes` write reaches it.
+    let w: Vec<byte> = to_bytes("..");
+    if fill_and_sum(w) != Some(2 * 119) || w[0] != (119 as byte) {
+        panic "Bytes write behind an Option result failed";
+    }
+    if fill_checked(w) != Ok(2 * 118) || w[1] != (118 as byte) {
+        panic "Bytes write behind a Result result failed";
+    }
+}
+
+fn fill_and_sum(Vec<byte> buf) -> Option<int> {
+    fill_bytes(buf, 2, 119);
+    return Some(sum_bytes(buf, 2));
+}
+
+fn fill_checked(Vec<byte> buf) -> Result<int, string> {
+    fill_bytes(buf, 2, 118);
+    let n = sum_bytes(buf, 2);
+    if n < 0 {
+        return Err("negative");
+    }
+    return Ok(n);
+}

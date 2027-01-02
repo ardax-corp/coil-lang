@@ -1,0 +1,35 @@
+// library sum of examples/sum.c
+// prints nothing
+use ffi::types::ConstBytes;
+use string::{format, to_bytes};
+
+extern "sum" {
+    fn sum_bytes(ConstBytes data, int n) -> int;
+    fn sum_bytes_after_cb(ConstBytes data, int n, fn(int n) -> int cb) -> int;
+}
+
+fn churn(int n) -> int {
+    let i = 0;
+    let keep = "";
+    while i < 20000 {
+        keep = format("%i-%i", i, n);
+        i = i + 1;
+    }
+    return keep.len();
+}
+
+fn main() {
+    let s = format("%s%s", "AB", "C");
+    if sum_bytes(s, 3) != 65 + 66 + 67 {
+        panic "string view failed";
+    }
+    let v: Vec<byte> = to_bytes("ab");
+    let m = sum_bytes(v, 2);
+    if m != 97 + 98 || v[0] != (97 as byte) {
+        panic "Vec<byte> view failed";
+    }
+    let k = sum_bytes_after_cb(format("%s%s", "xy", "z"), 3, churn);
+    if k != 120 + 121 + 122 {
+        panic "view did not survive the callback";
+    }
+}

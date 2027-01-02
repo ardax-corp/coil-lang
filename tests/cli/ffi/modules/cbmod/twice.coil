@@ -1,0 +1,11 @@
+extern "sum" {
+    fn apply_cb(fn(int x) -> int cb, int x) -> int;
+}
+
+fn double(int x) -> int {
+    return x * 2;
+}
+
+fn run(int x) -> int {
+    return apply_cb(double, x);
+}

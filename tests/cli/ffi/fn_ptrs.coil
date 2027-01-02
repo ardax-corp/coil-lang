@@ -1,0 +1,49 @@
+// library sum of examples/sum.c
+// prints 6 42 2.5 42 5 2\n
+use io::sync::println;
+use string::format;
+
+extern struct Point {
+    x: int32,
+    y: int32,
+};
+
+type Add3 = extern fn(int a, int32 b, int32 c) -> int;
+
+type Half = extern fn(float x) -> float;
+
+type Hit = extern fn();
+
+type Area = extern fn(Point p) -> int;
+
+type Names = extern fn(readonly Vec<string> names, int n) -> int;
+
+extern "sum" {
+    fn fp_lookup(string name) -> ptr;
+    fn fp_hit_count() -> int;
+    #[symbol("fp_lookup")]
+    fn fp_find(string name) -> Add3;
+}
+
+fn main() {
+    let add = fp_lookup("add3") as Add3;
+    let half: extern fn(float x) -> float = fp_lookup("half") as Half;
+    let hit = fp_lookup("hit") as Hit;
+    let area = fp_lookup("area") as Area;
+    let names = fp_lookup("names") as Names;
+    hit();
+    hit();
+    let p: Point = { x: 6, y: 7 };
+    let ns: Vec<string> = ["ab", "cde"];
+    let _ = println(
+        format(
+            "%i %i %v %i %i %i",
+            fp_find("add3")(1, 2, 3),
+            add(40, 1, 1),
+            half(5.0),
+            area(p),
+            names(ns, 2),
+            fp_hit_count(),
+        ),
+    );
+}

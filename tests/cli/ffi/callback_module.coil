@@ -1,0 +1,9 @@
+// library sum of examples/sum.c
+// prints nothing
+use cbmod::twice::run;
+
+fn main() {
+    if run(21) != 42 {
+        panic "callback through a module failed";
+    }
+}

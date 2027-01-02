@@ -157,7 +157,7 @@ def main():
         if args.wasm and not args.paths:
             right = hosts(coil, stdlib) and right
     if args.what in (None, "cli"):
-        right = cli(coil, stdlib, args.paths or ["tests/cli"]) and right
+        right = cli(coil, stdlib, args.paths or sorted(f.relative_to(REPO).as_posix() for f in (REPO / "tests/cli").glob("*.coil"))) and right
     sys.exit(not right)
 
 

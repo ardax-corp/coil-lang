@@ -1,0 +1,17 @@
+extern struct Point {
+    x: int32,
+    y: int32,
+};
+
+extern struct Flag {
+    at: Point,
+    on: bool,
+};
+
+extern "sum" {
+    fn flag_fill(mut Flag f, int x);
+}
+
+fn origin() -> Flag {
+    return { at: { x: 0, y: 0 }, on: false };
+}

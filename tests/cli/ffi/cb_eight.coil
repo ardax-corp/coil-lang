@@ -1,0 +1,28 @@
+// library sum of examples/sum.c
+// prints nothing
+extern "sum" {
+    fn apply_cb8(fn(int a, float b, float32 c, int d, bool e, int f, int g, int h) -> float cb) -> float;
+    fn apply_f32_cb(fn(float32 a, float32 b) -> float32 cb, float32 a, float32 b) -> float32;
+}
+
+fn eight(int a, float b, float32 c, int d, bool e, int f, int g, int h) -> float {
+    let k = if e {
+        100
+    } else {
+        0
+    };
+    return (a + d + f + g + h + k) as float + b + c as float;
+}
+
+fn mul(float32 a, float32 b) -> float32 {
+    return a * b;
+}
+
+fn main() {
+    if apply_cb8(eight) != 125.0 {
+        panic "eight-parameter callback failed";
+    }
+    if apply_f32_cb(mul, 1.5, 0.25) != 0.375 {
+        panic "float32 callback failed";
+    }
+}

@@ -1,0 +1,32 @@
+// library c of examples/sum.c
+// prints 4\n
+use io::sync::println;
+use string::format;
+
+extern struct Holder {
+    a: uint8,
+    b: uint8,
+    c: uint8,
+    d: uint8,
+    name: string,
+};
+
+extern "c" {
+    #[symbol("memcpy")]
+    fn cb_address(fn(ptr a, ptr b) -> int cb, int src, int n) -> int;
+    #[symbol("qsort")]
+    fn qsort_holder(readonly Holder base, int n, int size, int cmp);
+}
+
+static let calls: int = 0;
+
+fn cmp(ptr a, ptr b) -> int {
+    calls = calls + 1;
+    return 0;
+}
+
+fn main() {
+    let h: Holder = { a: 4, b: 3, c: 2, d: 1, name: "x" };
+    qsort_holder(h, 4, 1, cb_address(cmp, 0, 0));
+    let _ = println(format("%i", calls));
+}

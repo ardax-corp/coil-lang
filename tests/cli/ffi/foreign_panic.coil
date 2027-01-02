@@ -1,0 +1,17 @@
+// library fthread of examples/foreign_thread.c
+// ends with panic: boom on a foreign thread
+extern "fthread" {
+    fn call_on_thread(fn(int x) -> int cb, int x) -> int;
+}
+
+fn boom(int x) -> int {
+    if x > 2 {
+        panic "boom on a foreign thread";
+    }
+    return x;
+}
+
+fn main() {
+    call_on_thread(boom, 3);
+    panic "not reached";
+}

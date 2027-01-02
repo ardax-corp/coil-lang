@@ -1,0 +1,26 @@
+// library sum of examples/sum.c
+// prints nothing
+extern "sum" {
+    #[owned(free = "sum_free")]
+    fn owned_greeting(string name) -> string;
+    #[owned]
+    fn owned_plain(string name) -> string;
+    fn sum_free(ptr p);
+    fn sum_free_count() -> int;
+}
+
+fn main() {
+    let i = 0;
+    while i < 1000 {
+        if owned_greeting("coil") != "hello, coil" {
+            panic "owned string copy failed";
+        }
+        i = i + 1;
+    }
+    if sum_free_count() != 1000 {
+        panic "owned string not freed with sum_free";
+    }
+    if owned_plain("x") != "plain x" || sum_free_count() != 1000 {
+        panic "#[owned] with free failed";
+    }
+}

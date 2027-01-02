@@ -1,0 +1,116 @@
+// Programs that call C. Each of `ffi` says in its first line which library it calls and of what
+// file that is, and in its second what it prints or how it ends. `coil` runs each as it is,
+// optimized and not, and as a program that has the library in it.
+use cli::bench::{Folder, Ran, finished, with_library};
+use env::var;
+use io::file::read_text;
+use io::fs::list_dir;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+/// The C compiler here.
+fn cc() -> string {
+    return var("CC").ok() ??
+           (if target::os() == "windows" {
+        "gcc"
+    } else {
+        "cc"
+    });
+}
+
+fn must(Ran r) {
+    if !r.is_fine() {
+        panic r.told();
+    }
+}
+
+/// Makes the library `name` of the C file `from` in `f`, as one to open and one to link.
+fn library(Folder f, string name, string from) {
+    f.holds(name + ".c", read_text(from).unwrap_or(""));
+    let file = if target::os() == "windows" {
+        name + ".dll"
+    } else if target::os() == "macos" {
+        "lib" + name + ".dylib"
+    } else {
+        "lib" + name + ".so"
+    };
+    must(
+        finished(f.starts(cc(), ["-shared", "-fPIC", "-O2", "-o", file, name + ".c", "-lpthread"])),
+    );
+    must(finished(f.starts(cc(), ["-c", "-fPIC", "-O2", "-o", name + ".o", name + ".c"])));
+    must(finished(f.starts("ar", ["rcs", "lib" + name + ".a", name + ".o"])));
+}
+
+/// What is wrong with the program in the file `name`, or nothing.
+fn wrong(string name) -> string {
+    let source = read_text("tests/cli/ffi/" + name).unwrap_or("");
+    let lines = source.split("\n");
+    let words = lines[0].split(" ");
+    let want = lines[1].slice(3, lines[1].len()).unwrap_or("");
+    let f = Folder::new("ffi");
+    f.holds("main.coil", source);
+    for module in ["cbmod/twice.coil", "geom/shapes.coil"] {
+        f.holds(module, read_text("tests/cli/ffi/modules/" + module).unwrap_or(""));
+    }
+    let trust: Vec<string> = ["--allow-libc"];
+    if words[2] != "c" {
+        library(f, words[2], words[4]);
+        trust = ["--allow-dload", words[2], "--dload-trusted", words[2], "--ffi-search-path", "."];
+    }
+    let out: Vec<string> = [];
+    for level in ["-O0", "-O2"] {
+        let args: Vec<string> = ["run", "--root", ".", level, "main.coil"];
+        for t in trust {
+            args.push(t);
+        }
+        out.push(differs(f.ran(with_library(args)), want));
+    }
+    let args: Vec<string> = ["package", "--root", ".", "main.coil", "-o", "app"];
+    for t in trust {
+        args.push(t);
+    }
+    if words[2] != "c" {
+        args.push("--link-static");
+        args.push(words[2] + "=lib" + words[2] + ".a");
+    }
+    let made = f.ran(with_library(args));
+    out.push(
+        if made.is_fine() {
+            differs(finished(f.starts(f.at("app"), [])), want)
+        } else {
+            made.told()
+        },
+    );
+    return out.join("");
+}
+
+/// How `r` is not as `want` says, or nothing.
+fn differs(Ran r, string want) -> string {
+    let same = if want == "prints nothing" {
+        r.code == 0 && r.out == ""
+    } else if want.starts_with("prints") {
+        r.code == 0 && "prints " + r.out.replace_all("\n", "\\n") == want
+    } else {
+        r.code != 0 && r.err.starts_with(want.replace_all("ends with ", ""))
+    };
+    return if same {
+        ""
+    } else {
+        want + "\n" + r.told() + "\n"
+    };
+}
+
+test("each does what it says") {
+    let out: Vec<string> = [];
+    let count = 0;
+    for entry in list_dir("tests/cli/ffi")? {
+        if entry.ends_with(".coil") {
+            count += 1;
+            let said = wrong(entry);
+            if said != "" {
+                out.push(entry + ": " + said);
+            }
+        }
+    }
+    assert!(count > 20 && out.len() == 0, out.join("\n"));
+}

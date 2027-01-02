@@ -1,0 +1,23 @@
+// library sum of examples/sum.c
+// prints 4950\n
+use io::sync::println;
+use string::format;
+
+extern "sum" {
+    fn sum(int a, int b) -> int;
+}
+
+#[inline(never)]
+fn total(int n) -> int {
+    let t = 0;
+    let i = 0;
+    while i < n {
+        t = sum(t, i);
+        i = i + 1;
+    }
+    return t;
+}
+
+fn main() {
+    let _ = println(format("%i", total(100)));
+}

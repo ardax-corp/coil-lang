@@ -1,0 +1,25 @@
+// library sum of examples/sum.c
+// prints nothing
+use thread::{join, spawn};
+
+extern "sum" {
+    fn sum(int a, int b) -> int;
+}
+
+fn work() -> int {
+    return sum(40, 2);
+}
+
+fn main() {
+    let t = match spawn(fn () => work()) {
+        Result::Ok(t) => t,
+        Result::Err(_) => panic "spawn failed",
+    };
+    let r = match join(t) {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic "the thread's extern call failed",
+    };
+    if r + sum(0, 0) != 42 {
+        panic "wrong sum";
+    }
+}

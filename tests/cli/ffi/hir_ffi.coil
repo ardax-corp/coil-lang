@@ -1,0 +1,22 @@
+// library sum of examples/sum.c
+// prints nothing
+extern "sum" {
+    fn sum(int a, int b) -> int;
+    fn get_doubler() -> ptr;
+}
+
+fn keep(ptr p) -> ptr {
+    return p;
+}
+
+fn main() {
+    let p = keep(get_doubler());
+    let q = p;
+    if sum(sum(1, 2), sum(19, 20)) != 42 {
+        panic "sum failed";
+    }
+    let n = 1 + sum(40, 1);
+    if n != 42 {
+        panic "nested sum failed";
+    }
+}

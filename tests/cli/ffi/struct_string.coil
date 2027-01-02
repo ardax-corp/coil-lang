@@ -1,0 +1,21 @@
+// library y of tests/cli/ffi/struct_string.c
+// prints 4 abc 5 lit [] 0\n
+use io::sync::println;
+use string::format;
+
+extern struct Txt {
+    name: string,
+    k: int,
+};
+
+extern "y" {
+    fn txt(Txt t) -> Txt;
+    fn txt_named(int k) -> Txt;
+}
+
+fn main() {
+    let q = txt({ name: "abc", k: 3 });
+    let l = txt_named(5);
+    let z = txt_named(0);
+    let _ = println(format("%i %s %i %s [%s] %i", q.k, q.name, l.k, l.name, z.name, z.name.len()));
+}
