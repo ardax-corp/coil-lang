@@ -3162,6 +3162,15 @@ impl Checker {
             },
         );
         if let ItemKind::Function(f) = item.kind {
+            if f.is_static {
+                self.report(
+                    "E0119",
+                    "`static fn` is only allowed inside an `impl` block",
+                    item.start,
+                    item.end,
+                    Option::Some("declare static methods as `impl Class { static fn ... }`"),
+                );
+            }
             if f.name.text == "drop" {
                 self.report(
                     "E0126",
@@ -4557,6 +4566,20 @@ impl Checker {
                             name + "` instead",
                         ),
                     );
+                } else if path.segments.len() == 1 && x.of.is_none() && !self.native {
+                    let given: Vec<Ty> = [];
+                    for _ in x.type_params {
+                        given.push(Ty::Unknown);
+                    }
+                    if !self.wrong_type(name, given, x.target) && self.has_no_impl(name) {
+                        self.report(
+                            "E0119",
+                            "Cannot add inherent methods to the builtin type `" + name + "`",
+                            item.start,
+                            item.end,
+                            Option::Some("declare a trait and implement it for `" + name + "`"),
+                        );
+                    }
                 }
             }
             if self.module == 0 {
@@ -18877,6 +18900,14 @@ impl Checker {
             t.end,
             Option::None,
         );
+    }
+
+    /// Whether `name` is a type of the language itself, to which no methods are added.
+    fn has_no_impl(string name) -> bool {
+        return !self.names.classes.contains(name) &&
+               !self.names.enums.contains(name) &&
+               !self.names.others.contains(name) &&
+               (name == "Vec" || name == "string" || scalar(name).is_some());
     }
 
     /// Reports `t`, which is `name` with the type arguments `args`, if there is no

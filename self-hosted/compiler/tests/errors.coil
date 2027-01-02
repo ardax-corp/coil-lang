@@ -1068,3 +1068,18 @@ test("constants and statics of a class, and names for types") {
     );
     assert!(errors("type P<T> = (T, T); fn f(P<int> p) -> int { return p[0]; }") == "");
 }
+
+test("methods of what has none") {
+    assert!(errors("impl Nope { pub fn a() -> int { return 1; } }") == "E0110 Unknown type `Nope`");
+    assert!(
+        errors("impl int { pub fn a() -> int { return 1; } }") ==
+        "E0119 Cannot add inherent methods to the builtin type `int`",
+    );
+    assert!(
+        errors("class Box<T> { pub v: T, } impl Box<A, B> { pub fn a() -> int { return 1; } }") ==
+        "E0119 Type constructor `Box` expects 1 type arguments, got 2",
+    );
+    assert!(
+        errors("static fn f() { }") == "E0119 `static fn` is only allowed inside an `impl` block",
+    );
+}
