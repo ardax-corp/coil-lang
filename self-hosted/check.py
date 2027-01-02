@@ -154,7 +154,8 @@ def main():
     if args.what in (None, "packages"):
         right = not packages(coil, roots)
     if args.what in (None, "corpus"):
-        every = sorted(f.relative_to(REPO).as_posix() for f in (REPO / "tests").iterdir() if f.is_dir() and f.name != "cli")
+        every = sorted(f.relative_to(REPO).as_posix() for f in (REPO / "tests").iterdir()
+                       if f.name != "cli" and any(f.rglob("*.coil")))
         right = corpus(coil, stdlib, args.paths or every, args.wasm) and right
         if args.wasm and not args.paths:
             right = hosts(coil, stdlib) and right
