@@ -10,6 +10,7 @@ use io::fs::{list_dir, remove_dir_all};
 use native::code::Code;
 use native::crew::Crew;
 use native::crew::Orders;
+use native::marked::Marked;
 use native::shapes::scaled;
 use native::shapes::shaped;
 use string::format;
@@ -60,6 +61,7 @@ fn code_of(int threads, string folder) -> Out {
         threads,
         folder,
         false,
+        false,
     );
     let crew = Crew::new(
         how,
@@ -104,6 +106,51 @@ test("the code is the same out of the folder") {
     }
     assert!(files_in(folder) == files);
     let _ = remove_dir_all(folder);
+}
+
+/// A function that has `n` values at the same time.
+fn together(int n) -> Graph {
+    let c = Code::new([Width::I64]);
+    let all: Vec<int> = [];
+    for k in 0..n {
+        all.push(c.op(Binary::Mul, 0, c.with(Binary::Add, 0, k * 1000 + 1)));
+    }
+    let v = 0;
+    for x in all {
+        v = c.op(Binary::Xor, c.with(Binary::Add, v, 7), x);
+    }
+    c.ret(v);
+    return whole(c);
+}
+
+shared class Counted {
+    pub of: Vec<(string, int)>,
+}
+
+test("what has no register is counted") {
+    let found = new Counted([]);
+    let how = new Orders(
+        Option::Some(TargetSpec::parse("x86_64").ok() ?? panic "no target"),
+        false,
+        1,
+        "",
+        false,
+        true,
+    );
+    let crew = Crew::new(how, fn (string _, Body _) => Result::Ok(0));
+    crew.told = Option::Some(
+        fn (int _, string symbol, Marked code) use (found) {
+            found.of.push((symbol, code.spilled));
+        },
+    );
+    fine(crew.add("few", "few", together(4)));
+    fine(crew.add("many", "many", together(40)));
+    fine(crew.finish());
+    assert!(found.of.len() == 2);
+    assert!(found.of[0] == ("few", 0));
+    let (_, many) = found.of[1];
+    // There are 16 registers.
+    assert!(many >= 24, many.show());
 }
 
 fn count(Graph g, Binary op) -> int {

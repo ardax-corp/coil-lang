@@ -126,7 +126,7 @@ fn program_object(
             m.rename(of, name);
         }
     }
-    put_program(how, m, l, runtime, keep, Option::None, Option::None)?;
+    put_program(how, m, l, runtime, keep, Option::None, Option::None, Option::None)?;
     return m.finish();
 }
 
@@ -158,6 +158,7 @@ fn program_debugged(
         fn (string _) => Kept::nowhere(),
         Option::Some(debug),
         Option::None,
+        Option::None,
     )?;
     return m.finish_told(debug.lines, debug.scopes, debug.sites);
 }
@@ -172,7 +173,7 @@ fn program_image(
     string -> Kept keep,
 ) -> Result<Plan, string> {
     let m = Module::image(machine)?;
-    put_program(how, m, l, runtime, keep, Option::None, Option::None)?;
+    put_program(how, m, l, runtime, keep, Option::None, Option::None, Option::None)?;
     return m.plan(page);
 }
 
@@ -187,8 +188,28 @@ fn program_watched(
     Stops stops,
 ) -> Result<Plan, string> {
     let m = Module::image(machine)?;
-    put_program(how, m, l, runtime, keep, Option::None, Option::Some(stops))?;
+    put_program(how, m, l, runtime, keep, Option::None, Option::Some(stops), Option::None)?;
     return m.plan(page);
+}
+
+/// How many values the functions of a program have on the stack, each with its name.
+shared class Spills {
+    pub of: Vec<(string, int)>,
+}
+
+/// The same with the code of `program_image`. The functions of the runtime are not counted.
+fn program_counted(
+    Orders how,
+    Machine machine,
+    int page,
+    Linked l,
+    Section runtime,
+    string -> Kept keep,
+) -> Result<(Plan, Vec<(string, int)>), string> {
+    let m = Module::image(machine)?;
+    let spills = new Spills([]);
+    put_program(how, m, l, runtime, keep, Option::None, Option::None, Option::Some(spills))?;
+    return Result::Ok((m.plan(page)?, spills.of));
 }
 
 /// Puts the code and the data of `l` in `m`, with the functions of `runtime` it uses.
@@ -202,6 +223,7 @@ fn put_program(
     string -> Kept keep,
     Option<Debug> debug,
     Option<Stops> stops,
+    Option<Spills> spills,
 ) -> Result<unit, string> {
     let facts = facts_of(l);
     let outside = Outside::of(l, m.machine);
@@ -248,9 +270,11 @@ fn put_program(
     };
     let program = Program::of(l, facts, outside, kit);
     let needs = Gathered::new(outside);
+    let own_how = how;
+    own_how.counts = spills.is_some();
     let taken = Option::Some(fn (string symbol, Graph g) use (m) => m.graph(symbol, g));
     let crew = Crew::new(
-        how,
+        own_how,
         fn (string symbol, Code code) use (m) => m.define_compiled(symbol, code),
     );
     crew.graphs = taken;
@@ -264,6 +288,19 @@ fn put_program(
         crew.told = Option::Some(
             fn (int id, string symbol, Marked code) use (d) {
                 d.tell(id, symbol, code);
+            },
+        );
+    }
+    if let Option::Some(s) = spills {
+        let names: HashMap<string, string> = HashMap::new();
+        for i in 0..l.section.bodies.len() {
+            names.insert(body_name(i), l.section.bodies[i].name);
+        }
+        crew.told = Option::Some(
+            fn (int _, string symbol, Marked code) use (s, names) {
+                if let Option::Some(name) = names.get(symbol) {
+                    s.of.push((name, code.spilled));
+                }
             },
         );
     }

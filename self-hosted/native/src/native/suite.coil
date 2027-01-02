@@ -29,11 +29,13 @@ use native::contracts::has_contracts;
 use native::examples::Example;
 use native::examples::Mode;
 use native::examples::examples_of;
+use native::headers::budgets;
 use native::headers::codes;
 use native::headers::for_cell;
 use native::headers::has_issue;
 use native::headers::has_needs;
 use native::headers::old_spelling;
+use native::headers::past;
 use native::headers::told;
 use native::headers::unescaped;
 use native::hosted::Hosted;
@@ -62,7 +64,9 @@ use native::runtimes::Runtimes;
 use native::system::page_size;
 use native::system::scratch;
 use string::{format, from_bytes, slice_bytes, to_bytes};
-use syntax::report::{Form, quoted};
+use syntax::ast::Item;
+use syntax::report::Form;
+use syntax::report::quoted;
 use target;
 use text::{Joined, Searchable, Text};
 
@@ -724,14 +728,17 @@ impl Suite {
     /// The program of `file` with this text, and with tests of its contracts.
     pub fn made(string file, string source) -> Result<Linked, string> {
         let make = self.make;
+        let tries = self.tries;
         let find = fn (string path) use (make, file) => make.text_at(file, path);
-        let more = contract_tests(source, find, self.tries);
-        let made = self.make.linked_text(file, source + more);
-        if made.is_err() && more != "" {
-            // A macro may have changed the functions: the file's own tests still run.
-            return self.make.linked_text(file, source);
-        }
-        return made;
+        make.behind = Option::Some(
+            fn (Vec<Item> items, fn(int, int) -> string said) use (find, tries) => contract_tests(
+                items,
+                said,
+                find,
+                tries,
+            ),
+        );
+        return make.linked_text(file, source);
     }
 
     /// Compiles `file` and runs its tests. `at` is what the names of its files in the
@@ -803,9 +810,36 @@ impl Suite {
             let code = self.runtimes.object(l, self.make.faster)?;
             return Result::Ok(Ready::Module(Hosted::new(code, self.host)));
         }
+        let libraries = self.opened(l, file)?;
+        let program = loaded(self.runtimes.image(l, self.make.faster, page_size())?)?;
+        program.libraries = libraries;
+        return Result::Ok(Ready::Here(program));
+    }
+
+    /// Opens the libraries of the program of `file`, and says which.
+    fn opened(Linked l, string file) -> Result<Vec<string>, string> {
         let libraries = self.libraries.to_open(l, file)?;
         open_libraries(libraries)?;
-        let program = loaded(self.runtimes.image(l, self.make.faster, page_size())?)?;
+        return Result::Ok(libraries);
+    }
+
+    /// The same, where the functions have no more values on the stack than the `// @spills` of
+    /// `source` allow. Those are for the code as it is made without other wishes.
+    fn within(Linked l, string source, string file) -> Result<Ready, string> {
+        let most = budgets(source)?;
+        if most.len() == 0 ||
+           !self.make.faster ||
+           !self.make.is_plain() ||
+           self.cells.len() > 0 ||
+           !self.runtimes.counts() {
+            return self.ready(l, file);
+        }
+        let libraries = self.opened(l, file)?;
+        let (plan, counts) = self.runtimes.counted(l, true, page_size())?;
+        if let Option::Some(why) = past(most, counts) {
+            raise why;
+        }
+        let program = loaded(plan)?;
         program.libraries = libraries;
         return Result::Ok(Ready::Here(program));
     }
@@ -845,7 +879,7 @@ impl Suite {
                 Result::Err(said) => as_a_whole(false, "", said),
             };
         }
-        let program = match self.ready(l, file) {
+        let program = match self.within(l, source, file) {
             Result::Ok(program) => program,
             Result::Err(why) => {
                 return as_a_whole(false, why, "");

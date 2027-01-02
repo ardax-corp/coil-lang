@@ -173,7 +173,11 @@ process, which has the runtime already, and nothing on the disk changes. It take
 `--contract-runs`, `--json`, `--seed`, `-j` and `-v`. A line, or the whole function when it is
 the line where that begins or the one above, stays as it is with `// coil:no-mutate`.
 
-It does not have `// @spills`, and contract tests of a function that an attribute macro wrote.
+`// @spills FUNCTION MOST` in a file of tests says how many values the function may have on the
+stack because no register is left. A value counts once in each block where that is so, and a
+register once for each call that it is kept around. It is looked at with `--opt` on x86-64 Linux,
+where the code is made without `--cell`, `--coverage` or another memory strategy. (The Rust
+compiler counts the moves to and from the stack instead.)
 
 ## For a program in C
 

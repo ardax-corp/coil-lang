@@ -1,6 +1,7 @@
 // What the comments a file of tests begins with say: `// @output 3`, `// @expected E0209`,
 // `// @xfail CELL #ISSUE WHY`. The case of a name does not matter, nor a colon after it.
-use string::{from_bytes, to_bytes};
+use conv::parse_int;
+use string::{format, from_bytes, to_bytes};
 use target;
 use text::{Searchable, Text};
 
@@ -197,4 +198,49 @@ fn has_needs(string source, bool hosted) -> Result<bool, string> {
         }
     }
     return Result::Ok(true);
+}
+
+/// Each `// @spills FUNCTION MOST` of `source`: how many values the function may have on the
+/// stack, one that is there in two blocks counted twice.
+fn budgets(string source) -> Result<Vec<(string, int)>, string> {
+    let out: Vec<(string, int)> = [];
+    for line in told(source, "spills") {
+        let words: Vec<string> = [];
+        for word in line.trim().split(" ") {
+            if word != "" {
+                words.push(word);
+            }
+        }
+        let most = if words.len() == 2 {
+            parse_int(words[1]).unwrap_or(-1)
+        } else {
+            -1
+        };
+        if most < 0 {
+            raise "bad `// @spills " + line.trim() + "` header: write `// @spills <fn> <most>`";
+        }
+        out.push((words[0], most));
+    }
+    return Result::Ok(out);
+}
+
+/// Why functions with these values on the stack are not as the `budgets` say.
+fn past(Vec<(string, int)> budgets, Vec<(string, int)> counts) -> Option<string> {
+    for (name, most) in budgets {
+        let found = -1;
+        for (of, n) in counts {
+            if of == name {
+                found = n;
+            }
+        }
+        if found < 0 {
+            return Option::Some("`// @spills " + name + "` names no function with code");
+        }
+        if found > most {
+            return Option::Some(
+                format("`%s` has %i values on the stack, `// @spills` allows %i", name, found, most),
+            );
+        }
+    }
+    return Option::None;
 }

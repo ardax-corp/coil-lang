@@ -29,6 +29,7 @@ use compiler::hir::Body;
 use compiler::hir::literal;
 use compiler::mono::Instances;
 use compiler::mono::instances;
+use compiler::load::Behind;
 use compiler::load::Module;
 use compiler::load::Modules;
 use compiler::load::imported_first;
@@ -122,7 +123,17 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
 
 /// The same for another machine.
 fn compile_for(string source, string -> Option<string> find, Target target) -> Program {
-    return compile_in(source, find, no_macros(target));
+    return compile_behind(source, find, target, Option::None);
+}
+
+/// The same with what `behind` makes behind the text of the program.
+fn compile_behind(
+    string source,
+    string -> Option<string> find,
+    Target target,
+    Option<Behind> behind,
+) -> Program {
+    return compile_in(source, find, no_macros(target), behind);
 }
 
 /// What each function made for the program does and keeps, for `Program.facts`.
@@ -146,14 +157,19 @@ fn facts_of(Checked checked, Instances made, Vec<string> natives) -> Vec<(string
 }
 
 /// The modules of a program after their macros are done.
-fn loaded(string source, string -> Option<string> find, Macros macros) -> Loader {
-    let loader = read(source, find, macros.target, macros.owner);
+fn loaded(
+    string source,
+    string -> Option<string> find,
+    Macros macros,
+    Option<Behind> behind,
+) -> Loader {
+    let loader = read(source, find, macros.target, macros.owner, behind);
     let cyclic = loader.cycles();
     if loader.is_open() && !cyclic && !any_error(mistakes(loader.modules)) {
         expand(
             loader,
             find,
-            fn (string text) use (find, macros) => compile_in(text, find, macros),
+            fn (string text) use (find, macros) => compile_in(text, find, macros, Option::None),
             macros,
         );
         loader.cycles();
@@ -163,15 +179,20 @@ fn loaded(string source, string -> Option<string> find, Macros macros) -> Loader
 
 /// The program's file after its macros are done, and the mistakes until then.
 fn expanded(string source, string -> Option<string> find, Target target) -> (Module, Vec<Found>) {
-    let loader = loaded(source, find, no_macros(target));
+    let loader = loaded(source, find, no_macros(target), Option::None);
     return (loader.modules[0], mistakes(loader.modules));
 }
 
 /// The same for a program that may be one that runs the macros of another. `macros`
 /// is what they know.
-fn compile_in(string source, string -> Option<string> find, Macros macros) -> Program {
+fn compile_in(
+    string source,
+    string -> Option<string> find,
+    Macros macros,
+    Option<Behind> behind,
+) -> Program {
     let grants = macros.target.grants;
-    let examined = examine(source, find, macros, false);
+    let examined = examine_behind(source, find, macros, false, behind);
     let program = examined.modules;
     let found = examined.found;
     let checked = match examined.checked {
@@ -561,7 +582,18 @@ class Inside {
 /// checked where other text could not, as an editor wants it: `found` has only what is
 /// wrong with the text then.
 fn examine(string source, string -> Option<string> find, Macros macros, bool anyway) -> Examined {
-    let loader = loaded(source, find, macros);
+    return examine_behind(source, find, macros, anyway, Option::None);
+}
+
+/// The same with what `behind` makes behind the text of the program.
+fn examine_behind(
+    string source,
+    string -> Option<string> find,
+    Macros macros,
+    bool anyway,
+    Option<Behind> behind,
+) -> Examined {
+    let loader = loaded(source, find, macros, behind);
     let program = new Modules(
         loader.modules,
         loader.next_id,

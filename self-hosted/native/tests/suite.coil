@@ -1,11 +1,13 @@
 use native::contracts::contract_tests;
 use native::examples::Mode;
 use native::examples::examples_of;
+use native::headers::budgets;
 use native::headers::codes;
 use native::headers::for_cell;
 use native::headers::has_issue;
 use native::headers::has_needs;
 use native::headers::old_spelling;
+use native::headers::past;
 use native::headers::told;
 use native::headers::unescaped;
 use native::order::Numbers;
@@ -14,7 +16,8 @@ use native::order::number_of;
 use native::order::seed_in;
 use tests::assert;
 use target;
-use text::Searchable;
+use syntax::parser::parse;
+use text::{Searchable, Text};
 
 test("what the header says") {
     let source = "// A test.\n// @Output: a\\n\\e\\\\\n//@expected E0209, not XE0210 — why\n// @xfail cell #12 why\n// @skip other\nfn main() {}\n// @output no\n";
@@ -28,6 +31,18 @@ test("what the header says") {
     assert!(for_cell(source, "skip", "cell").is_none());
     assert!(has_issue("a #1"));
     assert!(!has_issue("a # 1"));
+}
+
+test("how many values may be on the stack") {
+    let most = budgets("// @spills sum 0\n// @spills  a::walk   3\nfn sum() {}\n")?;
+    assert!(most.len() == 2);
+    assert!(most[1] == ("a::walk", 3));
+    assert!(past(most, [("a::walk", 3), ("sum", 0), ("other", 9)]).is_none());
+    assert!((past(most, [("a::walk", 4), ("sum", 0)]) ?? "").contains("`a::walk` has 4 values"));
+    assert!((past(most, [("a::walk", 0)]) ?? "").contains("names no function"));
+    for bad in ["sum", "sum x", "sum -1", "sum 1 2"] {
+        assert!(budgets("// @spills " + bad + "\n").is_err(), bad);
+    }
 }
 
 test("what a file needs, and the old spelling") {
@@ -76,7 +91,17 @@ impl Plain {
     } else {
         Option::None
     };
-    let made = contract_tests(source, find, 7);
+    let tests_of = fn (string source, int runs) use (find) => contract_tests(
+        parse(source).tree.items,
+        fn (int start, int end) use (source) => source.slice(start, end).unwrap_or(""),
+        find,
+        runs,
+    );
+    let made = "";
+    for (text, from, to) in tests_of(source, 7) {
+        assert!(text.contains(source.slice(from, to)? + "\") {"));
+        made += text;
+    }
     for name in ["half", "wide", "dot", "Plain::make"] {
         assert!(made.contains("test(\"contract: " + name + "\")"), name);
     }
@@ -87,8 +112,8 @@ impl Plain {
     assert!(made.contains("__prop_ran < 7 &&"));
     assert!(made.contains("(s).show()"));
     assert!(made.contains("__prop_show_vec(all)"));
-    assert!(contract_tests(source, find, 0) == "");
-    assert!(contract_tests(source + "fn main() {}", find, 7) == "");
+    assert!(tests_of(source, 0).len() == 0);
+    assert!(tests_of(source + "fn main() {}", 7).len() == 0);
 }
 
 test("the examples in the docs") {

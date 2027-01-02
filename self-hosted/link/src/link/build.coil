@@ -1,9 +1,11 @@
 // Makes the whole program of a file: reads its modules, compiles them, links them with the
 // runtime's, and makes it faster where that is asked for.
 use collections::map::HashMap;
+use compiler::compile::compile_behind;
 use compiler::compile::compile_for;
 use compiler::compile::expanded;
 use compiler::expanded::expanded_text;
+use compiler::load::Behind;
 use compiler::load::is_builtin;
 use compiler::packages::no_packages;
 use compiler::packages::OWN;
@@ -83,6 +85,8 @@ class Builder {
     seen: Option<(string, Packages)>,
     /// The paths of a file that has another text than on the disk, and that text.
     pub changed: Option<(Vec<string>, string)>,
+    /// What comes behind the text of the programs, if anything does.
+    pub behind: Option<Behind>,
     /// How what is wrong with a program is told.
     pub form: Form,
     /// Whether a warning in the project's own files is an error.
@@ -141,6 +145,7 @@ impl Builder {
             Packages::of(argv).unwrap_or(no_packages()),
             Option::None,
             Option::None,
+            Option::None,
             if has(argv, "--log-json") {
                 Form::Sarif
             } else if has(argv, "--log-lsp") {
@@ -157,6 +162,11 @@ impl Builder {
     pub fn count(string -> bool counted) {
         self.counted = Option::Some(counted);
         self.flags.push("--coverage");
+    }
+
+    /// Whether nothing asks for another memory strategy, or for counts of lines.
+    pub fn is_plain() -> bool {
+        return self.memory == "" && self.counted.is_none();
     }
 
     pub fn count_nothing() {
@@ -377,7 +387,12 @@ impl Builder {
         let machine = self.target_for(file, source);
         let find = self.finder(file);
         let chosen = self.chosen(file, source)?;
-        let program = compile_for(chosen.source, with_changed(find, chosen.modules), machine);
+        let program = compile_behind(
+            chosen.source,
+            with_changed(find, chosen.modules),
+            machine,
+            self.behind,
+        );
         self.look_at(program, file);
         let said = told(self.form, self.reports);
         if program.functions.len() == 0 || self.deny && self.is_refused() {

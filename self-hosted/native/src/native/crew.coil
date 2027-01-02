@@ -69,6 +69,9 @@ class Orders {
     /// Whether the code comes with how to unwind it, and that of a function whose places
     /// are given with those.
     pub debug: bool,
+    /// Whether it is counted how many values the functions have on the stack
+    /// (`Marked.spilled`).
+    pub counts: bool,
 }
 
 /// The passes that leave a function less to do, each with what it does to operations.
@@ -237,14 +240,17 @@ fn one_made(
     Vec<Vec<int>> rows,
 ) -> Result<Coded, Error> {
     if let Option::Some(spec) = how.spec {
+        if rows.len() > 0 {
+            return Result::Ok(Coded::Machine(made_marked(how, spec, input, rows)?));
+        }
+        // An image takes no code that comes with how to unwind it, and only that is counted.
+        let spilled = if how.counts {
+            (made_marked(how, spec, input, rows)?).spilled
+        } else {
+            -1
+        };
         return Result::Ok(
-            Coded::Machine(
-                if rows.len() > 0 {
-                    made_marked(how, spec, input, rows)?
-                } else {
-                    new Marked(made(how, spec, store, input)?, [], -1)
-                },
-            ),
+            Coded::Machine(new Marked(made(how, spec, store, input)?, [], -1, spilled)),
         );
     }
     return Result::Ok(
@@ -366,7 +372,7 @@ shared class Crew {
     /// Takes the graph of the function with a symbol where nothing makes machine code.
     pub graphs: Option<fn(string, Graph) -> Result<int, Error>>,
     /// Takes the number `define` gave, the symbol and the code of a function whose places
-    /// were given.
+    /// were given, or of each with `Orders.counts`.
     pub told: Option<fn(int, string, Marked) -> unit>,
     /// The program whose bodies come in, and who takes the number of each and what it needs.
     pub program: Option<Program>,
@@ -560,7 +566,7 @@ impl Crew {
         };
         let id = self.define(symbol, code.body)?;
         if let Option::Some(tell) = self.told {
-            if code.marks.len() > 0 {
+            if code.marks.len() > 0 || self.how.counts {
                 tell(id, symbol, code);
             }
         }

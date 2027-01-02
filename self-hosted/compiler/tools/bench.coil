@@ -31,7 +31,8 @@ fn main() {
         let best = [9223372036854775807, 9223372036854775807, 9223372036854775807];
         for _ in 0..runs {
             let start = mono_nanos();
-            let loader = read(source, none, this_target());
+            let target = this_target();
+            let loader = read(source, none, target, target.packages.entry, Option::None);
             loader.cycles();
             let parsed = new Modules(
                 loader.modules,

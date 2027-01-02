@@ -1,9 +1,11 @@
 // @flags --allow-read --allow-write --allow-env
 // What macros write, and what is said of them.
+use compiler::compile::compile_behind;
 use compiler::compile::compile_for;
 use compiler::program::Program;
 use compiler::run::machine;
 use compiler::target::machine_of;
+use syntax::ast::{Item, ItemKind};
 use tests::assert;
 use text::{Joined, Searchable, Text};
 
@@ -43,6 +45,10 @@ fn module(string path) -> Option<string> {
     } else {
         Option::None
     };
+}
+
+shared class Told {
+    pub all: Vec<string>,
 }
 
 /// What `f` of `source` gives.
@@ -131,4 +137,39 @@ test("a mistake in what a macro wrote is told at the call") {
         errors("use kit::twice; fn f() -> int { return twice!(true); }")
             .starts_with("twice!(true): "),
     );
+}
+
+test("what comes behind the text sees what macros wrote") {
+    let source = "use kit::twice; use kit::plus; #[plus(1)] fn g(int n) -> int requires n > twice!(2) { return n; }";
+    let told = new Told([]);
+    let program = compile_behind(
+        source,
+        module,
+        machine_of(["--prelude", "../../compiler/src/prelude"], source),
+        Option::Some(
+            fn (Vec<Item> items, fn(int, int) -> string said) use (told) {
+                let out: Vec<(string, int, int)> = [];
+                for item in items {
+                    if let ItemKind::Function(f) = item.kind {
+                        for c in f.contracts {
+                            let text = said(c.expr.start, c.expr.end);
+                            told.all.push(f.name.text + ": " + text);
+                            out.push(
+                                ("fn behind() -> bool { let n = 5; return " + text + "; }", 0, 0),
+                            );
+                        }
+                    }
+                }
+                return out;
+            },
+        ),
+    );
+    assert!(told.all.len() == 1, told.all.join(", "));
+    let words = told.all[0].replace_all("\n", " ").replace_all("  ", " ");
+    assert!(words == "g__inner: n > ( 2 + 2 )", words);
+    let found = false;
+    for f in program.functions {
+        found = found || f.name == "behind";
+    }
+    assert!(found);
 }

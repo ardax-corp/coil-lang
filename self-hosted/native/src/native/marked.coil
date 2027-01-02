@@ -16,6 +16,7 @@ use armature::elf_unwind::scalar;
 use armature::elf_unwind::tuned_profile;
 use armature::fp::Markers;
 use armature::fp::SOURCE_ONLY;
+use armature::fp::ScalarPlan;
 use armature::graph::Graph;
 use armature::graph::verify_graph;
 use armature::ir::Error;
@@ -24,6 +25,7 @@ use armature::scalar_graph::GraphMarkers;
 use armature::scalar_graph::emit_mapped_mode;
 use armature::scalar_graph::legalize_classified;
 use armature::signatures::Signatures;
+use armature::stack::FIRST_SLOT;
 use armature::targets::TargetSpec;
 use native::places::{matched, fitted};
 
@@ -35,6 +37,9 @@ class Marked {
     /// How far below the frame pointer the first memory is that it asked its frame for, or
     /// -1.
     pub below: int,
+    /// How many of its values are on the stack for some time, as no register was left, or -1
+    /// where nobody counted.
+    pub spilled: int,
 }
 
 /// What the emission says of the frame.
@@ -93,6 +98,7 @@ fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked,
         blocks.push(Option::Some(bounds_of(low.blocks[i].params.len(), rows[i])));
     }
     let offsets: Vec<int> = [];
+    let markers = new GraphMarkers(blocks, []);
     let code = emit_mapped_mode(
         m,
         t,
@@ -100,7 +106,7 @@ fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked,
         types,
         Option::Some(saves),
         Option::Some(p.unshared),
-        Option::Some(new GraphMarkers(blocks, [])),
+        Option::Some(markers),
         offsets,
         false,
     )?;
@@ -146,8 +152,34 @@ fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked,
             } else {
                 -1
             },
+            spilled(markers.plans),
         ),
     );
+}
+
+/// How many values the blocks with these `plans` have on the stack.
+fn spilled(Vec<ScalarPlan> plans) -> int {
+    let out = 0;
+    for p in plans {
+        for homes in [p.gp, p.regs] {
+            for at in homes {
+                if at >= FIRST_SLOT {
+                    out += 1;
+                }
+            }
+        }
+        // Registers that a call would change, and that are kept around it.
+        for saved in [p.gp_live, p.fp_live] {
+            for mask in saved {
+                let left = mask;
+                while left != 0 {
+                    left = left & (left - 1);
+                    out += 1;
+                }
+            }
+        }
+    }
+    return out;
 }
 
 /// A marker before each operation of a block with `params` that is at another place than
