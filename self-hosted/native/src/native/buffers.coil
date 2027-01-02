@@ -1,0 +1,59 @@
+// The elements of a `SharedBuffer`, in place: the program has checked the index before, and the
+// types say what the object is, so there is nothing that the runtime could find out. Each
+// element is as `host_cells` in `rt.coil` has it. What writes or reads one at the same time is
+// another thread, which sees the old value or the new one.
+use armature::ir::Binary;
+use armature::ir::Conversion;
+use armature::ir::Node;
+use armature::ir::Width;
+use mir::host::host_id;
+use native::code::Code;
+
+static let BUFFER_GET: int = host_id("thread_buffer_get");
+
+static let BUFFER_SET: int = host_id("thread_buffer_set");
+
+/// Where the object of a buffer has the address of the elements (`LAYOUT_MUTEX_CELLS`).
+const CELLS: int = 16;
+
+/// What the elements are, as `element_kind` in `thread_locks.coil` says it: 0 and 1 are words.
+const BYTE: int = 2;
+
+const SINGLE: int = 3;
+
+fn cell(Code c, int buffer, int at, int kind) -> int {
+    let size = if kind == BYTE {
+        1
+    } else if kind == SINGLE {
+        4
+    } else {
+        8
+    };
+    return c.op(Binary::Add, c.load(buffer, CELLS), c.with(Binary::Mul, at, size));
+}
+
+/// Element `at` of `buffer` as a word.
+fn cell_read(Code c, int buffer, int at, int kind) -> int {
+    let place = cell(c, buffer, at, kind);
+    if kind == BYTE {
+        return c.load8(place, 0);
+    }
+    if kind == SINGLE {
+        let low = c.push(Node::LoadAt(Width::F32, place, 0));
+        return c.bits(c.push(Node::Convert(Conversion::Promote, low)));
+    }
+    return c.load(place, 0);
+}
+
+/// Puts the word `value` into element `at` of `buffer`.
+fn cell_write(Code c, int buffer, int at, int kind, int value) {
+    let place = cell(c, buffer, at, kind);
+    if kind == BYTE {
+        c.store8(place, 0, value);
+    } else if kind == SINGLE {
+        let low = c.push(Node::Convert(Conversion::Demote, c.float(value)));
+        let _ = c.push(Node::StoreAt(place, 0, low));
+    } else {
+        c.store(place, 0, value);
+    }
+}

@@ -1,0 +1,259 @@
+// A write to a parameter is one to what the caller passed for as long as the parameter
+// has that, also where the function may assign it later (#3868).
+use tests::assert;
+
+class Leaf {
+    pub n: int,
+}
+
+class Node {
+    pub leaf: Leaf,
+    pub all: Vec<int>,
+}
+
+fn same(Vec<int> a, Vec<int> b) -> bool {
+    return a == b;
+}
+
+fn maybe(Leaf t, bool again) -> int {
+    t.n = 5;
+    if again {
+        t = t;
+    }
+    return t.n;
+}
+
+fn other(Leaf t, bool again) -> int {
+    t.n = 5;
+    if again {
+        t = new Leaf(3);
+    }
+    t.n += 1;
+    return t.n;
+}
+
+fn first(Leaf t) -> int {
+    t = new Leaf(3);
+    t.n = 4;
+    return t.n;
+}
+
+fn to_shared(Leaf t, Leaf u, bool again) -> int {
+    t.n = 5;
+    if again {
+        t = u;
+    }
+    t.n += 10;
+    return t.n + u.n;
+}
+
+fn named(Leaf t, bool again) -> int {
+    let before = t;
+    t.n = 5;
+    if again {
+        t = new Leaf(3);
+    }
+    let between = t;
+    t.n += 1;
+    return before.n * 100 + between.n * 10 + t.n;
+}
+
+fn deep(Node x, bool again) -> int {
+    x.leaf.n = 7;
+    x.all.push(4);
+    if again {
+        x = new Node(new Leaf(0), []);
+    }
+    x.leaf.n += 1;
+    x.all.push(x.leaf.n);
+    x.all[0] = 9;
+    return x.all.len();
+}
+
+fn turns(Vec<int> v, int n) -> int {
+    for i in 0..n {
+        v.push(i);
+        if i == 2 {
+            v = [100];
+        }
+    }
+    return v.len();
+}
+
+fn passes(Leaf t, bool again) -> int {
+    let a = other(t, false);
+    if again {
+        t = new Leaf(20);
+    }
+    return a + other(t, false);
+}
+
+fn sets(Vec<int> v) {
+    v.push(1);
+}
+
+fn by_value(Vec<int> v, Vec<int> -> () f, bool again) -> int {
+    f(v);
+    if again {
+        v = [];
+    }
+    f(v);
+    return v.len();
+}
+
+fn down(Leaf t, int n) -> int {
+    if n == 0 {
+        return t.n;
+    }
+    t.n += 1;
+    if n == 2 {
+        t = new Leaf(50);
+    }
+    return down(t, n - 1);
+}
+
+fn deferred(Leaf t, bool again) {
+    defer use (mut t) {
+        t.n += 1;
+    }
+    t.n = 5;
+    if again {
+        t = new Leaf(0);
+    }
+}
+
+fn gives(Leaf t, bool again) -> Leaf {
+    t.n = 5;
+    if again {
+        t = new Leaf(8);
+    }
+    return t;
+}
+
+impl Leaf {
+    pub fn bump(bool again) -> int {
+        self.n += 1;
+        if again {
+            self = new Leaf(40);
+        }
+        self.n += 1;
+        return self.n;
+    }
+}
+
+test("a write before an assignment that does not happen") {
+    let t = new Leaf(1);
+    assert!(maybe(t, false) == 5);
+    assert!(t.n == 5);
+}
+
+test("a parameter that is assigned itself is a value of its own") {
+    let t = new Leaf(1);
+    assert!(maybe(t, true) == 5);
+    assert!(t.n == 5);
+}
+
+test("writes behind the assignment go to what it has then") {
+    let t = new Leaf(1);
+    assert!(other(t, false) == 6);
+    assert!(t.n == 6);
+    assert!(other(t, true) == 4);
+    assert!(t.n == 5);
+}
+
+test("a parameter that is assigned first is a local") {
+    let t = new Leaf(1);
+    assert!(first(t) == 4);
+    assert!(t.n == 1);
+}
+
+test("what it is assigned stays as it was") {
+    let t = new Leaf(1);
+    let u = new Leaf(2);
+    assert!(to_shared(t, u, true) == 14);
+    assert!(t.n == 5);
+    assert!(u.n == 2);
+    assert!(to_shared(t, u, false) == 17);
+    assert!(t.n == 15);
+}
+
+test("other names keep what they had") {
+    let t = new Leaf(1);
+    assert!(named(t, false) == 156);
+    assert!(t.n == 6);
+    assert!(named(t, true) == 634);
+    assert!(t.n == 5);
+}
+
+test("writes inside the object") {
+    let x = new Node(new Leaf(1), [1, 2]);
+    let was = x;
+    assert!(deep(x, false) == 4);
+    assert!(x.leaf.n == 8);
+    assert!(same(x.all, [9, 2, 4, 8]));
+    assert!(deep(x, true) == 1);
+    assert!(x.leaf.n == 7);
+    assert!(same(x.all, [9, 2, 4, 8, 4]));
+    assert!(was.leaf.n == 1);
+    assert!(same(was.all, [1, 2]));
+}
+
+test("an assignment in a loop") {
+    let v: Vec<int> = [];
+    assert!(turns(v, 2) == 2);
+    assert!(same(v, [0, 1]));
+    assert!(turns(v, 5) == 3);
+    assert!(same(v, [0, 1, 0, 1, 2]));
+}
+
+test("through a call") {
+    let t = new Leaf(1);
+    assert!(passes(t, false) == 12);
+    assert!(t.n == 6);
+    t.n = 1;
+    assert!(passes(t, true) == 12);
+    assert!(t.n == 6);
+}
+
+test("through a function value") {
+    let v: Vec<int> = [];
+    assert!(by_value(v, sets, false) == 2);
+    assert!(same(v, [1, 1]));
+    assert!(by_value(v, sets, true) == 1);
+    assert!(same(v, [1, 1, 1]));
+}
+
+test("a function that calls itself last") {
+    let t = new Leaf(0);
+    assert!(down(t, 1) == 1);
+    assert!(t.n == 1);
+    assert!(down(t, 5) == 51);
+    assert!(t.n == 5);
+}
+
+test("in a defer") {
+    let t = new Leaf(1);
+    deferred(t, false);
+    assert!(t.n == 6);
+    deferred(t, true);
+    assert!(t.n == 5);
+}
+
+test("a result that is the parameter") {
+    let t = new Leaf(1);
+    let a = gives(t, false);
+    a.n = 0;
+    assert!(t.n == 5);
+    let b = gives(t, true);
+    assert!(b.n == 8);
+    b.n = 1;
+    assert!(t.n == 5);
+}
+
+test("self") {
+    let t = new Leaf(1);
+    assert!(t.bump(false) == 3);
+    assert!(t.n == 3);
+    assert!(t.bump(true) == 41);
+    assert!(t.n == 4);
+}

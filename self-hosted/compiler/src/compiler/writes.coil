@@ -4,7 +4,9 @@
 // only when one of two names writes to it. A parameter is the exception: a
 // write through it is a write to what the caller passed. The caller makes that
 // its own first, and the function writes in place. A parameter that is assigned
-// as a whole is a local like any other.
+// as a whole is a local like any other from there on: where it may still have what
+// the caller passed, a write is one to that.
+use compiler::assigned::replaced;
 use compiler::builtin::native_keeps;
 use compiler::builtin::native_writes;
 use compiler::check::LocalKind;
@@ -81,8 +83,24 @@ fn has(int bits, int i) -> bool {
 /// has the names of those of the runtime, `open` which parameters a function that
 /// calls one of a trait for an object may write to, whatever the types do by now.
 fn effects(Vec<Option<Body>> bodies, Vec<string> natives, HashMap<int, int> open) -> Vec<Effect> {
-    let e = new Effects(Vec::new(), Vec::new(), Vec::new(), true, bodies, open);
+    let e = new Effects(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        true,
+        bodies,
+        open,
+    );
     for b in bodies {
+        let none: (Vec<Again>, HashMap<int, bool>) = (Vec::new(), HashMap::new());
+        let (again, other) = match b {
+            Option::Some(body) => given_again(body),
+            Option::None => none,
+        };
+        e.again.push(again);
+        e.other.push(other);
         e
             .all
             .push(
@@ -135,6 +153,40 @@ fn effects(Vec<Option<Body>> bodies, Vec<string> natives, HashMap<int, int> open
     return out;
 }
 
+/// Each parameter of `body` that is assigned as a whole and that writes matter of, with
+/// nothing known of what it gets then, and the nodes where it has that and not what the
+/// caller passed.
+fn given_again(Body body) -> (Vec<Again>, HashMap<int, bool>) {
+    let out: Vec<Again> = [];
+    for node in body.exprs {
+        if let Kind::Assign(place, _, _) = node.kind {
+            if let Kind::Local(l) = body.exprs[place].kind {
+                if l < body.params && again_of(out, l) < 0 && is_followed(body.locals[l].ty, body) {
+                    out.push(new Again(l, 0, 0));
+                }
+            }
+        }
+    }
+    if out.len() == 0 {
+        return (out, HashMap::new());
+    }
+    let of: Vec<int> = [];
+    for x in out {
+        of.push(x.local);
+    }
+    return (out, replaced(body, of));
+}
+
+/// Where local `l` is in `all`, or -1.
+fn again_of(Vec<Again> all, int l) -> int {
+    for i in 0..all.len() {
+        if all[i].local == l {
+            return i;
+        }
+    }
+    return -1;
+}
+
 fn least(int a, int b) -> int {
     return if a < b {
         a
@@ -143,8 +195,20 @@ fn least(int a, int b) -> int {
     };
 }
 
+/// A parameter that is assigned as a whole.
+class Again {
+    pub local: int,
+    /// The parameters whose object it may name through that, and that it may be read of.
+    pub names: int,
+    pub wide: int,
+}
+
 class Effects {
     pub all: Vec<Effect>,
+    /// The parameters that are assigned, by function, and the nodes where such a one has
+    /// nothing of the caller's.
+    pub again: Vec<Vec<Again>>,
+    pub other: Vec<HashMap<int, bool>>,
     /// The parameters whose object each local may name, by function.
     pub names: Vec<Vec<int>>,
     /// Those that it may be read of.
@@ -158,7 +222,6 @@ impl Effects {
     /// One round over function `f`.
     pub fn walk(int f, Body body) {
         let writes = 0;
-        let whole = 0;
         let touches = 0;
         let shows = self.from(f, body, body.root);
         let keeps = 0;
@@ -170,11 +233,11 @@ impl Effects {
             at += 1;
             if let Option::Some(x) = lent_by(body, at) {
                 replaces = replaces || root(body, x[0]) < -1;
-                writes = writes | bit(body, root(body, x[0]));
+                writes = writes | self.own(f, body, x[0]);
                 touches = touches | self.named(f, body, x[0]);
             }
             for x in lent_to(body, at) {
-                writes = writes | bit(body, root(body, x));
+                writes = writes | self.own(f, body, x);
                 touches = touches | self.named(f, body, x);
             }
             match node.kind {
@@ -186,10 +249,10 @@ impl Effects {
                 Kind::Assign(place, value, _) => {
                     replaces = replaces || root(body, place) < -1;
                     if let Kind::Local(l) = body.exprs[place].kind {
-                        whole = whole | bit(body, l);
+                        self.renamed(f, l, self.of(f, body, value), self.from(f, body, value));
                         self.name(f, l, self.of(f, body, value), self.from(f, body, value));
                     } else {
-                        writes = writes | bit(body, root(body, place));
+                        writes = writes | self.own(f, body, place);
                         touches = touches | self.named(f, body, place);
                         keeps = keeps | self.of(f, body, value);
                     }
@@ -199,7 +262,7 @@ impl Effects {
                     for a in args {
                         if is_borrow(node.ty, at[i], body.classes) {
                             replaces = replaces || root(body, a) < -1;
-                            writes = writes | bit(body, root(body, a));
+                            writes = writes | self.own(f, body, a);
                             touches = touches | self.named(f, body, a);
                         } else {
                             keeps = keeps | self.of(f, body, a);
@@ -218,7 +281,7 @@ impl Effects {
                 Kind::Vec(g, args) => {
                     if vec_writes(g) {
                         replaces = replaces || root(body, args[0]) < -1;
-                        writes = writes | bit(body, root(body, args[0]));
+                        writes = writes | self.own(f, body, args[0]);
                         touches = touches | self.named(f, body, args[0]);
                     }
                     if g == VecFn::Push || g == VecFn::Insert {
@@ -249,7 +312,7 @@ impl Effects {
                     for a in args {
                         if has(self.all[g].writes, i) {
                             replaces = replaces || root(body, a) < -1;
-                            writes = writes | bit(body, root(body, a));
+                            writes = writes | self.own(f, body, a);
                         }
                         let by: Vec<int> = [];
                         if touched(self.all, self.bodies, self.wide[f], body, g, args, i, by) {
@@ -268,12 +331,12 @@ impl Effects {
                     for a in args {
                         i += 1;
                         if may_write(body, to, a, i - 1) {
-                            writes = writes | bit(body, root(body, a));
+                            writes = writes | self.own(f, body, a);
                             let by: Vec<int> = [];
                             if asked(self.all, self.bodies, self.wide[f], body, to, i - 1, by) {
-                                touches = touches | bit(body, root(body, a));
+                                touches = touches | self.own(f, body, a);
                             }
-                            self.asked(asks, bit(body, root(body, a)), by);
+                            self.asked(asks, self.own(f, body, a), by);
                         }
                         keeps = keeps | self.of(f, body, a);
                     }
@@ -308,8 +371,6 @@ impl Effects {
                 default => {},
             }
         }
-        writes = writes & ~whole;
-        touches = touches & ~whole;
         if let Option::Some(bits) = self.open.get(f) {
             for i in 0..least(body.params, MOST) {
                 touches = touches | bits & self.names[f][i] & 1 << i;
@@ -371,14 +432,40 @@ impl Effects {
         }
     }
 
+    /// The bit of the parameter that the place `at` is or is a part of, 0 where it is none
+    /// or has another value by then.
+    fn own(int f, Body body, int at) -> int {
+        let l = root(body, at);
+        return if l < 0 || self.other[f].contains(name_at(body, at)) {
+            0
+        } else {
+            bit(body, l)
+        };
+    }
+
     /// The parameters that the place `at` is, or may be read of.
     fn named(int f, Body body, int at) -> int {
         let l = root(body, at);
-        return if l >= 0 {
-            self.wide[f][l] | bit(body, l)
-        } else {
+        return if l < 0 {
             0
+        } else if self.other[f].contains(name_at(body, at)) {
+            self.again[f][again_of(self.again[f], l)].wide
+        } else {
+            self.wide[f][l] | bit(body, l)
         };
+    }
+
+    /// Parameter `l` is assigned what these are the sources of.
+    fn renamed(int f, int l, int held, int wide) {
+        let i = again_of(self.again[f], l);
+        if i < 0 {
+            return;
+        }
+        let x = self.again[f][i];
+        if (x.names | held) != x.names || (x.wide | wide) != x.wide {
+            self.again[f][i] = new Again(l, x.names | held, x.wide | wide);
+            self.changed = true;
+        }
     }
 
     fn pattern(int f, Pat p, int held, int wide) {
@@ -418,7 +505,14 @@ impl Effects {
         let out = 0;
         match body.exprs[at].kind {
             Kind::Local(l) => {
-                out = if wide {
+                out = if self.other[f].contains(at) {
+                    let x = self.again[f][again_of(self.again[f], l)];
+                    if wide {
+                        x.wide
+                    } else {
+                        x.names
+                    }
+                } else if wide {
                     self.wide[f][l]
                 } else {
                     self.names[f][l]
@@ -660,6 +754,16 @@ fn root(Body body, int at) -> int {
             -1
         },
         default => -1,
+    };
+}
+
+/// The node that names the local which the place `at` is or is a part of.
+fn name_at(Body body, int at) -> int {
+    return match body.exprs[at].kind {
+        Kind::Field(x, _) => name_at(body, x),
+        Kind::Index(x, _) => name_at(body, x),
+        Kind::Pack(x) => name_at(body, x),
+        default => at,
     };
 }
 
@@ -1152,7 +1256,9 @@ fn into_tuples(
             Kind::CallValue(to, args) => {
                 let i = 0;
                 for a in args {
-                    if may_write(body, to, a, i) {
+                    // What may be done to an item of `...t` nobody knows here: it goes as a copy.
+                    let of = item_in(body, a);
+                    if may_write(body, to, a, i) && !(of >= 0 && is_spread(body, of)) {
                         into_tuple(
                             out,
                             body,
@@ -1208,12 +1314,22 @@ fn into_tuple(Vec<Diagnostic> out, Body body, Node node, int place, string messa
         return;
     }
     let help = "`let c = t[0]; c.x = 9; t = (c, t[1]);`";
-    if is_spread(body, at) {
-        return;
-    }
     if let Kind::Item(x, i) = body.exprs[at].kind {
-        // One that `...t` gives has no place of its own.
-        if body.exprs[at].start == node.start && body.exprs[at].end == node.end {
+        if is_spread(body, at) {
+            if let Option::Some(t) = body.seen.get(place) {
+                if is_sealed_at_top(t) {
+                    // `into_readonly` says it.
+                    return;
+                }
+            }
+            if let Kind::Local(l) = body.exprs[x].kind {
+                if body.locals[l].name == "" {
+                    // No name of the program has the tuple, so it goes as a copy.
+                    return;
+                }
+            }
+        } else if body.exprs[at].start == node.start && body.exprs[at].end == node.end {
+            // One that `...t` gives has no place of its own.
             return;
         }
         if let Kind::Local(l) = body.exprs[x].kind {

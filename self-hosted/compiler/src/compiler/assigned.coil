@@ -1,7 +1,10 @@
 // Reads of a local before the program gives it a value: `let s: string;` has
-// none. Numbers and bools start as zero and `false`.
+// none. Numbers and bools start as zero and `false`. The same walk tells where a
+// parameter has another value than the one of the caller.
+use collections::map::HashMap;
 use compiler::hir::Body;
 use compiler::hir::Kind;
+use compiler::hir::below;
 use compiler::hir::is_true;
 use compiler::types::Ty;
 use syntax::diagnostic::Diagnostic;
@@ -27,12 +30,37 @@ fn unassigned(Body body) -> Vec<Diagnostic> {
     for _ in body.locals {
         bare.push(false);
     }
-    let w = new Walk(body, bare, Vec::new(), Vec::new());
+    let w = new Walk(body, bare, Vec::new(), Vec::new(), false, HashMap::new(), HashMap::new());
     w.expr(body.root);
     for d in w.found {
         inner.push(d);
     }
     return inner;
+}
+
+/// The nodes of `body` that name one of the parameters `of` where it was assigned
+/// another value on every way there, so that it has nothing of the caller's.
+fn replaced(Body body, Vec<int> of) -> HashMap<int, bool> {
+    let bare: Vec<bool> = [];
+    for _ in body.locals {
+        bare.push(false);
+    }
+    let any: HashMap<int, bool> = HashMap::new();
+    for l in of {
+        bare[l] = true;
+        any.insert(l, true);
+    }
+    let w = new Walk(body, bare, Vec::new(), Vec::new(), true, HashMap::new(), HashMap::new());
+    w.expr(body.root);
+    let out: HashMap<int, bool> = HashMap::new();
+    for i in 0..body.exprs.len() {
+        if let Kind::Local(l) = body.exprs[i].kind {
+            if any.contains(l) && w.met.contains(i) && !w.first.contains(i) {
+                out.insert(i, true);
+            }
+        }
+    }
+    return out;
 }
 
 fn is_scalar(Ty t) -> bool {
@@ -55,6 +83,11 @@ class Walk {
     /// What is bare at the breaks of each loop around.
     pub exits: Vec<Vec<bool>>,
     pub found: Vec<Diagnostic>,
+    /// Whether it is asked for the nodes that name a local, not for `found`: all it came
+    /// to, and those where the local may have the value it began with.
+    pub naming: bool,
+    pub met: HashMap<int, bool>,
+    pub first: HashMap<int, bool>,
 }
 
 impl Walk {
@@ -62,7 +95,12 @@ impl Walk {
         let node = self.body.exprs[at];
         match node.kind {
             Kind::Local(l) => {
-                if self.bare[l] {
+                if self.naming {
+                    self.met.insert(at, true);
+                    if self.bare[l] {
+                        self.first.insert(at, true);
+                    }
+                } else if self.bare[l] {
                     self.bare[l] = false;
                     let d = Diagnostic::error(
                         "E0132",
@@ -217,7 +255,7 @@ impl Walk {
                 }
                 self.bare = after;
             },
-            default => {},
+            default => self.all(below(node.kind)),
         }
     }
 

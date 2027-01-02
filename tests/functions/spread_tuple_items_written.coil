@@ -1,0 +1,46 @@
+// What a callee writes to an item of `...t` is in no variable of the caller (#3870).
+use tests::assert;
+
+class A {
+    pub n: int,
+}
+
+fn put(A a, A b) {
+    a.n += 1;
+    b.n = 9;
+}
+
+fn see(A a, A b) -> int {
+    return a.n * 10 + b.n;
+}
+
+fn pair() -> (A, A) {
+    return (new A(1), new A(2));
+}
+
+fn with(A -> A -> () f, ... xs) {
+    f(...xs);
+}
+
+test("items of a tuple made in the call") {
+    let q = new A(1);
+    put(...(new A(0), q));
+    assert!(q.n == 1);
+    put(...pair());
+    assert!(see(...pair()) == 12);
+}
+
+test("items given to a function value") {
+    let q = new A(1);
+    let t = (q, q);
+    let f = put;
+    f(...t);
+    assert!(q.n == 1);
+    assert!(see(...t) == 11);
+}
+
+test("items of a rest parameter given to a function value") {
+    let q = new A(1);
+    with(put, q, q);
+    assert!(q.n == 1);
+}

@@ -1,0 +1,601 @@
+// One of several objects of numbers, where a loop or a branch makes them.
+//
+// `opt::apart` takes an object apart that is the only one its names may be. Where
+// a phi joins some of one kind, and nothing keeps any of them, each has its words
+// as values and a phi joins those. An object is only written to where it is made,
+// which is also where one is made the only owner's. Its words are numbers, so
+// nobody has to know who owns it.
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::inst::AllocKind;
+use mir::inst::CastKind;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PRODUCT_TAG;
+use mir::inst::PhiArg;
+use mir::inst::Ty;
+use mir::inst::reads;
+use opt::apart::can_go;
+use opt::apart::no_slot;
+use opt::apart::rename_all;
+use opt::apart::uses_of;
+use opt::effects::World;
+use opt::settle::themselves;
+use opt::shape::holds;
+use opt::sums::Seen;
+use opt::sums::number_of;
+
+/// The most words of each.
+const MOST: int = 16;
+
+/// Objects that phis join, and all names of them.
+class Web {
+    pub names: Vec<int>,
+    /// Those that are made, or made the only owner's.
+    pub roots: Vec<int>,
+    pub phis: Vec<int>,
+    /// Of each root, the values its words have in the end. -2 - k is word k of what
+    /// it is a copy of.
+    pub words: HashMap<int, Vec<int>>,
+    pub types: Vec<Ty>,
+}
+
+/// Takes apart the objects of `f` that phis join. Whether there were some.
+fn joined(Func f, World world) -> bool {
+    if !world.quiet || f.flags.opaque_words {
+        return false;
+    }
+    let found = false;
+    let tried: Vec<int> = [];
+    let more = false;
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::Phi { ty, args: _ } = i.op {
+                more = more || ty == Ty::HeapRef;
+            }
+        }
+    }
+    while more {
+        more = false;
+        let s = Seen::of(f);
+        for b in f.blocks {
+            for i in b.insts {
+                let starts = match i.op {
+                    Op::Phi { ty, args: _ } => ty == Ty::HeapRef && !holds(tried, i.dest),
+                    default => false,
+                };
+                if !starts || more {
+                    continue;
+                }
+                tried.push(i.dest);
+                if let Option::Some(w) = web_of(s, i.dest, fn (Inst _, int _) => false) {
+                    take_apart(f, w);
+                    more = true;
+                    found = true;
+                }
+            }
+        }
+    }
+    return found;
+}
+
+/// The value that `op` is another name of, or -1.
+fn named_by(Op op) -> int {
+    return match op {
+        Op::Cast { kind, to, src } => if kind == CastKind::Word && to != Ty::F64 && to != Ty::Bool {
+            src
+        } else {
+            -1
+        },
+        Op::GcBarrier { object } => object,
+        Op::Cow { src, unique: _, field } => if field.is_none() {
+            src
+        } else {
+            -1
+        },
+        default => -1,
+    };
+}
+
+/// Whether `op` gives an object that may be written to without its source changing.
+fn is_own(Op op) -> bool {
+    return match op {
+        Op::Cow { src: _, unique, field } => unique && field.is_none(),
+        default => false,
+    };
+}
+
+/// The kind of the object that `op` makes and how many words it has, if it is
+/// one with the same words each time.
+fn kind_of(Op op) -> Option<(AllocKind, int)> {
+    let (kind, count, owned) = match op {
+        Op::Alloc { kind, elems, kinds: _ } => (kind, elems.len(), 0),
+        Op::AllocAt {
+            slot: _,
+            owned,
+            kind,
+            elems,
+            kinds: _,
+        } => (kind, elems.len(), owned),
+        default => {
+            return Option::None;
+        },
+    };
+    if owned != 0 {
+        return Option::None;
+    }
+    let n = match kind {
+        AllocKind::Object(_, words) => words,
+        AllocKind::Enum(tag) => if tag == PRODUCT_TAG {
+            count
+        } else {
+            0
+        },
+        default => 0,
+    };
+    if n == 0 || n > MOST {
+        return Option::None;
+    }
+    return Option::Some((kind, n));
+}
+
+/// How many words the object `v` has, if it and those that phis join with it can go
+/// once the calls for which `goes(call, v)` only get and return words. Else 0.
+fn can_join(Seen s, int v, fn(Inst, int) -> bool goes) -> int {
+    return web_of(s, v, goes).map(fn (Web w) => w.types.len()).unwrap_or(0);
+}
+
+/// Whether the object `v` is made by its own instruction, so that it may be written
+/// to in its block.
+fn is_made(Seen s, int v) -> bool {
+    return match s.made[v] {
+        Option::Some(op) => is_own(op) || kind_of(op).is_some(),
+        Option::None => false,
+    };
+}
+
+/// The objects that phis join with `start`, if they can go.
+fn web_of(Seen s, int start, fn(Inst, int) -> bool goes) -> Option<Web> {
+    let w = new Web([start], [], [], HashMap::new(), []);
+    let in_it: HashMap<int, bool> = HashMap::new();
+    in_it.insert(start, true);
+    let kind: Option<(AllocKind, int)> = Option::None;
+    let at = 0;
+    while at < w.names.len() {
+        let v = w.names[at];
+        at += 1;
+        let next: Vec<int> = [];
+        let op = s.made[v]?;
+        if let Op::Phi { ty: _, args } = op {
+            w.phis.push(v);
+            for a in args {
+                next.push(a.value);
+            }
+        } else if named_by(op) >= 0 {
+            next.push(named_by(op));
+            if is_own(op) {
+                w.roots.push(v);
+            }
+        } else {
+            let k = kind_of(op)?;
+            if kind.is_some() && kind != Option::Some(k) {
+                return Option::None;
+            }
+            kind = Option::Some(k);
+            w.roots.push(v);
+        }
+        for i in s.readers[v] {
+            let passes = match i.op {
+                Op::Phi { ty: _, args: _ } => true,
+                default => named_by(i.op) == v,
+            };
+            if passes {
+                next.push(i.dest);
+            }
+        }
+        for x in next {
+            if !in_it.contains(x) {
+                in_it.insert(x, true);
+                w.names.push(x);
+            }
+        }
+    }
+    let (_, n) = kind?;
+    for v in w.names {
+        for i in s.readers[v] {
+            let fine = match i.op {
+                Op::Phi { ty: _, args: _ } => true,
+                Op::RcInc { src: _, guard } => guard.is_none(),
+                Op::RcDec { src: _, guard } => guard.is_none(),
+                Op::RcReuse { src: _, moved: _ } => true,
+                Op::HomeStore { home, value: _ } => !holds(s.kept, home),
+                Op::ClearWord { value: _ } => true,
+                Op::KeepAlive { value: _ } => true,
+                Op::ProductLoad { object: _, slot } => slot < n && s.f.ty(v) == Ty::HeapRef,
+                Op::MatchPayload { scrutinee: _, index } => index < n && s.f.ty(v) == Ty::HeapRef,
+                Op::HeapFieldStore {
+                    object,
+                    value,
+                    index,
+                    scalar,
+                    owned,
+                } => object == v && holds(w.roots, v) && index < n && !in_it.contains(value) &&
+                     scalar &&
+                     owned.is_none(),
+                Op::Call {
+                    hi: _,
+                    more: _,
+                    target: _,
+                    args: _,
+                } => goes(i, v),
+                default => named_by(i.op) == v,
+            };
+            if !fine {
+                return Option::None;
+            }
+        }
+    }
+    for b in s.f.blocks {
+        for v in b.end().uses() {
+            if in_it.contains(v) {
+                return Option::None;
+            }
+        }
+    }
+    for r in w.roots {
+        w.words.insert(r, made_words(s, r, n, in_it)?);
+    }
+    for k in 0..n {
+        let all: Option<Ty> = Option::None;
+        for r in w.roots {
+            let v = w.words.get(r)?[k];
+            if v < 0 {
+                continue;
+            }
+            let t = s.f.ty(v);
+            if t != Ty::I64 && t != Ty::F64 && t != Ty::Bool || t != all.unwrap_or(t) {
+                return Option::None;
+            }
+            all = Option::Some(t);
+        }
+        w.types.push(all?);
+    }
+    for v in w.names {
+        for i in s.readers[v] {
+            let slot = match i.op {
+                Op::ProductLoad { object: _, slot } => slot,
+                Op::MatchPayload { scrutinee: _, index } => index,
+                default => -1,
+            };
+            if slot >= 0 && s.f.ty(i.dest) != w.types[slot] {
+                return Option::None;
+            }
+        }
+    }
+    return Option::Some(w);
+}
+
+/// The values that the `n` words of the object `r` have in the end, if each is a
+/// number that it gets before something reads it, and nothing writes to it in
+/// another block.
+fn made_words(Seen s, int r, int n, HashMap<int, bool> names) -> Option<Vec<int>> {
+    let out: Vec<int> = [];
+    if is_own(s.made[r]?) {
+        for k in 0..n {
+            out.push(-2 - k);
+        }
+    } else {
+        for _ in 0..n {
+            out.push(-1);
+        }
+        let (elems, kinds, slot) = match s.made[r]? {
+            Op::Alloc { kind: _, elems, kinds } => (elems, kinds, -1),
+            Op::AllocAt {
+                slot,
+                owned: _,
+                kind: _,
+                elems,
+                kinds,
+            } => (elems, kinds, slot.unwrap_or(-1)),
+            default => {
+                return Option::None;
+            },
+        };
+        if slot >= 0 {
+            // The memory of one of these goes with it.
+            let ours = match s.made[slot]? {
+                Op::RcReuse { src, moved: _ } => names.contains(src),
+                default => false,
+            };
+            if !ours && !can_go(s.f, slot, uses_of(s.f)[slot]) {
+                return Option::None;
+            }
+        }
+        for k in 0..elems.len() {
+            if s.f.ty(elems[k]) == Ty::I64 && (kinds >> 2 * k) & 3 != 1 && !s.known.contains(elems[k]) {
+                return Option::None;
+            }
+            out[k] = elems[k];
+        }
+    }
+    let same: Vec<int> = [r];
+    let made = false;
+    // Whether it has a second name, which would keep what it has.
+    let shared = false;
+    let stores = 0;
+    for i in s.f.blocks[s.block[r]].insts {
+        if i.dest == r {
+            made = true;
+            continue;
+        }
+        if !made {
+            continue;
+        }
+        if let Op::HeapFieldStore {
+            object,
+            value,
+            index,
+            scalar: _,
+            owned: _,
+        } = i.op {
+            if object == r {
+                if shared {
+                    return Option::None;
+                }
+                out[index] = value;
+                stores += 1;
+            }
+            continue;
+        }
+        let of = named_by(i.op);
+        if of >= 0 && holds(same, of) {
+            if let Op::Cow { src: _, unique: _, field: _ } = i.op {
+                shared = true;
+            }
+            if !is_own(i.op) {
+                same.push(i.dest);
+            }
+            if !holds(out, -1) || !shared {
+                continue;
+            }
+            return Option::None;
+        }
+        // A word that nothing set is no value.
+        let fine = match i.op {
+            Op::ProductLoad { object, slot } => !holds(same, object) || out[slot] != -1,
+            Op::MatchPayload { scrutinee, index } => !holds(same, scrutinee) || out[index] != -1,
+            Op::Phi { ty: _, args: _ } => true,
+            Op::RcInc { src: _, guard: _ } => true,
+            Op::HomeStore { home: _, value: _ } => true,
+            default => !holds(out, -1) || !reads_one(i.op, same),
+        };
+        if !fine {
+            return Option::None;
+        }
+    }
+    // Each store has to be here.
+    for i in s.readers[r] {
+        if let Op::HeapFieldStore {
+            object: _,
+            value: _,
+            index: _,
+            scalar: _,
+            owned: _,
+        } = i.op {
+            stores -= 1;
+        }
+    }
+    if stores != 0 || holds(out, -1) {
+        return Option::None;
+    }
+    return Option::Some(out);
+}
+
+fn reads_one(Op op, Vec<int> of) -> bool {
+    for v in reads(op) {
+        if holds(of, v) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Puts the words of the objects of `w` in their place in `f`.
+fn take_apart(Func f, Web w) {
+    let n = w.types.len();
+    let to = themselves(f);
+    for r in w.roots {
+        let op = made_at(f, r);
+        if let Op::AllocAt {
+            slot,
+            owned: _,
+            kind: _,
+            elems: _,
+            kinds: _,
+        } = op {
+            if let Option::Some(m) = slot {
+                let ours = match made_at(f, m) {
+                    Op::RcReuse { src, moved: _ } => holds(w.names, src),
+                    default => false,
+                };
+                if !ours {
+                    no_slot(f, m);
+                }
+            }
+        }
+    }
+    for p in w.phis {
+        let words: Vec<int> = [];
+        for t in w.types {
+            words.push(f.value(t));
+        }
+        w.words.insert(p, words);
+    }
+    // A name has the words of what it names, which may be named too.
+    let all: HashMap<int, Vec<int>> = HashMap::new();
+    let left = w.names;
+    while left.len() > 0 {
+        let after: Vec<int> = [];
+        for v in left {
+            let own = w.words.get(v).unwrap_or(copied(n));
+            let whole = true;
+            for x in own {
+                whole = whole && x >= 0;
+            }
+            if whole {
+                all.insert(v, own);
+            } else if let Option::Some(words) = all.get(named_by(made_at(f, v))) {
+                all.insert(v, filled_in(own, words));
+            } else {
+                after.push(v);
+            }
+        }
+        left = after;
+    }
+    w.words = all;
+    for b in 0..f.blocks.len() {
+        let phis: Vec<Inst> = [];
+        let out: Vec<Inst> = [];
+        // The words that what is made in this block has so far.
+        let now: HashMap<int, Vec<int>> = HashMap::new();
+        let roots: HashMap<int, int> = HashMap::new();
+        for i in f.blocks[b].insts {
+            let ours = w.words.contains(i.dest);
+            if let Op::Phi { ty: _, args } = i.op {
+                if !ours {
+                    phis.push(i);
+                    continue;
+                }
+                let own = w.words.get(i.dest).unwrap_or(Vec::new());
+                for k in 0..n {
+                    let list: Vec<PhiArg> = [];
+                    for a in args {
+                        let words = w.words.get(a.value).unwrap_or(Vec::new());
+                        list.push(new PhiArg(a.block, words[k]));
+                    }
+                    phis.push(new Inst(own[k], Op::Phi { ty: w.types[k], args: list }));
+                }
+                continue;
+            }
+            if ours {
+                let of = named_by(i.op);
+                if !holds(w.roots, i.dest) {
+                    if let Option::Some(r) = roots.get(of) {
+                        roots.insert(i.dest, r);
+                    }
+                    continue;
+                }
+                roots.insert(i.dest, i.dest);
+                now.insert(
+                    i.dest,
+                    if of >= 0 {
+                        now.get(roots.get(of).unwrap_or(-1)).unwrap_or(w.words.get(of).unwrap_or(Vec::new()))
+                    } else {
+                        elems_of(i.op, n)
+                    },
+                );
+                continue;
+            }
+            let from = -1;
+            for v in reads(i.op) {
+                if w.words.contains(v) {
+                    from = v;
+                }
+            }
+            if from < 0 {
+                out.push(i);
+                continue;
+            }
+            let root = roots.get(from).unwrap_or(-1);
+            let words = now.get(root).unwrap_or(w.words.get(from).unwrap_or(Vec::new()));
+            match i.op {
+                Op::ProductLoad { object: _, slot } => {
+                    to[i.dest] = words[slot];
+                },
+                Op::MatchPayload { scrutinee: _, index } => {
+                    to[i.dest] = words[index];
+                },
+                Op::HeapFieldStore {
+                    object: _,
+                    value,
+                    index,
+                    scalar: _,
+                    owned: _,
+                } => {
+                    to[i.dest] = value;
+                    words[index] = value;
+                    now.insert(root, words);
+                },
+                Op::RcReuse { src: _, moved: _ } => {
+                    out.push(new Inst(i.dest, Op::Const { value: Const::I64(0) }));
+                },
+                Op::HomeStore { home, value: _ } => {
+                    let zero = number_of(f, out, 0);
+                    out.push(new Inst(i.dest, Op::HomeStore { home: home, value: zero }));
+                },
+                default => {},
+            }
+        }
+        for i in out {
+            phis.push(i);
+        }
+        f.blocks[b].insts = phis;
+    }
+    for v in to.len()..f.types.len() {
+        to.push(v);
+    }
+    rename_all(f, to);
+}
+
+/// The words of a copy that nothing writes to.
+fn copied(int n) -> Vec<int> {
+    let out: Vec<int> = [];
+    for k in 0..n {
+        out.push(-2 - k);
+    }
+    return out;
+}
+
+/// `own` with those of `words` that it has from there.
+fn filled_in(Vec<int> own, Vec<int> words) -> Vec<int> {
+    let out: Vec<int> = [];
+    for v in own {
+        out.push(if v < 0 {
+            words[-2 - v]
+        } else {
+            v
+        });
+    }
+    return out;
+}
+
+/// The `n` words that the object `op` makes starts with, -1 where there is none.
+fn elems_of(Op op, int n) -> Vec<int> {
+    let out = match op {
+        Op::Alloc { kind: _, elems, kinds: _ } => elems,
+        Op::AllocAt {
+            slot: _,
+            owned: _,
+            kind: _,
+            elems,
+            kinds: _,
+        } => elems,
+        default => Vec::new(),
+    };
+    while out.len() < n {
+        out.push(-1);
+    }
+    return out;
+}
+
+fn made_at(Func f, int v) -> Op {
+    for b in f.blocks {
+        for i in b.insts {
+            if i.dest == v {
+                return i.op;
+            }
+        }
+    }
+    return Op::KeepAlive { value: v };
+}

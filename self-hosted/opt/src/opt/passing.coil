@@ -5,13 +5,15 @@
 // the next one. The mark stays, so every later write asks anew whether there is
 // another owner. A name that only reads its object, or makes one of its parts
 // its own, needs neither the mark nor the count while who else owns the object
-// keeps it.
+// keeps it. Nor does one that a call gets which only reads it.
 use collections::map::HashMap;
 use mir::func::Func;
 use mir::inst::CastKind;
 use mir::inst::Const;
 use mir::inst::Inst;
 use mir::inst::Op;
+use mir::inst::Ty;
+use mir::inst::defines;
 use mir::inst::reads;
 use mir::rename::renamed;
 use opt::effects::Danger;
@@ -21,7 +23,7 @@ use opt::settle::themselves;
 use opt::shape::filled;
 
 /// The most instructions between a name and its end.
-const FAR: int = 64;
+const FAR: int = 128;
 
 /// Leaves out the marks and counts of names that pass. Whether there were any.
 fn passing(Func f, World world) -> bool {
@@ -42,6 +44,7 @@ fn passing(Func f, World world) -> bool {
     let any = false;
     for b in 0..f.blocks.len() {
         let insts = f.blocks[b].insts;
+        names.now = b;
         // Where one name ends no longer ends the next.
         let k = 0;
         let changed = false;
@@ -70,6 +73,10 @@ class Names {
     uses: Vec<int>,
     /// Those of an object that has an owner at any time it is used.
     owned: Vec<bool>,
+    /// The block that makes and counts each, or -1. It has an owner in any other.
+    counted: Vec<int>,
+    /// The block that is looked at.
+    pub now: int,
     zeros: Vec<bool>,
     /// The homes that hold something within a block only.
     short: Vec<bool>,
@@ -81,9 +88,11 @@ impl Names {
     pub static fn of(Func f) -> Names {
         let uses = filled(f.types.len(), 0);
         let owned: Vec<bool> = [];
+        let counted: Vec<int> = [];
         let zeros: Vec<bool> = [];
         for _ in f.types {
             owned.push(false);
+            counted.push(-1);
             zeros.push(false);
         }
         let short: Vec<bool> = [];
@@ -94,11 +103,26 @@ impl Names {
             owned[p] = true;
         }
         for b in f.blocks {
+            let made: HashMap<int, bool> = HashMap::new();
             for i in b.insts {
                 for v in reads(i.op) {
                     uses[v] += 1;
                 }
+                made.insert(i.dest, true);
                 match i.op {
+                    Op::RcInc { src, guard } => {
+                        if guard.is_none() && made.contains(src) {
+                            counted[src] = b.id;
+                        }
+                    },
+                    Op::Call {
+                        hi: _,
+                        more: _,
+                        target: _,
+                        args: _,
+                    } => {
+                        owned[i.dest] = true;
+                    },
                     Op::Const { value } => {
                         if let Const::I64(n) = value {
                             zeros[i.dest] = n == 0;
@@ -140,7 +164,7 @@ impl Names {
                 }
             }
         }
-        return new Names(uses, owned, zeros, short, themselves(f));
+        return new Names(uses, owned, counted, -1, zeros, short, themselves(f));
     }
 
     /// The positions of the counts and homes of the name that `insts[k]` makes,
@@ -244,6 +268,29 @@ impl Names {
                     parts.insert(i.dest, true);
                 },
                 Op::ArrayLen { array: _ } => {},
+                // What it gives is not the object.
+                Op::Call {
+                    hi: _,
+                    more: _,
+                    target: _,
+                    args: _,
+                } => {
+                    for d in defines(i) {
+                        let t = f.ty(d);
+                        if t != Ty::I64 && t != Ty::F64 && t != Ty::Bool {
+                            return none;
+                        }
+                    }
+                    if world.changed_by(i.op) & ~SHARES != 0 {
+                        return none;
+                    }
+                    match world.danger(f, i, fresh) {
+                        Danger::None => {},
+                        default => {
+                            return none;
+                        },
+                    }
+                },
                 Op::Index { array: _, index: _, unchecked: _ } => {
                     parts.insert(i.dest, true);
                 },
@@ -303,7 +350,7 @@ impl Names {
     /// Whether something owns the object `v` where `insts[k]` uses it: one just
     /// made may have no owner yet.
     fn has_owner(Vec<Inst> insts, int k, int v) -> bool {
-        if self.owned[v] {
+        if self.owned[v] || self.counted[v] >= 0 && self.counted[v] != self.now {
             return true;
         }
         for n in 0..k {
