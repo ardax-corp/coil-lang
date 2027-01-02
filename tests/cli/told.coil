@@ -1,0 +1,179 @@
+// What `coil` says of a program or of its own arguments, and where.
+use cli::bench::{Folder, finished, ran, with_library};
+use tests::assert;
+use text::{Joined, Searchable};
+
+/// What is said of `source`, which is wrong, when it is compiled with `more`.
+fn refusal(string source, Vec<string> more) -> string {
+    let f = Folder::new("told");
+    f.holds("main.coil", source);
+    let args: Vec<string> = ["compile", "main.coil", "-o", "main.ccoil"];
+    for x in more {
+        args.push(x);
+    }
+    let r = f.ran(with_library(args));
+    if r.code != 1 {
+        panic r.told();
+    }
+    return r.out + r.err;
+}
+
+static let FALLS_OFF: string = "fn flag() -> bool {}
+
+fn main() {
+    let _ = flag();
+}
+";
+
+test("a body that ends without its value is told at its last brace") {
+    let said = refusal(FALLS_OFF, []);
+    assert!(said.contains("[E0111]") && said.contains("main.coil:1:20"), said);
+    assert!(said.contains("fn flag() -> bool {}"), said);
+    let line = refusal(FALLS_OFF, ["--log-lsp"]);
+    assert!(line.contains("\"uri\":\"main.coil\""), line);
+    assert!(line.contains("\"start\":{\"line\":0,\"character\":19}"), line);
+}
+
+test("a text that ends too early or never ends has a place") {
+    let end = refusal("fn main() {\n    let x = 1;\n", []);
+    assert!(end.contains("[E0001]") && end.contains("main.coil:"), end);
+    let quote = refusal("fn main() {\n    let u = \"http://x\";\n    let s = \"a \\\" b;\n}\n", []);
+    assert!(quote.contains("unterminated string") && quote.contains("main.coil:3:13"), quote);
+}
+
+test("a break in a lambda is told where it stands") {
+    let said = refusal(
+        "fn main() {
+    let i = 0;
+    while i < 3 {
+        let f = fn () {
+            break;
+        };
+        i = i + 1;
+    }
+}
+",
+        [],
+    );
+    assert!(said.contains("[E0155]") && said.contains("main.coil:5:13"), said);
+}
+
+test("a module that one of the language hides is named") {
+    let f = Folder::new("told");
+    f.holds("lib/simd.coil", "fn answer() -> int { return 42; }\n");
+    f.holds("main.coil", "use simd::answer;\nfn main() { let _ = answer(); }\n");
+    let r = f.ran(["run", "--root", "lib", "main.coil"]);
+    assert!(r.code == 1 && r.err.contains("module `simd` has no item `answer`"), r.told());
+    assert!(r.err.contains("`simd` is a built-in module") && r.err.contains("simd.coil"), r.told());
+}
+
+test("every run says the same") {
+    let f = Folder::new("told");
+    f.holds(
+        "store.coil",
+        "class Ring { pub slots: [int; 4], pub at: int, }
+impl Ring { pub fn put(int v) { self.slots[self.at] = v; } }
+class Tally { pub n: int, }
+impl Tally { pub fn put(int v) { self.n = self.n + v; } }
+class Log { pub items: Vec<int>, }
+impl Log { pub fn put(int v) { self.items.push(v); } }
+",
+    );
+    f.holds(
+        "main.coil",
+        "use store::{Ring, Tally, Log};
+fn main() {
+    let t = readonly new Tally(0);
+    t.put(1);
+}
+",
+    );
+    let first = f.ran(["run", "--root", ".", "main.coil"]);
+    assert!(first.err.contains("E0107") && first.err.contains("field `n`"), first.told());
+    for _ in 0..8 {
+        assert!(f.ran(["run", "--root", ".", "main.coil"]).err == first.err);
+    }
+}
+
+test("a grant that is missing is named") {
+    let said = refusal("use io::fs::exists;\nfn main() { let _ = exists(\"cfg.toml\"); }\n", []);
+    assert!(said.contains("E0414") && said.contains("--allow-read"), said);
+}
+
+test("arguments that make no sense") {
+    let none = ran(["compile"]);
+    assert!(none.code != 0 && none.err.contains("missing input file"), none.told());
+    let flag = ran(["test", "--definitely-not-a-flag"]);
+    assert!(flag.code != 0 && flag.err.contains("unexpected argument"), flag.told());
+    let operator = ran(["mutate", "--operators", "nope"]);
+    assert!(
+        operator.code != 0 && operator.err.contains("unknown mutation operator `nope`"),
+        operator.told(),
+    );
+    let fold = ran(["dissect", "--fold-calls", "maybe", "x.coil"]);
+    assert!(fold.code != 0 && fold.err.contains("--fold-calls"), fold.told());
+}
+
+test("a program of spool that is missing is told with what installs it") {
+    let f = Folder::new("told");
+    for name in ["fmt", "lsp", "doc", "verify"] {
+        let c = f.coil([name, "x.coil"]);
+        c.env("COIL_HOME", f.at("home"));
+        c.env("PATH", "");
+        let r = finished(c);
+        assert!(r.code != 0 && r.err.contains("coil-" + name), r.told());
+        assert!(r.err.contains("spool setup --tools-only"), r.told());
+    }
+}
+
+/// What is said while a program is compiled that prints `call`, where `fib` is slow.
+fn of_fib(string call, string fold) -> string {
+    let f = Folder::new("told");
+    f.holds(
+        "main.coil",
+        "use io::sync::println;
+fn fib(int n) -> int {
+    if n <= 2 {
+        return 1;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+fn main() { let _ = println((" + call + ").show()); }
+",
+    );
+    let r = f.ran(with_library(["compile", "--fold-calls", fold, "main.coil"]));
+    if !r.is_fine() {
+        panic r.told();
+    }
+    return r.err;
+}
+
+test("a call that is too long to be computed without asking") {
+    let long = of_fib("fib(32)", "on");
+    assert!(long.contains("E0138") && long.contains("comptime fib(32)"), long);
+    assert!(long.contains("compilation take longer"), long);
+    assert!(!of_fib("fib(20)", "on").contains("E0138"));
+    assert!(!of_fib("comptime fib(32)", "on").contains("E0138"));
+    assert!(!of_fib("fib(32)", "off").contains("E0138"));
+}
+
+test("a script for each shell") {
+    for shell in [
+        "bash",
+        "zsh",
+        "fish",
+        "powershell",
+        "pwsh",
+        "elvish",
+        "nushell",
+        "nu",
+        "clink",
+        "cmd",
+    ] {
+        let r = ran(["completions", shell]);
+        for word in ["compile", "package", "completions", "release", "fail-fast", "min-score"] {
+            assert!(r.code == 0 && r.out.contains(word), shell + " has no " + word);
+        }
+    }
+    assert!(!ran(["completions", "tcsh"]).is_fine());
+}

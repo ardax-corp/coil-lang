@@ -1,0 +1,350 @@
+== byte_to_position_tracks_newlines
+panic: x at main.coil:2:4
+
+fn main() {
+    panic "x";
+}
+== a_panic_under_a_fork_has_the_frames_of_the_function
+panic: integer overflow at main.coil:5:11
+
+fn f(int n) -> int {
+    if n <= 1 {
+        return 4611686018427387904;
+    }
+    return f(n - 1) + f(n - 2);
+}
+
+fn main() {
+    let r = f(25);
+}
+== an_overflow_in_every_chunk_is_reported_as_the_sequential_run_does
+panic: integer overflow at main.coil:8:16
+
+fn big(int i) -> int {
+    return 4611686018427387904 + i % 3;
+}
+
+fn run() -> int {
+    let total = 0;
+    for i in 0..400000 {
+        total = total + big(i);
+    }
+    return total;
+}
+
+fn main() {
+    let _ = run();
+}
+== an_overflow_of_the_fold_is_reported_as_the_sequential_run_does
+panic: integer overflow at main.coil:8:16
+
+fn step(int i) -> int {
+    return 30000000000000 + i % 2;
+}
+
+fn run() -> int {
+    let total = 0;
+    for i in 0..400000 {
+        total = total + step(i);
+    }
+    return total;
+}
+
+fn main() {
+    let _ = run();
+}
+== an_overflow_of_the_fold_is_reported_as_the_sequential_run_does_2
+panic: integer overflow at main.coil:11:16
+
+fn step(int i) -> int {
+    if i % 100000 < 16 {
+        return 2;
+    }
+    return 1;
+}
+
+fn run() -> int {
+    let total = 3;
+    for i in 0..400000 {
+        total = total * step(i);
+    }
+    return total;
+}
+
+fn main() {
+    let _ = run();
+}
+== an_overflow_under_a_chunk_is_reported_as_the_sequential_run_does
+panic: integer overflow at main.coil:2:11
+
+fn big(int i) -> int {
+    return (4611686018427387904 + i % 3) * 2;
+}
+
+fn run() -> int {
+    let total = 0;
+    for i in 0..400000 {
+        total = total + big(i);
+    }
+    return total;
+}
+
+fn main() {
+    let _ = run();
+}
+== a_backtrace_reads_as_the_program_is_written
+panic: integer overflow at main.coil:5:11
+
+fn f(int n) -> int {
+    if n <= 1 {
+        return 4611686018427387904;
+    }
+    return f(n - 1) + f(n - 2);
+}
+
+fn main() {
+    let r = f(25);
+}
+== a_backtrace_reads_as_the_program_is_written_2
+panic: contract violated: requires n != 27 in f, called from main.coil:11:12
+
+fn f(int n) -> int
+    requires n != 27
+{
+    if n <= 2 {
+        return 1;
+    }
+    return f(n - 1) + f(n - 2);
+}
+
+fn main() {
+    let r = f(27);
+}
+== a_parked_read_lets_other_tasks_run_6
+panic: in a drop at main.coil:11:12
+main\ndropped a\n
+use io::sync::println;
+
+class Res {
+    pub name: string,
+}
+
+impl Res {
+    fn drop() {
+        let _ = println("dropped " + self.name);
+        if self.name == "a" {
+            panic "in a drop";
+        }
+    }
+}
+
+static let kept: Vec<Res> = [];
+
+fn main() {
+    kept.push(new Res("a"));
+    let _ = println("main");
+}
+== a_parked_read_lets_other_tasks_run_7
+panic: heap limit exceeded: live objects outgrew the memory cap
+
+class Node {
+    pub id: int,
+}
+
+#[allocator(Counting, capacity = 4194304)]
+fn main() {
+    let keep: Vec<Node> = Vec::new();
+    let i = 0;
+    while i < 1000000 {
+        keep.push(new Node(i));
+        i += 1;
+    }
+}
+== a_panic_in_a_drop_ends_the_program
+panic: drop failed at main.coil:10:12
+dropped 1\n
+use io::sync::println;
+
+class Res {
+    pub n: int,
+}
+
+impl Res {
+    fn drop() {
+        if self.n == 2 {
+            panic "drop failed";
+        }
+        let _ = println("dropped " + self.n.show());
+    }
+}
+
+fn make(int n) {
+    let _ = new Res(n);
+}
+
+fn main() {
+    defer {
+        let _ = println("main defer");
+    }
+    make(1);
+    make(2);
+    make(3);
+    let _ = println("after");
+}
+== a_panic_reports_and_fails
+panic: index out of bounds at main.coil:4:11
+before\n
+use io::sync::println;
+
+fn get(Vec<int> v, int i) -> int {
+    return v[i];
+}
+
+fn main() {
+    let v: Vec<int> = [1, 2, 3];
+    let _ = println("before");
+    let _ = get(v, 7);
+}
+== an_overflow_nobody_reads
+panic: integer overflow at main.coil:16:10
+
+class Point {
+    pub x: int,
+    pub y: int,
+}
+
+impl Point {
+    pub fn sum() -> int {
+        return self.x + self.y;
+    }
+}
+
+fn main() {
+    let p = new Point(1, 2);
+    let acc = 9223372036854775806;
+    let s = p.sum();
+    acc = acc + s;
+    let b = 9223372036854775806;
+    b = b + p.sum();
+}
+== a_lines_only_archive_locates_native_panics
+panic: index out of bounds at main.coil:2:44
+
+#[inline(never)]
+fn last(Vec<int> xs, int i) -> int { return xs[i]; }
+fn main() { let r = last([1, 2, 3], 3); if r > 0 { panic "x"; } }
+== a_main_panic_releases_workers_waiting_in_recv
+panic: worker panic at main.coil:6:4
+released
+use thread::{channel, spawn, join, recv, send, Receiver};
+use io::{stdout, write};
+use string::to_bytes;
+
+fn fail() -> int {
+    panic "worker panic";
+}
+
+fn main() {
+    let bad = match spawn(fail) {
+        Result::Ok(h) => h,
+        Result::Err(_) => panic "no worker",
+    };
+    let _ = join(bad);
+    let (ready, r) = match channel() {
+        Result::Ok(pair) => pair,
+        Result::Err(_) => panic "no channel",
+    };
+    let started: Receiver<int> = r;
+    let (_tx, r2) = match channel() {
+        Result::Ok(pair) => pair,
+        Result::Err(_) => panic "no channel",
+    };
+    let rx: Receiver<int> = r2;
+    let _worker = match spawn(fn (int _arg) use (ready, rx) {
+        let _ = send(ready, 1);
+        match recv(rx) {
+            Result::Ok(_) => panic "unexpected value",
+            Result::Err(_) => { let _ = write(stdout(), to_bytes("released")); },
+        }
+        return 0;
+    }, 0) {
+        Result::Ok(h) => h,
+        Result::Err(_) => panic "no worker",
+    };
+    match recv(started) {
+        Result::Ok(_) => panic "root panic",
+        Result::Err(_) => panic "premature disconnect",
+    }
+}
+== aot_package_matches_the_jit_runner
+panic: index out of bounds at main.coil:13:44
+75025 w39 285 45\n
+use io::sync::println;
+use string::format;
+use task::{scope, Scope, Channel};
+fn fib(int n) -> int { if n < 2 { return n; } return fib(n - 1) + fib(n - 2); }
+gen fn squares(int n) { let i = 0; while i < n { yield i * i; i = i + 1; } }
+#[inline(never)]
+fn words(int n) -> string { let parts: Vec<string> = []; let i = 0; while i < n { parts.push(format("w%i", i)); i = i + 1; } return parts[n - 1]; }
+#[inline(never)]
+fn drain(int n) -> int { let g = squares(n); let t = 0; for x in g { t = t + x; } return t; }
+#[inline(never)]
+fn put(Channel<int> ch, int v) { match ch.send(v) { Result::Ok(_) => {}, Result::Err(_) => panic "closed", } }
+#[inline(never)]
+fn last(Vec<int> xs, int i) -> int { return xs[i]; }
+fn main() {
+  let ch: Channel<int> = task::channel(1);
+  let r = scope(fn (Scope s) use (ch) { s.spawn(fn () use (ch) { let i = 0; while i < 10 { put(ch, i); i = i + 1; } ch.close(); 0 }); let t = 0; let done = false;
+    while !done { match ch.recv() { Result::Ok(v) => { t = t + v; }, Result::Err(_) => { done = true; }, } } return t; });
+  let _ = println(format("%i %s %i %i", fib(25), words(40), drain(10), match r { Result::Ok(v) => v, Result::Err(_) => -1 }));
+  let _ = println(format("%i", last([1, 2, 3], 3)));
+}
+== aot_package_starts_as_the_jit_runner_does_3
+panic: bad static at main.coil:2:36
+
+#[inline(never)]
+fn check(int x) -> int { if x > 2 { panic("bad static"); } return x; }
+static let a: int = check(5);
+fn main() { let _ = a; }
+== raise_from_main_fails_the_program
+panic: main returned Err(boom) at main.coil:2:4
+
+fn main() {
+    raise "boom";
+}
+== a_panic_and_its_backtrace_match_the_raw_output
+panic: division by zero at main.coil:2:32
+
+#[inline(never)]
+fn inner(int a) -> int { return 10 / a; }
+#[inline(never)]
+fn outer(int a) -> int { return inner(a - 1) + 1; }
+fn main() { let _ = outer(1); }
+== explicit_generator_failures_panic_alike
+panic: finished at main.coil:4:115
+
+class Pt { pub a: int }
+gen fn one(Pt x) { yield x; }
+#[inline(never)]
+fn read() -> int { let h = one(new Pt(1)); let _ = resume h; return match resume h { GeneratorStep::Returned(_) => panic "finished", GeneratorStep::Yielded(v) => v.a, }; }
+fn main() { let _ = read(); }
+== explicit_generator_failures_panic_alike_2
+panic: unsent at main.coil:2:100
+
+class Pt { pub a: int }
+gen fn echo(Pt x) -> coroutine<Pt, Pt> { let got = yield x; yield match got { Some(v) => v, None => panic "unsent", }; }
+#[inline(never)]
+fn total() -> int { let n = 0; for p in echo(new Pt(2)) { n = n + p.a; } return n; }
+fn main() { let _ = total(); }
+== detects_mul_reduction_and_identity
+panic: integer overflow at main.coil:6:15
+
+fn main() {
+
+    let prod = 1;
+    let i = 1;
+    while i < 40 {
+        prod = prod * i;
+        i = i + 1;
+    }
+}

@@ -1,0 +1,69 @@
+// `coil dissect`: each view of a program.
+use cli::bench::{Folder, with_library};
+use tests::assert;
+use text::Searchable;
+
+static let LOOP: string = "fn total(int n) -> int {
+    let t = 0;
+    let i = 0;
+    while i < n {
+        t += i;
+        i = i + 1;
+    }
+    return t;
+}
+
+fn main() {
+    let r = total(10);
+}
+";
+
+test("the MIR of each function, or of those with a name") {
+    let f = Folder::new("dissect");
+    f.holds("loop.coil", LOOP);
+    let all = f.ran(["dissect", "-O0", "--fold-calls", "off", "loop.coil"]);
+    assert!(all.is_fine() && all.out.contains("total") && all.out.contains("main"), all.told());
+    let one = f.ran(["dissect", "-O0", "--fold-calls", "off", "--fn", "total", "loop.coil"]);
+    assert!(one.is_fine() && one.out.contains("total") && !one.out.contains("main"), one.told());
+    let none = f.ran(["dissect", "--fn", "no_such_name", "loop.coil"]);
+    assert!(!none.is_fine() && none.err.contains("no_such_name"), none.told());
+    assert!(f.text("out.ccoil") == Option::None);
+}
+
+test("the file as it is read, and the functions as trees") {
+    let f = Folder::new("dissect");
+    f.holds("loop.coil", LOOP);
+    let ast = f.ran(["dissect", "--ast", "loop.coil"]);
+    assert!(ast.is_fine() && ast.out.contains("(let t = 0)"), ast.told());
+    let hir = f.ran(["dissect", "--hir", "--fn", "total", "loop.coil"]);
+    assert!(hir.is_fine() && hir.out.contains("loop"), hir.told());
+}
+
+test("a file after its macros, with where each part is from") {
+    let f = Folder::new("dissect");
+    f.holds(
+        "p.coil",
+        "use macro::{Code, raw};
+
+comptime {
+    return raw(\"fn seven() -> int {\\n    return 7;\\n}\\n\");
+}
+
+fn main() {
+    let x = comptime { return 6 * 7; };
+    let y = comptime seven();
+}
+",
+    );
+    let r = f.ran(["dissect", "--expand", "p.coil"]);
+    assert!(r.is_fine(), r.told());
+    assert!(r.out.contains("a `comptime` block at p.coil:3:1\nfn seven()"), r.told());
+}
+
+test("a grant is asked for here too") {
+    let f = Folder::new("dissect");
+    f.holds("exit.coil", "use env::exit;\nfn main() { exit(0); }\n");
+    let denied = f.ran(["dissect", "exit.coil"]);
+    assert!(!denied.is_fine() && denied.err.contains("E0407"), denied.told());
+    assert!(f.ran(["dissect", "--allow-exit", "exit.coil"]).is_fine());
+}
