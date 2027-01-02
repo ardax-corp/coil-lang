@@ -1746,7 +1746,7 @@ impl Builder {
                 self.for_(s, f, Vec::new())
             },
             StmtKind::Block(b) => self.block(b, false),
-            StmtKind::Region(r) => if is_arena(r) {
+            StmtKind::Region(r) => if is_arena(r, self.checked.memory) {
                 self.region(s, r.body)
             } else {
                 self.block(r.body, false)

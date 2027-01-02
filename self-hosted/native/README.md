@@ -272,4 +272,3 @@ What is missing:
 - Debug information for Windows and macOS, and types of classes and enums in it.
 - A generator has a stack of its own where debug information is made, where a debugger stops it,
   and where more than 1012 words of it live past a `yield`.
-- `#[memory(MarkSweep)]` does not collect in one test of pressure (`tests/mem/marksweep_collect.coil`).

@@ -59,6 +59,9 @@ use compiler::types::is_number;
 use compiler::views::lending;
 use compiler::writes::Effect;
 use compiler::check::INIT;
+use compiler::writes::bit_of;
+use compiler::writes::does;
+use compiler::writes::does_here;
 use compiler::writes::by_value;
 use text::Searchable;
 use compiler::writes::fields_to;
@@ -1943,7 +1946,7 @@ impl Lower {
 
     /// Whether `l` is a parameter the function writes to for its caller.
     fn in_place(int l) -> bool {
-        return l < self.body.params && has(self.known.effects[self.own].writes, l);
+        return l < self.body.params && does_here(self.known.effects[self.own].writes, self.body, l);
     }
 
     /// The object `v` with no other owner: `v` itself where the one who asks
@@ -3855,7 +3858,7 @@ impl Lower {
             for i in 0..args.len() {
                 if let Kind::Call(g, _, _) = self.body.exprs[args[i]].kind {
                     if has(effect.writes, i) && self.known.externs.lending.contains(g) {
-                        effect.writes ^= 1 << i;
+                        effect.writes ^= bit_of(i);
                     }
                 }
             }
@@ -4159,7 +4162,7 @@ impl Lower {
             if self.is_shown(a, effect, i, args) {
                 shown.push((words.len(), a, i));
                 words.push(0);
-            } else if has(effect.writes, i) && to != -1 {
+            } else if does(effect.writes, i, self.body, a) && to != -1 {
                 let path: Vec<int> = [];
                 if !self.indices(a, path) {
                     return Option::None;
@@ -4188,7 +4191,7 @@ impl Lower {
                 match given {
                     Val::Word(v) => words
                         .push(
-                            if has(effect.writes, i) {
+                            if does(effect.writes, i, self.body, a) {
                                 self.copy(v, self.body.exprs[a].ty)
                             } else {
                                 v
@@ -4289,7 +4292,7 @@ impl Lower {
         self.stays = false;
         i = 0;
         for a in args {
-            if has(effect.writes, i) && has(effect.gives, i) {
+            if does(effect.writes, i, self.body, a) && has(effect.gives, i) {
                 if let Kind::Local(l) = self.body.exprs[a].kind {
                     again = again || self.in_place(l);
                 }
@@ -4311,7 +4314,7 @@ impl Lower {
             return false;
         }
         for j in 0..args.len() {
-            if has(effect.writes, j) && root(self.body, args[j]) == l {
+            if does(effect.writes, j, self.body, args[j]) && root(self.body, args[j]) == l {
                 return false;
             }
         }
@@ -4475,7 +4478,8 @@ impl Lower {
                 Op::Alloc {
                     kind: AllocKind::Fn(
                         self.known.labels[f],
-                        self.known.takes[f] << 16 | words.len(),
+                        // The object counts its words itself: a byte has no room for more.
+                        self.known.takes[f] << 16 | words.len() & 255,
                         0,
                     ),
                     elems: words,
@@ -4583,7 +4587,7 @@ impl Lower {
         let kept = has(effect.keeps, i) || has(effect.gives, i);
         let j = 0;
         for other in args {
-            if has(effect.writes, j) && root(self.body, other) == l {
+            if does(effect.writes, j, self.body, other) && root(self.body, other) == l {
                 kept = true;
             }
             j += 1;

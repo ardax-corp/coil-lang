@@ -10,6 +10,7 @@ use mir::inst::Ty;
 use native::code::Code;
 use native::whole::Whole;
 use native::whole::body_name;
+use native::whole::is_packed;
 
 /// Where the object of a function value has these, and its words (`FN_*` in `rt.coil`,
 /// `common::rt_layout`).
@@ -69,7 +70,12 @@ fn entrance(Whole w, int label, int shape, int mask, int held) -> Option<Entranc
     for i in 0..32 {
         filled += mask >> i & 1;
     }
-    if params > 255 || filled > params || filled > held || f.generator || f.more {
+    if params > 255 ||
+       filled > params ||
+       filled > held ||
+       f.generator ||
+       f.more ||
+       is_packed(f.params.len()) {
         return Option::None;
     }
     let words: Vec<From> = [];

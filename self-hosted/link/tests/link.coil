@@ -8,7 +8,7 @@ use link::archive::VERSION;
 use link::link::Linked;
 use link::link::Piece;
 use link::link::link;
-use link::memory::Memory;
+use compiler::memory::Memory;
 use mir::text::func_text;
 use mir::verify::verify;
 use mir::write::write_section;

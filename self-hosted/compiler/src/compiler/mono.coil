@@ -25,6 +25,7 @@ use compiler::hir::Arm;
 use compiler::hir::Gives;
 use compiler::hir::Node;
 use compiler::hir::VecFn;
+use compiler::writes::bit_of;
 use compiler::writes::effects;
 use compiler::writes::has;
 use compiler::erase::erase;
@@ -3185,8 +3186,9 @@ impl Mono {
                 }
             }
             // What values of any type do is known: these are all there are.
-            if k < 60 && (sig.seals >> k) & 1 == 0 && self.out.classes[object].of != ANY {
-                open = open | 1 << k;
+            let sealed = k < 60 && (sig.seals >> k) & 1 == 1;
+            if !sealed && self.out.classes[object].of != ANY {
+                open = open | bit_of(k);
             }
             locals.push(new Local(name, self.ty(t, [ty]), LocalKind::Param, Option::None));
         }

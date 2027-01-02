@@ -50,7 +50,9 @@ gets a path like `a/b`.
 | `compiler::compile` | all of that |
 | `compiler::contracts` | the clauses that impls have from their traits |
 | `compiler::externs` | what C calls a type, how it lays a struct out, and the C functions of a program |
-| `compiler::strategy` | what `#[memory]` on `main` and the strategy classes say |
+| `compiler::memory` | how the memory of a program is managed |
+| `compiler::strategy` | which way that is, by `#[memory]` or `#[allocator]` on `main`, `--memory`, and the classes of the program that are strategies |
+| `compiler::hooks` | whether the functions of such a class can stand for the runtime's, checked on their MIR |
 | `compiler::region` | where `#[region]` blocks and `mem::region` begin and end |
 | `compiler::no_alloc` | the functions that say they make no object, checked on their MIR |
 | `compiler::keys` | the number of each function that asks `symbol::fn_key` |
@@ -106,7 +108,7 @@ at, and has its own count otherwise. Payloads may have names, and an enum may ho
 `==` and `!=` compare what two enums hold, `x == E::Plain` only looks at the case. Guards,
 `A | B` patterns are still refused. `tools/compare.py --why` counts what the corpus needs next.
 
-A tuple is the words of its items, at most 16: each a register of its own as a local, a
+A tuple is the words of its items, any number of them: each a register of its own as a local, a
 parameter and a result, so making one and taking it apart costs nothing. A tuple of two
 numbers, or of 3 to 16 numbers and single objects at any depth, also is its words as a field
 and as an element of a `Vec`. Other tuples there, and all as a payload of an enum, are one

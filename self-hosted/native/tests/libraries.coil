@@ -10,7 +10,7 @@ use io::fs::remove_dir_all;
 use link::link::Linked;
 use link::link::Piece;
 use link::link::link;
-use link::memory::Memory;
+use compiler::memory::Memory;
 use native::libraries::Libraries;
 use native::natives::Native;
 use native::natives::Natives;

@@ -84,6 +84,8 @@ class Target {
     /// Whether loops and calls are shared with other threads where that is worth it
     /// (`opt::forks`).
     pub forks: bool,
+    /// The strategy for the program's memory that `--memory` names, or "".
+    pub strategy: string,
 }
 
 /// No clause is checked.
@@ -123,6 +125,7 @@ fn this_target() -> Target {
         "",
         false,
         false,
+        "",
     );
 }
 
@@ -282,6 +285,8 @@ impl Target {
                 self.folds = self.folds && words[i + 1] != "off";
             } else if words[i] == "--auto-par" {
                 self.forks = self.forks && words[i + 1] != "off";
+            } else if words[i] == "--memory" {
+                self.strategy = words[i + 1];
             } else if words[i] == "--comptime-steps" {
                 self.steps = parse_int(words[i + 1]).unwrap_or(STEPS);
             } else if words[i] == "--comptime-mem" {

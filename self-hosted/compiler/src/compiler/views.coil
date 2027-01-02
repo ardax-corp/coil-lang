@@ -24,7 +24,7 @@ use compiler::types::is_view;
 use compiler::types::ty_text;
 use compiler::writes::Effect;
 use compiler::writes::Known;
-use compiler::writes::has;
+use compiler::writes::does;
 use compiler::writes::root;
 use syntax::diagnostic::Diagnostic;
 use text::{Joined, Searchable};
@@ -245,7 +245,7 @@ impl Finder {
                     let i = 0;
                     let gives = self.view(at).is_some();
                     for a in args {
-                        if has(self.known.all[g].keeps, i) && !(i == 0 && gives) {
+                        if does(self.known.all[g].keeps, i, self.body, a) && !(i == 0 && gives) {
                             if let Option::Some(name) = self.view(a) {
                                 self.error(
                                     "E0151",
@@ -618,9 +618,9 @@ impl Finder {
                         }
                         for j in 0..args.len() {
                             if args[j] == v {
-                                if has(self.known.all[g].keeps, j) {
+                                if does(self.known.all[g].keeps, j, self.body, args[j]) {
                                     why = "is passed to a call that may keep it";
-                                } else if has(self.known.all[g].gives, j) {
+                                } else if does(self.known.all[g].gives, j, self.body, args[j]) {
                                     work.push(i);
                                 }
                             }
@@ -826,7 +826,7 @@ impl Finder {
             Kind::Call(g, _, args) => {
                 let i = 0;
                 for a in args {
-                    if has(self.known.all[g].writes, i) {
+                    if does(self.known.all[g].writes, i, self.body, a) {
                         out.push(a);
                     }
                     i += 1;
@@ -914,7 +914,7 @@ impl Finder {
                 Kind::Call(g, _, args) => {
                     let i = 0;
                     for a in args {
-                        if has(self.known.all[g].keeps, i) {
+                        if does(self.known.all[g].keeps, i, self.body, a) {
                             all.push(a);
                         }
                         i += 1;

@@ -7,7 +7,7 @@ use collections::map::HashMap;
 use io::file::read_text;
 use link::link::Piece;
 use link::link::link;
-use link::memory::Memory;
+use compiler::memory::Memory;
 use mir::func::Section;
 use native::crew::tidied;
 use native::host::RUNTIME_API;

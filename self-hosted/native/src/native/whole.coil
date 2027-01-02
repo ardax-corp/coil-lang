@@ -35,6 +35,15 @@ static let NEXT_FRAME: int = host_id("task_next_frame");
 
 static let SPAWN_SHARED: int = host_id("thread_spawn_shared");
 
+/// The most parameters that a function gets each as an argument of its own.
+const PASSED: int = 60;
+
+/// Whether a function with so many parameters gets them as words in memory, which are its
+/// second argument.
+fn is_packed(int params) -> bool {
+    return params > PASSED;
+}
+
 /// What a call of a body needs to know of it.
 class Callee {
     pub params: Vec<Ty>,

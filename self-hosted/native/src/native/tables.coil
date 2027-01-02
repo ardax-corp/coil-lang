@@ -7,7 +7,7 @@ use armature::ir::Error;
 use collections::map::HashMap;
 use link::archive::Row;
 use link::link::Linked;
-use link::memory::Strategy;
+use compiler::memory::Strategy;
 use mir::func::Func;
 use mir::func::InlineScope;
 use mir::func::Loc;

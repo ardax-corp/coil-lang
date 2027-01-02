@@ -8,6 +8,7 @@ use io::file::read_text;
 use io::file::write_bytes;
 use io::fs::create_dir_all;
 use link::link::Linked;
+use compiler::memory::Memory;
 use mir::func::Section;
 use mir::read::read_section;
 use mir::write::write_section;

@@ -4,7 +4,7 @@ use compiler::target::machine_of;
 use link::link::Linked;
 use link::link::Piece;
 use link::link::link;
-use link::memory::Memory;
+use compiler::memory::Memory;
 use tests::assert;
 use text::{Joined, Searchable};
 

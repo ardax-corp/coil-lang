@@ -1041,9 +1041,6 @@ fn is_two(Ty t, Vec<EnumDef> enums) -> bool {
 /// element.
 const MOST_WORDS: int = 16;
 
-/// The most a tuple has as a local.
-const MOST_WIDE: int = 256;
-
 /// Whether a function gives the tuple as one object.
 fn is_wide(Ty t, Vec<EnumDef> enums) -> bool {
     return is_tuple(t) && words(t, enums) > MOST_WORDS;
@@ -1672,7 +1669,7 @@ fn has_form(Ty seen, Vec<EnumDef> enums) -> bool {
                     return false;
                 }
             }
-            items.len() <= MOST_WORDS && words(t, enums) <= MOST_WIDE
+            true
         },
         Ty::Enum(_, _, _) => true,
         default => {

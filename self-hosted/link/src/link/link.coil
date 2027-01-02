@@ -17,10 +17,9 @@ use link::idle::Idle;
 use link::idle::idle;
 use link::locals::Locals;
 use link::locals::named;
-use link::memory::Memory;
-use link::probes::Line;
-use link::probes::add_probes;
-use link::memory::Strategy;
+use compiler::memory::Memory;
+use link::probes::{Line, add_probes};
+use compiler::memory::Strategy;
 use link::nofree::uncounted;
 use mir::func::Body;
 use mir::func::Func;
@@ -519,76 +518,10 @@ impl Linker {
                 // So is its class.
                 return Result::Err("`" + by + "`: a memory strategy whose class is refused");
             }
-            self.settle(last, at)?;
             self.hooks.insert(self.firsts[last] + at, hook);
             self.take(self.firsts[last] + at);
         }
         return Result::Ok(());
-    }
-
-    /// Puts the values of the statics function `at` of part `p` reads in their place: it
-    /// runs where there are none.
-    fn settle(int p, int at) -> Result<unit, string> {
-        let f = self.parts[p].program.functions[at];
-        let code = match f.code {
-            Result::Ok(code) => code,
-            Result::Err(_) => {
-                return Result::Err(refused(self.parts[p].program, at));
-            },
-        };
-        let mir = code.mir;
-        let b = 0;
-        while b < mir.blocks.len() {
-            let i = 0;
-            while i < mir.blocks[b].insts.len() {
-                let x = mir.blocks[b].insts[i];
-                if let Op::LoadStatic { slot } = x.op {
-                    let value = match self.first_value(p, slot) {
-                        Option::Some(c) => c,
-                        Option::None => {
-                            return Result::Err(
-                                "`" + f.name + "`: a static in a function of a strategy",
-                            );
-                        },
-                    };
-                    mir.blocks[b].insts[i] = new Inst(x.dest, Op::Const { value: value });
-                }
-                i += 1;
-            }
-            b += 1;
-        }
-        if names(mir, []).len() > 0 {
-            return Result::Err("`" + f.name + "`: a call in a function of a strategy");
-        }
-        code.mir = mir;
-        f.code = Result::Ok(code);
-        self.parts[p].program.functions[at] = f;
-        return Result::Ok(());
-    }
-
-    /// The constant that a static starts with.
-    fn first_value(int p, int slot) -> Option<Const> {
-        let program = self.parts[p].program;
-        for x in program.made {
-            if x.slot != slot || x.words != 1 {
-                continue;
-            }
-            if let Result::Ok(code) = program.functions[x.made_by].code {
-                if code.mir.blocks.len() != 1 {
-                    return Option::None;
-                }
-                if let Term::Return { lo, hi: _, more: _ } = code.mir.blocks[0].end() {
-                    for i in code.mir.blocks[0].insts {
-                        if let Op::Const { value } = i.op {
-                            if i.dest == lo.unwrap_or(-1) {
-                                return Option::Some(value);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return Option::None;
     }
 
     /// Function `f` of all is one of the program.

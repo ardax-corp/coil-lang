@@ -1,0 +1,237 @@
+// The functions that a strategy of the program has in the place of the runtime's: native
+// code runs them in the middle of its own, so they are made of little.
+use collections::map::HashMap;
+use compiler::memory::Memory;
+use compiler::program::Compiled;
+use compiler::program::Static;
+use mir::func::Func;
+use mir::host::host_name;
+use mir::inst::BinOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::UnaryOp;
+use text::Searchable;
+
+/// The most blocks that what decides of a cycle has: it runs with all threads stopped.
+const MOST_BLOCKS: int = 512;
+
+static let WRAPS: Vec<string> = ["num_wrapping_add", "num_wrapping_sub", "num_wrapping_mul"];
+
+static let WORDS: Vec<string> = [
+    "mem_load8",
+    "mem_load32",
+    "mem_load64",
+    "mem_store8",
+    "mem_store64",
+    "mem_cas64",
+];
+
+static let OF_BYTES: Vec<string> = [
+    "mem_copy",
+    "mem_host_available",
+    "mem_host_alloc",
+    "mem_host_resize",
+    "mem_host_free",
+];
+
+/// The functions of `memory` among `functions` that cannot run there, and why. The others
+/// get the values of the statics they read.
+fn unfit_hooks(Vec<Compiled> functions, Vec<Static> made, Memory memory) -> Vec<(int, string)> {
+    let out: Vec<(int, string)> = [];
+    for (hook, by) in memory.hooks {
+        for i in 0..functions.len() {
+            if functions[i].name != by {
+                continue;
+            }
+            match functions[i].code {
+                Result::Ok(code) => {
+                    settle(code.mir, functions, made);
+                    let why = unfit(code.mir, hook, by);
+                    if why != "" {
+                        out.push((i, why));
+                    }
+                    functions[i].code = Result::Ok(code);
+                },
+                Result::Err(why) => out.push((i, "`" + by + "`: " + why)),
+            }
+        }
+    }
+    return out;
+}
+
+/// Puts the values of the statics that `f` reads in their place: it runs where there are
+/// none.
+fn settle(Func f, Vec<Compiled> functions, Vec<Static> made) {
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].insts.len() {
+            let x = f.blocks[b].insts[i];
+            if let Op::LoadStatic { slot } = x.op {
+                if let Option::Some(c) = first_value(slot, functions, made) {
+                    f.blocks[b].insts[i] = new Inst(x.dest, Op::Const { value: c });
+                }
+            }
+        }
+    }
+}
+
+/// The constant that the static at `slot` starts with.
+fn first_value(int slot, Vec<Compiled> functions, Vec<Static> made) -> Option<Const> {
+    for x in made {
+        if x.slot != slot || x.words != 1 {
+            continue;
+        }
+        if let Result::Ok(code) = functions[x.made_by].code {
+            if code.mir.blocks.len() != 1 {
+                return Option::None;
+            }
+            if let Term::Return { lo, hi: _, more: _ } = code.mir.blocks[0].end() {
+                for i in code.mir.blocks[0].insts {
+                    if let Op::Const { value } = i.op {
+                        if i.dest == lo.unwrap_or(-1) {
+                            return Option::Some(value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return Option::None;
+}
+
+/// Why `f` cannot be there for `hook`, or "". It is `name` in the program.
+fn unfit(Func f, string hook, string name) -> string {
+    let cycles = hook.ends_with("::cycle_keep") || hook.ends_with("::cycle_walk");
+    if cycles && (f.blocks.len() > MOST_BLOCKS || loops(f)) {
+        return hook + " must be acyclic with at most " + MOST_BLOCKS.show() + " blocks";
+    }
+    let constants: HashMap<int, bool> = HashMap::new();
+    for b in f.blocks {
+        for x in b.insts {
+            if let Op::Const { value: _ } = x.op {
+                constants.insert(x.dest, true);
+            }
+            if fits(f, x, hook, cycles, constants) {
+                continue;
+            }
+            return if cycles {
+                hook + " accepts only scalar decisions and wrapping arithmetic"
+            } else {
+                "unsupported operation in allocator hook " + name +
+                ". Use raw word operations and wrapping arithmetic"
+            };
+        }
+        let ends = match b.end() {
+            Term::Jump(_) => true,
+            Term::Br { cond: _, taken: _, not_taken: _ } => true,
+            Term::Return { lo: _, hi: _, more: _ } => true,
+            default => false,
+        };
+        if !ends {
+            return "unsupported control flow in allocator hook " + name;
+        }
+    }
+    return "";
+}
+
+fn fits(Func f, Inst x, string hook, bool cycles, HashMap<int, bool> constants) -> bool {
+    return match x.op {
+        Op::Probe { id: _ } => true,
+        Op::Phi { ty: _, args: _ } => true,
+        Op::Cmp {
+            op: _,
+            ty,
+            lhs: _,
+            rhs: _,
+        } => ty != Ty::F64,
+        Op::Const { value } => match value {
+            Const::F64(_) => false,
+            default => true,
+        },
+        Op::Unary { op, src } => if op == UnaryOp::Not {
+            f.types[src] == Ty::Bool
+        } else {
+            constants.contains(src)
+        },
+        Op::Bin {
+            op,
+            ty: _,
+            lhs: _,
+            rhs: _,
+        } => op == BinOp::BitAnd ||
+             op == BinOp::BitOr ||
+             op == BinOp::Xor ||
+             op == BinOp::Shl ||
+             op == BinOp::Shr,
+        Op::HostInvoke {
+            hi,
+            id,
+            layout: _,
+            args,
+        } => hi.is_none() &&
+             may_ask(host_name(id), hook, cycles, args.len() > 0 && constants.contains(args[0])),
+        default => false,
+    };
+}
+
+/// Whether what is there for `hook` may call `name` of the runtime. `known`: with a
+/// constant.
+fn may_ask(string name, string hook, bool cycles, bool known) -> bool {
+    if has(WRAPS, name) {
+        return true;
+    }
+    if cycles {
+        return false;
+    }
+    let bytes = hook.ends_with("_bytes");
+    let stack = hook.ends_with("stack");
+    return if has(WORDS, name) {
+        true
+    } else if name == "mem_bumps" || name == "mem_counters" {
+        hook.ends_with("::alloc") || hook.ends_with("::refill")
+    } else if name == "mem_layout" {
+        known
+    } else if name == "mem_os_map" || name == "mem_os_unmap" {
+        bytes || stack
+    } else if name == "mem_os_protect" || name == "mem_os_page_size" {
+        stack
+    } else {
+        bytes && has(OF_BYTES, name)
+    };
+}
+
+/// Whether `f` can come back to a block.
+fn loops(Func f) -> bool {
+    let state: Vec<int> = [];
+    for _ in f.blocks {
+        state.push(0);
+    }
+    return comes_back(f, f.entry, state);
+}
+
+/// Whether a way from block `b` leads to one that the way here passed (1 in `state`). 2 is
+/// one whose ways are all known to end.
+fn comes_back(Func f, int b, Vec<int> state) -> bool {
+    if state[b] != 0 {
+        return state[b] == 1;
+    }
+    state[b] = 1;
+    for next in f.blocks[b].end().successors() {
+        if comes_back(f, next, state) {
+            return true;
+        }
+    }
+    state[b] = 2;
+    return false;
+}
+
+fn has(Vec<string> list, string x) -> bool {
+    for y in list {
+        if x == y {
+            return true;
+        }
+    }
+    return false;
+}

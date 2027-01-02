@@ -16,6 +16,7 @@ use compiler::hir::vec_writes;
 use compiler::types::is_borrow;
 use compiler::writes::Effect;
 use compiler::writes::fields_to;
+use compiler::writes::does;
 use compiler::writes::has;
 use compiler::writes::root;
 use text::Searchable;
@@ -151,7 +152,8 @@ impl Later {
                 },
                 Kind::Call(g, _, args) => {
                     for i in 0..args.len() {
-                        if !has(self.effects[g].writes, i) || root(body, args[i]) != l {
+                        if !does(self.effects[g].writes, i, body, args[i]) ||
+                           root(body, args[i]) != l {
                             continue;
                         }
                         let own = fields_to(body, args[i]);

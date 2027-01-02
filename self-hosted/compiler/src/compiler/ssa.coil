@@ -43,8 +43,9 @@ class Ssa {
     pub now: Option<Loc>,
 }
 
-/// More locals than a function has.
-const LOCALS: int = 1048576;
+/// More than the number of any word of a local (`compiler::lower::slot`): one that has 65536
+/// words fits.
+const LOCALS: int = 1 << 32;
 
 impl Ssa {
     /// A function with one empty block, the current one.

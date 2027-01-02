@@ -11,11 +11,6 @@ takes the archive as one of its own. (`coil package` takes only source.)
 - `link::runtime` compiles the parts of the runtime that are in every program, from
   their Coil sources in `compiler/src/prelude`: how text is written, and the functions
   that count and free objects, or those a strategy has in their place.
-- `link::memory` finds how the program's memory is managed: `#[memory(..)]` or
-  `#[allocator(..)]` on its `main`, or `--memory` (`docs/internals/memory-strategy.md`).
-  A strategy may be a class of the program (`#[memory_strategy(key)]`), whose functions
-  then stand for the runtime's. It takes these attributes out of the source, since the
-  compiler has no use for them, and puts spaces there so that all else keeps its place.
 - `link::nofree` takes the counts out of a program under `NoFree`, and lets an object
   with a `drop` go where its function is plainly done with it.
 - `link::exports` has the `extern fn`s of the program's file, which a host calls through
@@ -37,8 +32,8 @@ A function the compiler refuses makes an error only where the program reaches it
 
 What the program may do is said with the flags of `coil` (`-A`, `--allow-net`, `--allow-dload m`),
 and nothing is allowed without them; `--file-flags` takes the `// @flags` line of the file too.
-`--memory` names a strategy as `coil --memory` does, for a program whose `main` and
-`// @memory` line name none. `--opt` optimizes the program with [`opt`](../opt). With `--cases` a file of tests also
+`--memory` names a strategy as `coil --memory` does; with `--file-flags` the file's `// @memory`
+line does it where no flag names one. `--opt` optimizes the program with [`opt`](../opt). With `--cases` a file of tests also
 gets a function for each of them, as `coil test` has them: `coil run --test-case N` runs test N.
 
 `tools/compare.py` builds the corpus with this and with the Rust compiler, runs
@@ -58,6 +53,5 @@ What is missing:
 - Locals of more than one word for a debugger.
 - An `extern fn` cannot take or give an `extern struct` (`link::exports`); in the program
   itself they are taken, and the archive names the C functions and the structs.
-- A strategy class whose functions use its static fields: the compiler refuses such a class.
 - Under `NoFree`, the Rust compiler finds more objects that it can let go early. Those
   have their `drop` at the end here.

@@ -94,6 +94,7 @@ use native::whole::Whole;
 use native::whole::result_width;
 use native::whole::body_name;
 use native::whole::counted_homes;
+use native::whole::is_packed;
 use native::whole::makes_objects;
 use native::whole::may_release;
 use native::whole::pad_name;
@@ -151,7 +152,8 @@ const NO_SITE: int = 0xffffffff;
 /// What a frame without counted words says it has, as a generator waits.
 const EMPTY_FRAME: int = 8;
 
-/// The words of the record of a generator without a stack: its second parameter.
+/// The words of the record of a generator without a stack, and those of a function with too
+/// many parameters: its second parameter.
 const WORDS_OF: int = 1;
 
 /// A shape comes with the words of an element.
@@ -306,6 +308,11 @@ fn body_code(Whole w, int index, Func f, bool pad) -> Result<(Code, Width), stri
     let widths: Vec<Width> = [Width::I64];
     if pad || steps.is_some() {
         widths.push(Width::I64);
+    } else if is_packed(f.params.len()) {
+        widths.push(Width::I64);
+        if f.ret_more.len() > 0 {
+            widths.push(Width::I64);
+        }
     } else {
         for p in f.params {
             widths
@@ -816,23 +823,30 @@ impl Maker {
         self.turn(at, middle, high);
     }
 
+    /// Reads the parameters that come as words in memory.
+    fn unpack() {
+        let m = self.m;
+        let c = m.c;
+        for i in 0..m.f.params.len() {
+            let p = m.f.params[i];
+            if !m.stays(p) {
+                let word = c.load(WORDS_OF, 8 * i);
+                if m.f.ty(p) == Ty::Bool {
+                    word = c.word(c.with(Binary::Eq, c.with(Binary::And, word, 0xff), 1));
+                }
+                m.set_word(p, word);
+            }
+            self.keep_local(p);
+        }
+    }
+
     /// What the record of a generator without a stack holds as it starts: its parameters,
     /// and zeros.
     fn begin_steps() {
         let m = self.m;
         let c = m.c;
         let f = m.f;
-        for i in 0..f.params.len() {
-            let p = f.params[i];
-            if m.stays(p) {
-                continue;
-            }
-            let word = c.load(WORDS_OF, 8 * i);
-            if f.ty(p) == Ty::Bool {
-                word = c.word(c.with(Binary::Eq, c.with(Binary::And, word, 0xff), 1));
-            }
-            m.set_word(p, word);
-        }
+        self.unpack();
         if let Option::Some(bits) = counted_homes(f) {
             if self.homes >= 0 || bits == 0 {
                 let at = if self.homes >= 0 {
@@ -867,10 +881,15 @@ impl Maker {
                 }
             }
             let next = 1;
-            for p in f.params {
-                m.set(p, next);
-                self.keep_local(p);
-                next += 1;
+            if is_packed(f.params.len()) {
+                self.unpack();
+                next = 2;
+            } else {
+                for p in f.params {
+                    m.set(p, next);
+                    self.keep_local(p);
+                    next += 1;
+                }
             }
             if f.ret_more.len() > 0 {
                 self.more = next;
@@ -1095,8 +1114,12 @@ impl Maker {
                 hi: _,
                 more,
                 target: _,
-                args: _,
-            } => more.len(),
+                args,
+            } => if is_packed(args.len()) && args.len() > more.len() {
+                args.len()
+            } else {
+                more.len()
+            },
             Op::HostInvoke {
                 hi: _,
                 id,
@@ -2888,8 +2911,15 @@ impl Maker {
         let f = self.w.callee(to);
         let n = self.may_wait(self.w.waits[to]);
         let all: Vec<int> = [0];
-        for v in given {
-            all.push(v);
+        if is_packed(f.params.len()) {
+            for k in 0..given.len() {
+                c.store(self.spot(self.room), 8 * k, given[k]);
+            }
+            all.push(self.spot(self.room));
+        } else {
+            for v in given {
+                all.push(v);
+            }
         }
         if f.more {
             all.push(self.spot(self.room));
@@ -3671,6 +3701,10 @@ fn entry_graph(Whole w, int index) -> Result<Graph, string> {
     }
     let args: Vec<int> = [0];
     let k = 0;
+    if is_packed(f.params.len()) {
+        args.push(1);
+        f.params = Vec::new();
+    }
     for ty in f.params {
         let word = c.load(1, 8 * k);
         args.push(as_param(c, ty, word));

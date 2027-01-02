@@ -1,48 +1,83 @@
 // @flags --allow-read --allow-write --allow-env
 // What `main` says of memory, and programs that are not counted.
-use compiler::compile::compile;
-use compiler::grants::anything;
-use link::link::Linked;
-use link::link::Piece;
-use link::link::link;
-use link::memory::Chosen;
-use link::memory::Memory;
-use link::memory::Strategy;
-use link::memory::choose;
+use link::link::{Linked, Piece, link};
+use compiler::compile::compile_for;
+use compiler::memory::Memory;
+use compiler::memory::Strategy;
+use compiler::program::Program;
+use compiler::target::machine_of;
+use mir::inst::Const;
 use mir::inst::Op;
 use mir::verify::verify;
 use mir::write::write_section;
 use opt::optimize::optimize_program;
+use syntax::diagnostic::Severity;
 use tests::assert;
-use text::Searchable;
+use text::{Joined, Searchable};
 
-const OWN: string = "use memory::Strategy; #[memory_strategy(mine)] class Own { static cells: int = 4, } " + "impl Strategy for Own { fn counts() -> bool { return true; } fn counts_all() -> bool { return true; } fn frees() -> bool { return true; } fn collects() -> bool { return true; } fn traces() -> bool { return false; } } " + "impl Own { pub static fn alloc(int bytes, int a, int b, int c) -> int { return 0; } } ";
-
-/// The text of the module `a::own`.
-fn module(string path) -> Option<string> {
-    if path != "a/own" {
-        return Option::None;
+/// The strategy `mine` with these functions in its class's own impl.
+fn own(string hooks) -> string {
+    let out = "use mem::Strategy; #[memory_strategy(mine)] class Own { pub static cells: int = 4, } impl Strategy for Own { ";
+    for (name, yes) in [
+        ("counts", "1 + 1 == 2"),
+        ("counts_all", "true"),
+        ("frees", "true"),
+        ("collects", "true"),
+        ("traces", "false"),
+    ] {
+        out += "#[no_alloc] pub static fn " + name + "() -> bool { return " + yes + "; } ";
     }
-    return Option::Some(OWN);
+    return out + "} impl Own { " + hooks + " } ";
 }
 
-fn chosen(string source, string flag) -> Result<Chosen, string> {
-    return choose(source, flag, anything(), module);
+const ALLOC: string = "#[no_alloc] pub static fn alloc(int bytes, int a, int b, int c) -> int { return 0; }";
+
+/// The text of the modules `a::own` and `own`.
+fn module(string path) -> Option<string> {
+    return if path == "a/own" || path == "own" {
+        Option::Some(own(ALLOC))
+    } else {
+        Option::None
+    };
 }
 
-fn strategy(string source, string flag) -> Result<Strategy, string> {
-    let c = chosen(source, flag)?;
-    return Result::Ok(c.memory.strategy);
+fn program(string source, string flags) -> Program {
+    let all = "--prelude ../../compiler/src/prelude " + flags;
+    return compile_for(source, module, machine_of(all.split(" "), source));
 }
 
-fn why(string source, string flag) -> string {
-    return chosen(source, flag).err().unwrap_or("");
+/// How the memory of `source` is managed, with these flags.
+fn chosen(string source, string flags) -> Memory {
+    let p = program(source, "-A --allow-memory " + flags);
+    let why = told(p);
+    if why != "" {
+        panic why;
+    }
+    return p.memory;
+}
+
+/// The mistakes of `p`, without their places.
+fn told(Program p) -> string {
+    let out: Vec<string> = [];
+    for f in p.found {
+        for d in f.diagnostics {
+            if d.severity == Severity::Error {
+                out.push(d.code + " " + d.message);
+            }
+        }
+    }
+    return out.join("\n");
+}
+
+fn why(string source, string flags) -> string {
+    return told(program(source, "-A --allow-memory " + flags));
 }
 
 /// Under the strategy that `source` names.
 fn linked(string source) -> Result<Linked, string> {
-    let c = chosen(source, "")?;
-    return link([new Piece(compile(c.source), "", ["a.coil"], false, [])], false, c.memory);
+    let p = program(source, "-A");
+    let memory = p.memory;
+    return link([new Piece(p, "", ["a.coil"], false, [])], false, memory);
 }
 
 /// How many counts, and how many objects let go early, are in the program.
@@ -74,58 +109,134 @@ fn counts(Linked l) -> (int, int) {
 }
 
 test("a program is counted where nothing else is said") {
-    let c = chosen("fn main() { }", "")?;
-    assert!(c.memory.strategy == Strategy::Counting && c.memory.name == "mem::Counting");
-    assert!(c.memory.module() == "mem_rc");
+    let m = chosen("fn main() { }", "");
+    assert!(m.strategy == Strategy::Counting && m.name == "mem::Counting");
+    assert!(m.module() == "mem_rc");
 }
 
 test("main names a strategy, and what it says of the heap") {
-    let source = "#[allocator(Arena, capacity = 4096)]\nfn main() { }";
-    let c = chosen(source, "")?;
-    assert!(c.memory.strategy == Strategy::Arena && c.memory.options[0] == 4096);
-    assert!(c.memory.module() == "mem_arena");
-    // All else is where it was.
-    assert!(!c.source.contains("allocator") && c.source.len() == source.len());
-    assert!(c.source.ends_with("\nfn main() { }"));
+    let m = chosen("#[allocator(Arena, capacity = 4096)]\nfn main() { }", "");
+    assert!(m.strategy == Strategy::Arena && m.options[0] == 4096);
+    assert!(m.module() == "mem_arena");
 }
 
 test("the command line names one where main does not") {
-    assert!(strategy("fn main() { }", "gc") == Result::Ok(Strategy::MarkSweep));
-    assert!(strategy("fn main() { }", "none") == Result::Ok(Strategy::NoFree));
-    assert!(strategy("#[memory(Arena)] fn main() { }", "arena") == Result::Ok(Strategy::Arena));
-    assert!(why("#[memory(Arena)] fn main() { }", "gc").contains("disagrees"));
-    assert!(why("fn main() { }", "nothing").contains("no memory strategy"));
-}
-
-test("what a strategy does not take is an error") {
-    // The attribute stays where it is, and the checker reports it.
-    for s in [
-        "#[memory(Arena, capacity = 4096)] fn main() { }",
-        "#[allocator(Arena, growth_factor = 2)] fn main() { }",
-        "#[allocator(MarkSweep, growth_factor = 1)] fn main() { }",
-    ] {
-        let c = chosen(s, "")?;
-        assert!(c.source == s && compile(s).found[0].diagnostics.len() > 0);
-    }
-}
-
-test("a strategy of the program brings functions for the runtime's") {
-    let c = chosen(OWN + "#[allocator(Own, cells = 9)] fn main() { }", "")?;
-    assert!(c.memory.strategy == Strategy::Counting && c.memory.name == "Own");
-    assert!(c.memory.replaced("mem_rc::alloc") == Option::Some("Own::alloc"));
-    assert!(c.memory.replaced("mem_rc::stack").is_none());
-    assert!(c.source.contains("cells: int = 9"));
+    assert!(chosen("fn main() { }", "--memory gc").strategy == Strategy::MarkSweep);
+    assert!(chosen("fn main() { }", "--memory none").strategy == Strategy::NoFree);
+    assert!(chosen("#[memory(Arena)] fn main() { }", "--memory arena").strategy == Strategy::Arena);
     assert!(
-        why(OWN + "#[allocator(Own, cells = true)] fn main() { }", "").contains("expects `int`"),
+        why("#[memory(Arena)] fn main() { }", "--memory gc") ==
+        "E0416 the selected strategy `Arena` disagrees with `--memory gc`",
+    );
+    assert!(
+        why("fn main() { }", "--memory nothing") == "E0416 invalid --memory `nothing` (expected rc|none|arena|gc) or a registered `#[memory_strategy(Name)]`",
     );
 }
 
+test("what a strategy does not take is an error") {
+    let of = fn (string s) => why("#[allocator(" + s + ")] fn main() { }", "");
+    assert!(
+        of("Arena, growth_factor = 2") ==
+        "E0416 unknown allocator argument `growth_factor` for Arena",
+    );
+    assert!(
+        of("MarkSweep, growth_factor = 1") ==
+        "E0416 allocator argument `growth_factor` must be an integer >= 2",
+    );
+    assert!(
+        of("Arena, capacity = 1, arena_size = 1") ==
+        "E0416 duplicate allocator argument `arena_size`",
+    );
+    assert!(why("#[memory(Arena, capacity = 4096)] fn main() { }", "").contains("names one"));
+}
+
+test("a strategy of the program brings functions for the runtime's") {
+    let source = own(ALLOC) + "fn main() { }";
+    let m = chosen(source, "--memory mine");
+    assert!(m.strategy == Strategy::Counting && m.name == "Own");
+    assert!(m.replaced("mem_rc::alloc") == Option::Some("Own::alloc"));
+    assert!(m.replaced("mem_rc::stack").is_none());
+    // One that nobody chose does nothing.
+    assert!(chosen(source, "").hooks.len() == 0);
+    assert!(
+        told(program(source, "-A --memory mine")) ==
+        "E0414 allocator `mine` (Own) requires `--allow-memory`",
+    );
+    let other = own("") + "#[memory_strategy(mine)] class Other { } impl Strategy for Other { ";
+    assert!(why(other + "} fn main() { }", "").contains("missing memory strategy capability"));
+}
+
+test("main says what the fields of a strategy start with") {
+    let of = fn (string s) => own(
+        "#[no_alloc] pub static fn cycle_keep(int a, int b) -> bool { return b >= Own::cells; }",
+    ) + "#[allocator(Own, " + s + ")] fn main() { }";
+    let p = program(of("cells = 9"), "--allow-memory");
+    assert!(told(p) == "");
+    // The function of the strategy has the number in it.
+    let found = false;
+    for f in p.functions {
+        if f.name != "Own::cycle_keep" {
+            continue;
+        }
+        if let Result::Ok(code) = f.code {
+            for x in code.mir.blocks[0].insts {
+                if let Op::Const { value } = x.op {
+                    found = found || value == Const::I64(9);
+                }
+            }
+        }
+    }
+    assert!(found);
+    assert!(
+        why(of("cells = true"), "") == "E0416 allocator field `cells` expects `int`, got `bool`",
+    );
+    assert!(why(of("cells = 1, cells = 2"), "") == "E0416 duplicate allocator argument `cells`");
+}
+
 test("a strategy of another module") {
-    let c = chosen("use a::own::Own; #[allocator(Own, cells = 9)] fn main() { }", "")?;
-    assert!(c.memory.name == "a::own::Own");
-    assert!(c.modules.get("a/own").unwrap_or("").contains("cells: int = 9"));
-    let c = chosen("use a::own::Own; fn main() { }", "mine")?;
-    assert!(c.memory.name == "a::own::Own");
+    let m = chosen("use a::own::Own as Mine; #[allocator(Mine, cells = 9)] fn main() { }", "");
+    assert!(m.name == "a::own::Own");
+    for flag in ["mine", "own::Own"] {
+        assert!(chosen("mod own; fn main() { }", "--memory " + flag).name == "own::Own");
+    }
+}
+
+test("what runs in the place of the runtime is made of little") {
+    let of = fn (string f) => why(
+        "use mem::raw::load64; " + own("#[no_alloc] pub static fn " + f) + "fn main() { }",
+        "--memory mine",
+    );
+    assert!(of("scan(int a, int b) -> int { return load64(a) & b; }") == "");
+    assert!(
+        of("scan(int a, int b) -> int { return a + b; }") == "E0416 unsupported operation in allocator hook Own::scan. Use raw word operations and wrapping arithmetic",
+    );
+    assert!(
+        of("cycle_walk(int a, int b) -> bool { return true; }") ==
+        "E0416 expected #[no_alloc] pub static fn cycle_walk with 2 int arguments returning int",
+    );
+    assert!(
+        of("cycle_walk(int a, int b) -> int { while b > 0 { b = b >> 1; } return b; }") ==
+        "E0416 mem::slab::cycle_walk must be acyclic with at most 512 blocks",
+    );
+    assert!(
+        of("cycle_walk(int a, int b) -> int { return load64(a); }") ==
+        "E0416 mem::slab::cycle_walk accepts only scalar decisions and wrapping arithmetic",
+    );
+    assert!(
+        of("stack(int a) -> int { return 0; }") == "E0416 implement stack, free_stack together",
+    );
+}
+
+test("a region of a program that frees nothing is a block") {
+    let of = fn (string s, string region) => why(
+        "#[memory(" + s + ")] fn main() { #[memory(" + region + ")] region { return; } }",
+        "",
+    );
+    assert!(of("Counting", "Arena").contains("cannot leave"));
+    assert!(of("Arena", "Arena") == "" && of("NoFree", "Arena") == "");
+    assert!(
+        of("Arena", "Counting").contains("cannot run in a program of strategy `Arena`: only an"),
+    );
 }
 
 const DROPS: string = "class R { pub n: int } impl R { fn drop() { said(self.n); } } static let kept: Vec<R> = []; fn said(int n) { } " +

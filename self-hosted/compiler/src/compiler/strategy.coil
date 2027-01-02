@@ -1,13 +1,23 @@
 // What a program says of its memory: `#[memory(X)]` or `#[allocator(X, …)]` on
 // `main`, and the classes that are strategies of their own, `#[memory_strategy(x)]`.
-//
-// Only `Counting` is made: `main` with another strategy is refused by the checker.
+// The command line may name one as well.
+use collections::map::HashMap;
+use compiler::constant::value;
 use compiler::grants::Permits;
 use compiler::load::Module;
+use compiler::memory::FLAGS;
+use compiler::memory::Memory;
+use compiler::memory::Strategy;
+use compiler::memory::TYPES;
+use compiler::memory::builtin;
+use compiler::types::Known;
+use syntax::ast::AttrArg;
 use syntax::ast::AttrValue;
 use syntax::ast::Attribute;
 use syntax::ast::Class;
+use syntax::ast::Expr;
 use syntax::ast::ExprKind;
+use syntax::ast::FieldModifier;
 use syntax::ast::Function;
 use syntax::ast::Impl;
 use syntax::ast::Item;
@@ -16,30 +26,54 @@ use syntax::ast::StmtKind;
 use syntax::ast::Type;
 use syntax::ast::TypeKind;
 use syntax::diagnostic::Diagnostic;
-use text::Joined;
-
-/// The class of `mem` and the name of each strategy of the compiler.
-static let OWN: Vec<(string, string)> = [
-    ("Counting", "rc"),
-    ("NoFree", "none"),
-    ("Arena", "arena"),
-    ("MarkSweep", "gc"),
-];
+use text::{Joined, Searchable};
 
 static let CAPABILITIES: Vec<string> = ["counts", "counts_all", "frees", "collects", "traces"];
 
-/// How many numbers `choose` gives: the capacity, when to collect, how far the heap
-/// grows until it collects again, and how deep a collection goes.
-const OPTIONS: int = 4;
+/// Those of each strategy of the compiler, by its number: a bit for each.
+static let MEANS: Vec<int> = [15, 0, 1, 25];
+
+/// The functions a strategy may bring for those of the runtime, and how many numbers each
+/// takes.
+static let HOOKS: Vec<(string, int)> = [
+    ("alloc", 4),
+    ("stack", 1),
+    ("free_stack", 2),
+    ("refill", 2),
+    ("alloc_old", 2),
+    ("free", 2),
+    ("scan", 2),
+    ("next_slot", 2),
+    ("alloc_bytes", 2),
+    ("realloc_bytes", 2),
+    ("free_bytes", 2),
+    ("cycle_keep", 2),
+    ("free_young", 2),
+    ("take_young", 2),
+    ("cycle_walk", 2),
+];
+
+/// Those that come together.
+static let TOGETHER: Vec<Vec<string>> = [
+    ["alloc_bytes", "realloc_bytes", "free_bytes"],
+    ["stack", "free_stack"],
+];
+
+/// A class that is a strategy, and where it is.
+class Registered {
+    pub key: string,
+    pub class: string,
+    /// Its module, by number.
+    pub module: int,
+    /// `a::b::C`.
+    pub path: string,
+    /// The strategy of the compiler that does what it says of itself.
+    pub code: int,
+}
 
 /// Whether `name` is a strategy that comes with the compiler.
 fn is_own(string name) -> bool {
-    for x in OWN {
-        if x[0] == name {
-            return true;
-        }
-    }
-    return false;
+    return position(TYPES, name) >= 0;
 }
 
 /// The attribute that chooses the memory of the program.
@@ -74,30 +108,116 @@ fn named(Attribute a) -> string {
     };
 }
 
-/// The options of the memory that the program's `main` states, 0 where it states none.
-/// What is wrong with that and with the strategies of the program is added to the
-/// mistakes of the modules.
-fn choose(Vec<Module> modules, Permits may) -> Vec<int> {
-    let options: Vec<int> = [];
-    for _ in 0..OPTIONS {
-        options.push(0);
+/// The memory of the program: what its `main` names, or else `flag`, as `--memory`
+/// takes it, "" for none. What is wrong with that and with the strategies of the program
+/// is added to the mistakes of the modules. The fields of the chosen class start with
+/// what `main` says of them.
+fn choose(Vec<Module> modules, Permits may, string flag) -> Memory {
+    let known = registry(modules);
+    let start = 0;
+    let end = 0;
+    let given: Vec<AttrArg> = [];
+    let name = "";
+    let broken = false;
+    for i in 0..modules.len() {
+        for item in modules[i].tree.items {
+            if let Option::Some(a) = choice_of_main(item) {
+                let why = "";
+                if i > 0 {
+                    why = "`#[allocator(...)]` or `#[memory(...)]` chooses the program's memory strategy, so only the entry module's `fn main` may carry it";
+                } else if chosen(item.attrs) > 1 {
+                    why = "choose the program allocator only once";
+                    broken = true;
+                } else {
+                    start = item.start;
+                    end = item.end;
+                    name = named(a);
+                    broken = name == "";
+                    if a.name.text == "allocator" {
+                        given = a.args;
+                        if broken {
+                            // The checker looks at `#[memory]`.
+                            why = "`#[allocator(Strategy)]` selects a strategy on `fn main` with optional constant arguments";
+                        }
+                    }
+                }
+                if why != "" {
+                    modules[i]
+                        .diagnostics
+                        .push(Diagnostic::error("E0416", why, item.start, item.end));
+                }
+            }
+        }
     }
-    let names: Vec<string> = [];
-    let types: Vec<string> = [];
-    // The place of each of these: its module.
-    let homes: Vec<string> = [];
+    if broken {
+        return builtin(0);
+    }
+    let picked = match pick(modules, known, name, flag) {
+        Result::Ok(x) => x,
+        Result::Err(why) => {
+            modules[0].diagnostics.push(Diagnostic::error("E0416", why, start, end));
+            return builtin(0);
+        },
+    };
+    let (code, at) = picked;
+    let memory = builtin(code);
+    if at >= 0 {
+        let r = known[at];
+        if !may.raw_memory(modules[r.module].path) {
+            let why = "allocator `" + r.key + "` (" + r.path + ") requires `--allow-memory`";
+            modules[0].diagnostics.push(Diagnostic::error("E0414", why, start, end));
+        }
+        memory.name = r.path;
+    }
+    let why = apply(modules, known, at, given, memory);
+    if why == "" && at >= 0 {
+        why = bring(modules, known[at], memory);
+    }
+    if why != "" {
+        modules[0].diagnostics.push(Diagnostic::error("E0416", why, start, end));
+    }
+    return memory;
+}
+
+/// The attribute of a `main` that chooses the memory.
+fn choice_of_main(Item item) -> Option<Attribute> {
+    return match item.kind {
+        ItemKind::Function(f) => if f.name.text == "main" {
+            choice(item.attrs)
+        } else {
+            Option::None
+        },
+        default => Option::None,
+    };
+}
+
+/// The classes of the program that are strategies.
+fn registry(Vec<Module> modules) -> Vec<Registered> {
+    let out: Vec<Registered> = [];
     for i in 0..modules.len() {
         if modules[i].native {
             continue;
         }
         for item in modules[i].tree.items {
             if let ItemKind::Class(c) = item.kind {
-                match registered(modules[i], item, c, names) {
-                    Result::Ok(key) => {
+                match registered(modules[i], item, c, out) {
+                    Result::Ok(x) => {
+                        let (key, code) = x;
                         if key != "" {
-                            names.push(key);
-                            types.push(c.name.text);
-                            homes.push(modules[i].path);
+                            let path = modules[i].path;
+                            out.push(
+                                new Registered(
+                                    key,
+                                    c.name.text,
+                                    i,
+                                    if path == "" {
+                                        c.name.text
+                                    } else {
+                                        path + "::" + c.name.text
+                                    },
+                                    code,
+                                ),
+                            );
                         }
                     },
                     Result::Err(why) => modules[i]
@@ -107,78 +227,96 @@ fn choose(Vec<Module> modules, Permits may) -> Vec<int> {
             }
         }
     }
-    for i in 0..modules.len() {
-        for item in modules[i].tree.items {
-            let why = "";
-            if let ItemKind::Function(f) = item.kind {
-                if f.name.text != "main" {
-                    continue;
-                }
-                if let Option::Some(a) = choice(item.attrs) {
-                    let name = named(a);
-                    if i > 0 {
-                        why = "`#[allocator(...)]` or `#[memory(...)]` chooses the program's memory strategy, so only the entry module's `fn main` may carry it";
-                    } else if chosen(item.attrs) > 1 {
-                        why = "choose the program allocator only once";
-                    } else if name == "" {
-                        // The checker looks at `#[memory]`.
-                        if a.name.text == "allocator" {
-                            why = "`#[allocator(Strategy)]` selects a strategy on `fn main` with optional constant arguments";
-                        }
-                    } else if !is_own(name) {
-                        if !has(types, name) {
-                            why = unknown(name);
-                        }
-                        for t in 0..types.len() {
-                            if types[t] == name && !may.raw_memory(homes[t]) {
-                                modules[i]
-                                    .diagnostics
-                                    .push(
-                                        Diagnostic::error(
-                                            "E0414",
-                                            may_not_allocate(names[t], homes[t], name),
-                                            item.start,
-                                            item.end,
-                                        ),
-                                    );
-                            }
-                        }
-                    } else if a.name.text == "allocator" {
-                        why = apply(a, name, options);
-                    }
-                }
-            }
-            if why != "" {
-                modules[i].diagnostics.push(Diagnostic::error("E0416", why, item.start, item.end));
-            }
-        }
-    }
-    return options;
+    return out;
 }
 
-/// What is wrong with the strategy `key`, class `name` of the module `home`, where that
-/// may not use raw memory.
-fn may_not_allocate(string key, string home, string name) -> string {
-    return "allocator `" + key + "` (" + (if home == "" {
-        name
+/// The strategy that `name` is on `main`, or else `flag`, both as they are written and ""
+/// where there is none: that of the compiler, and its place in `known` or -1.
+fn pick(
+    Vec<Module> modules,
+    Vec<Registered> known,
+    string name,
+    string flag,
+) -> Result<(int, int), string> {
+    // What `--memory` takes each for.
+    let own = if position(FLAGS, flag) >= 0 {
+        position(FLAGS, flag)
     } else {
-        home + "::" + name
-    }) + ") requires `--allow-memory`";
+        position(TYPES, flag)
+    };
+    let by_flag = -1;
+    for i in 0..known.len() {
+        if flag != "" && (known[i].key == flag || own < 0 && known[i].path == flag) {
+            by_flag = i;
+        }
+    }
+    if name == "" {
+        if by_flag >= 0 {
+            return Result::Ok((known[by_flag].code, by_flag));
+        }
+        if flag == "" {
+            return Result::Ok((0, -1));
+        }
+        if own >= 0 {
+            return Result::Ok((own, -1));
+        }
+        return Result::Err(
+            "invalid --memory `" + flag + "` (expected " + FLAGS.join("|") +
+            ") or a registered `#[memory_strategy(Name)]`",
+        );
+    }
+    let code = position(TYPES, name);
+    let at = -1;
+    if code < 0 {
+        let path = path_of(modules[0], name);
+        for i in 0..known.len() {
+            if known[i].path == path {
+                at = i;
+            }
+        }
+        if at < 0 {
+            return Result::Err(unknown(name));
+        }
+        code = known[at].code;
+    }
+    if flag != "" && (at != by_flag || at < 0 && code != own) {
+        return Result::Err(
+            "the selected strategy `" + name + "` disagrees with `--memory " + flag + "`",
+        );
+    }
+    return Result::Ok((code, at));
+}
+
+/// The class that `name` is in module `m`, `a::b::C`.
+fn path_of(Module m, string name) -> string {
+    for i in m.imports {
+        if i.name == name {
+            return i.path;
+        }
+    }
+    return name;
 }
 
 /// What is wrong with a strategy that nobody knows.
 fn unknown(string name) -> string {
     let all: Vec<string> = [];
-    for x in OWN {
-        all.push("`" + x[0] + "`");
+    for x in TYPES {
+        all.push("`" + x + "`");
     }
     return "unknown memory strategy `" + name + "` (expected " + all.join(" or ") + ")";
 }
 
-/// Puts what `a` states in `options`; gives what is wrong, or "".
-fn apply(Attribute a, string strategy, Vec<int> options) -> string {
+/// Has `memory` and the fields of the strategy at `at` of `known`, -1 for one of the
+/// compiler, start with what `given` says; gives what is wrong, or "".
+fn apply(
+    Vec<Module> modules,
+    Vec<Registered> known,
+    int at,
+    Vec<AttrArg> given,
+    Memory memory,
+) -> string {
     let seen: Vec<string> = [];
-    for x in a.args {
+    for x in given {
         let key = match x.key {
             Option::Some(k) => k.text,
             Option::None => "",
@@ -186,7 +324,8 @@ fn apply(Attribute a, string strategy, Vec<int> options) -> string {
         if key == "" {
             continue;
         }
-        let name = if key == "arena_size" && strategy == "Arena" {
+        let of_class = at >= 0 && has_field(modules[known[at].module], known[at].class, key);
+        let name = if key == "arena_size" && !of_class && memory.strategy == Strategy::Arena {
             "capacity"
         } else {
             key
@@ -195,41 +334,216 @@ fn apply(Attribute a, string strategy, Vec<int> options) -> string {
             return "duplicate allocator argument `" + key + "`";
         }
         seen.push(name);
-        let collects = strategy == "Counting" || strategy == "MarkSweep";
-        let at = if name == "capacity" {
-            0
-        } else if name == "gc_threshold" && collects {
-            1
-        } else if name == "growth_factor" && collects {
-            2
-        } else if name == "max_depth" && strategy == "Counting" {
-            3
+        let why = if of_class {
+            set_field(modules, known[at], key, x.value)
         } else {
-            -1
+            set_option(memory, name, key, x.value)
         };
-        if at < 0 {
-            return "unknown allocator argument `" + key + "` for " + strategy;
+        if why != "" {
+            return why;
         }
-        let least = if at == 2 {
-            2
-        } else {
-            1
-        };
-        let n = match x.value {
-            AttrValue::Int(n) => n,
-            default => 0,
-        };
-        if n < least {
-            return "allocator argument `" + key + "` must be an integer >= " + least.show();
-        }
-        options[at] = n;
     }
     return "";
 }
 
-/// The name under which class `c` is a strategy, or "" where it is none. `names` are
-/// those of others.
-fn registered(Module m, Item item, Class c, Vec<string> names) -> Result<string, string> {
+/// Puts what the heap starts with in its place; gives what is wrong, or "". `key` is how
+/// the program calls `name`.
+fn set_option(Memory memory, string name, string key, AttrValue value) -> string {
+    let counting = memory.strategy == Strategy::Counting;
+    let collects = counting || memory.strategy == Strategy::MarkSweep;
+    let at = position(["capacity", "gc_threshold", "growth_factor", "max_depth"], name);
+    if at < 0 || (at == 1 || at == 2) && !collects || at == 3 && !counting {
+        let code: int = memory.strategy;
+        return "unknown allocator argument `" + key + "` for " + TYPES[code];
+    }
+    let least = if at == 2 {
+        2
+    } else {
+        1
+    };
+    let n = match value {
+        AttrValue::Int(n) => n,
+        default => 0,
+    };
+    if n < least {
+        return "allocator argument `" + key + "` must be an integer >= " + least.show();
+    }
+    memory.options[at] = n;
+    return "";
+}
+
+/// Whether the class `class` of module `m` has the field `name`.
+fn has_field(Module m, string class, string name) -> bool {
+    for item in m.tree.items {
+        if let ItemKind::Class(c) = item.kind {
+            if c.name.text == class {
+                for f in c.fields {
+                    if f.name.text == name {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// Has the field `name` of the class of `r` start with `value`; gives what is wrong, or "".
+fn set_field(Vec<Module> modules, Registered r, string name, AttrValue value) -> string {
+    let (kind, ty) = match value {
+        AttrValue::Int(n) => (ExprKind::Int(n), "int"),
+        AttrValue::Bool(b) => (ExprKind::Bool(b), "bool"),
+        AttrValue::Float(f) => (ExprKind::Float(f), "float"),
+        AttrValue::Str(s) => (ExprKind::Str(s), "string"),
+        AttrValue::Name(n) => (ExprKind::Name(n), "a name"),
+    };
+    for i in 0..modules[r.module].tree.items.len() {
+        if let ItemKind::Class(c) = modules[r.module].tree.items[i].kind {
+            if c.name.text != r.class {
+                continue;
+            }
+            for k in 0..c.fields.len() {
+                let f = c.fields[k];
+                if f.name.text != name {
+                    continue;
+                }
+                let is_static = match f.modifier {
+                    FieldModifier::Static => true,
+                    default => false,
+                };
+                if !is_static {
+                    return "allocator argument `" + name + "` needs a static field";
+                }
+                if !is_type(f.ty, ty) {
+                    return "allocator field `" + name + "` expects `" + type_name(f.ty) + "`, got `" +
+                           ty + "`";
+                }
+                if let Option::Some(e) = f.init {
+                    c.fields[k].init = Option::Some(new Expr(e.id, e.start, e.end, kind));
+                    modules[r.module].tree.items[i].kind = ItemKind::Class(c);
+                    return "";
+                }
+                return "allocator field `" + name + "` has no value";
+            }
+        }
+    }
+    return "";
+}
+
+/// Notes the functions of the class of `r` that are there for some of the runtime; gives
+/// what is wrong, or "".
+fn bring(Vec<Module> modules, Registered r, Memory memory) -> string {
+    let names: Vec<string> = [];
+    for (f, is_open) in methods(modules[r.module], r.class) {
+        let name = f.name.text;
+        let takes = -1;
+        for (hook, n) in HOOKS {
+            if hook == name {
+                takes = n;
+            }
+        }
+        if takes < 0 {
+            continue;
+        }
+        if name.starts_with("cycle_") && memory.strategy != Strategy::Counting {
+            return name + " requires Counting ownership and collection";
+        }
+        let gives = if name == "free_stack" {
+            "unit"
+        } else if name == "cycle_keep" {
+            "bool"
+        } else {
+            "int"
+        };
+        if !is_open || !is_word_function(f, takes, gives) {
+            return "expected #[no_alloc] pub static fn " + name + " with " + takes.show() +
+                   " int arguments returning " + gives;
+        }
+        if has(names, name) {
+            return "duplicate allocator method `" + name + "`";
+        }
+        names.push(name);
+        memory.hooks.push((hook_path(name, memory), r.path + "::" + name));
+    }
+    for group in TOGETHER {
+        let n = 0;
+        for name in group {
+            if has(names, name) {
+                n += 1;
+            }
+        }
+        if n != 0 && n != group.len() {
+            return "implement " + group.join(", ") + " together";
+        }
+    }
+    return "";
+}
+
+/// The functions in the plain impls of the class `class` of module `m`, and whether each is
+/// `pub` and `#[no_alloc]`.
+fn methods(Module m, string class) -> Vec<(Function, bool)> {
+    let out: Vec<(Function, bool)> = [];
+    for item in m.tree.items {
+        if let ItemKind::Impl(x) = item.kind {
+            if x.of.is_some() || !is_type(x.target, class) {
+                continue;
+            }
+            for member in x.members {
+                if let ItemKind::Function(f) = member.kind {
+                    let no_alloc = false;
+                    for a in member.attrs {
+                        no_alloc = no_alloc || a.name.text == "no_alloc";
+                    }
+                    out.push((f, member.public && no_alloc));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// Whether `f` is a plain static function that takes so many ints and gives `gives`.
+fn is_word_function(Function f, int takes, string gives) -> bool {
+    for p in f.params.params {
+        let is_int = match p.ty {
+            Option::Some(t) => is_type(t, "int"),
+            Option::None => false,
+        };
+        if p.rest || !is_int {
+            return false;
+        }
+    }
+    let same = match f.returns {
+        Option::Some(t) => is_type(t, gives),
+        Option::None => gives == "unit",
+    };
+    return same &&
+           f.is_static &&
+           !f.is_gen &&
+           f.type_params.len() == 0 &&
+           f.params.params.len() == takes &&
+           f.body.is_some();
+}
+
+/// The function of the runtime that `name` of a strategy is there for.
+fn hook_path(string name, Memory memory) -> string {
+    return if name == "alloc" {
+        memory.module() + "::alloc"
+    } else if name == "stack" || name == "free_stack" {
+        "mem_rc::" + name
+    } else {
+        "mem::slab::" + name
+    };
+}
+
+/// The name under which class `c` is a strategy, or "" where it is none, and the strategy
+/// of the compiler that does what it says. `others` are those so far.
+fn registered(
+    Module m,
+    Item item,
+    Class c,
+    Vec<Registered> others,
+) -> Result<(string, int), string> {
     let key = "";
     let marks = 0;
     for a in item.attrs {
@@ -241,37 +555,34 @@ fn registered(Module m, Item item, Class c, Vec<string> names) -> Result<string,
         }
     }
     if marks == 0 {
-        return Result::Ok("");
+        return Result::Ok(("", -1));
     }
     if marks > 1 || key == "" || c.type_params.len() > 0 {
         return Result::Err("expected one `#[memory_strategy(Name)]` on a concrete class");
     }
-    let found = false;
+    let code = -1;
     for other in m.tree.items {
         if let ItemKind::Impl(x) = other.kind {
             if is_strategy(m, x) && is_type(x.target, c.name.text) {
-                found = true;
-                capable(x)?;
+                code = capable(x)?;
                 break;
             }
         }
     }
-    if !found {
+    if code < 0 {
         return Result::Err(
             "allocator `" + c.name.text + "` needs an impl of `mem::Strategy` in its module",
         );
     }
-    let taken = is_own(key) || is_own(c.name.text);
-    for x in OWN {
-        taken = taken || x[1] == key;
-    }
-    if taken {
+    if is_own(key) || is_own(c.name.text) || has(FLAGS, key) {
         return Result::Err("allocator name `" + key + "` is reserved for a built-in strategy");
     }
-    if has(names, key) {
-        return Result::Err("duplicate allocator name `" + key + "` in this program");
+    for x in others {
+        if x.key == key {
+            return Result::Err("duplicate allocator name `" + key + "` in this program");
+        }
     }
-    return Result::Ok(key);
+    return Result::Ok((key, code));
 }
 
 /// Whether `x` is an impl of `mem::Strategy`, which the module has to import.
@@ -297,8 +608,16 @@ fn is_type(Type t, string name) -> bool {
     };
 }
 
-/// Whether the functions of `x` say what the runtime can do.
-fn capable(Impl x) -> Result<unit, string> {
+/// The last name of the type `t`.
+fn type_name(Type t) -> string {
+    return match t.kind {
+        TypeKind::Named(p, _) => p.segments[p.segments.len() - 1].text,
+        default => "another type",
+    };
+}
+
+/// The strategy of the compiler that does what the functions of `x` say.
+fn capable(Impl x) -> Result<int, string> {
     let said: Vec<string> = [];
     let bits = 0;
     if x.type_params.len() > 0 {
@@ -356,39 +675,41 @@ fn capable(Impl x) -> Result<unit, string> {
             return Result::Err("missing memory strategy capability `" + c + "`");
         }
     }
-    // Those of `Counting`, `Arena`, `MarkSweep` and `NoFree`.
-    if bits != 15 && bits != 1 && bits != 25 && bits != 0 {
-        return Result::Err(
-            "the runtime cannot implement this combination of memory strategy capabilities",
-        );
+    for code in 0..MEANS.len() {
+        if MEANS[code] == bits {
+            return Result::Ok(code);
+        }
     }
-    return Result::Ok(());
+    return Result::Err(
+        "the runtime cannot implement this combination of memory strategy capabilities",
+    );
 }
 
 /// The bool that `f` gives, where that is all it does.
 fn constant(Function f) -> Option<bool> {
-    if let Option::Some(b) = f.body {
-        if b.stmts.len() == 1 && b.tail.is_none() {
-            if let StmtKind::Return(Option::Some(e)) = b.stmts[0].kind {
-                if let ExprKind::Bool(x) = e.kind {
-                    return Option::Some(x);
-                }
-            }
-        }
-        if let Option::Some(e) = b.tail {
-            if let ExprKind::Bool(x) = e.kind {
-                return Option::Some(x);
-            }
+    let b = f.body?;
+    let gives = b.tail;
+    if b.stmts.len() == 1 && gives.is_none() {
+        if let StmtKind::Return(e) = b.stmts[0].kind {
+            gives = e;
         }
     }
-    return Option::None;
+    let e = gives?;
+    return match value(e, HashMap::new(), [], []) {
+        Option::Some(Known::Bool(yes)) => Option::Some(yes),
+        default => Option::None,
+    };
 }
 
 fn has(Vec<string> list, string x) -> bool {
-    for y in list {
-        if x == y {
-            return true;
+    return position(list, x) >= 0;
+}
+
+fn position(Vec<string> list, string x) -> int {
+    for i in 0..list.len() {
+        if list[i] == x {
+            return i;
         }
     }
-    return false;
+    return -1;
 }

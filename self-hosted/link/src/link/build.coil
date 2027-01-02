@@ -1,6 +1,5 @@
 // Makes the whole program of a file: reads its modules, compiles them, links them with the
 // runtime's, and makes it faster where that is asked for.
-use collections::map::HashMap;
 use compiler::compile::compile_for;
 use compiler::compile::expanded;
 use compiler::expanded::expanded_text;
@@ -14,13 +13,8 @@ use compiler::target::Target;
 use compiler::target::machine_of;
 use compiler::target::target_of;
 use io::file::read_text;
-use link::link::Linked;
-use link::link::Piece;
-use link::link::link;
-use link::link::link_counted;
-use link::memory::Chosen;
-use link::memory::Memory;
-use link::memory::choose;
+use link::link::{Linked, Piece, link, link_counted};
+use compiler::memory::Memory;
 use link::runtime::runtime;
 use mir::verify::verify;
 use opt::optimize::optimize_program;
@@ -293,9 +287,7 @@ impl Builder {
     /// Makes the runtime of programs whose memory is counted, so that a copy of this
     /// process has it.
     pub fn prepare() -> Result<unit, string> {
-        let nothing = fn (string path) => Option::None;
-        let chosen = choose("", "", machine_of(self.flags, "").may, nothing)?;
-        let _ = self.runtime(chosen.memory)?;
+        let _ = self.runtime(Memory::counting())?;
         return Result::Ok(());
     }
 
@@ -309,6 +301,11 @@ impl Builder {
         let t = machine_of(self.flags, source);
         t.packages = self.packages_for(file);
         t.keeps.on = true;
+        t.strategy = if self.memory == "" && has(self.flags, "--file-flags") {
+            named(source)
+        } else {
+            self.memory
+        };
         return t;
     }
 
@@ -317,31 +314,11 @@ impl Builder {
         return fn (string path) use (own, file) => own.text_at(file, path);
     }
 
-    /// The strategy for the memory of the program of `file`, and its text for that.
-    fn chosen(string file, string source) -> Result<Chosen, string> {
-        let flag = named(source);
-        return choose(
-            source,
-            if flag != "" {
-                flag
-            } else {
-                self.memory
-            },
-            self.target_for(file, source).may,
-            self.finder(file),
-        );
-    }
-
     /// The program of `file` alone, before it is linked and made faster, with what is known
     /// of its functions, or what is wrong with it.
     pub fn program(string file) -> Result<Program, string> {
         let source = load(file)?;
-        let chosen = self.chosen(file, source)?;
-        let program = compile_for(
-            chosen.source,
-            with_changed(self.finder(file), chosen.modules),
-            self.target_for(file, source),
-        );
+        let program = compile_for(source, self.finder(file), self.target_for(file, source));
         self.look_at(program, file);
         if program.functions.len() == 0 || self.deny && self.is_refused() {
             return Result::Err(told(self.form, self.reports));
@@ -375,23 +352,21 @@ impl Builder {
     pub fn linked_text(string file, string source) -> Result<Linked, string> {
         self.reports = Vec::new();
         let machine = self.target_for(file, source);
-        let find = self.finder(file);
-        let chosen = self.chosen(file, source)?;
-        let program = compile_for(chosen.source, with_changed(find, chosen.modules), machine);
+        let program = compile_for(source, self.finder(file), machine);
         self.look_at(program, file);
         let said = told(self.form, self.reports);
         if program.functions.len() == 0 || self.deny && self.is_refused() {
             return Result::Err(said);
         }
-        let pieces = self.runtime(chosen.memory)?;
+        let pieces = self.runtime(program.memory)?;
         let files: Vec<string> = [];
         for r in self.reports {
             files.push(r.file);
         }
         pieces.push(new Piece(program, "", files, false, []));
         let linked = match self.counted {
-            Option::Some(counted) => link_counted(pieces, self.cases, chosen.memory, counted),
-            Option::None => link(pieces, self.cases, chosen.memory),
+            Option::Some(counted) => link_counted(pieces, self.cases, program.memory, counted),
+            Option::None => link(pieces, self.cases, program.memory),
         };
         let l = linked?;
         if self.faster {
@@ -413,17 +388,6 @@ fn verified(Linked l) -> Result<unit, string> {
         }
     }
     return Result::Ok(());
-}
-
-/// `find`, with the modules `changed` in place of those with the same path.
-fn with_changed(
-    string -> Option<string> find,
-    HashMap<string, string> changed,
-) -> string -> Option<string> {
-    return fn (string path) use (find, changed) => match changed.get(path) {
-        Option::Some(text) => Option::Some(text),
-        Option::None => find(path),
-    };
 }
 
 fn folder_of(string file) -> string {

@@ -72,11 +72,38 @@ class Effect {
     pub asks: Vec<(int, int, int)>,
 }
 
-/// More parameters than bits.
+/// How many bits there are. Where a function has more parameters, the last bit is for all
+/// of those that have none of their own: what one of them does, each may do.
 const MOST: int = 60;
 
 fn has(int bits, int i) -> bool {
-    return i < MOST && (bits >> i) & 1 == 1;
+    return bits & bit_of(i) != 0;
+}
+
+/// The same for a parameter that gets the node `a` of `body`: what can change nothing has
+/// no part in what the bit of many says.
+fn does(int bits, int i, Body body, int a) -> bool {
+    return has(bits, i) && (i < MOST - 1 || is_followed(body.exprs[a].ty, body));
+}
+
+/// Whether `bits` say it of parameter `l` of `body` itself.
+fn does_here(int bits, Body body, int l) -> bool {
+    return has(bits, l) && (l < MOST - 1 || is_followed(body.locals[l].ty, body));
+}
+
+/// The bit of parameter `i`.
+fn bit_of(int i) -> int {
+    return 1 << place(i);
+}
+
+/// Which one that is.
+fn place(int i) -> int {
+    return least(i, MOST - 1);
+}
+
+/// Whether the bit of parameter `i` of `body` is for others too.
+fn is_common(Body body, int i) -> bool {
+    return i >= MOST - 1 && body.params + body.captures > MOST;
 }
 
 /// The effects of each function; none for the ones without a body. `natives`
@@ -121,8 +148,8 @@ fn effects(Vec<Option<Body>> bodies, Vec<string> natives, HashMap<int, int> open
             for l in body.locals {
                 names
                     .push(
-                        if i < body.params + body.captures && i < MOST && is_followed(l.ty, body) {
-                            1 << i
+                        if i < body.params + body.captures && is_followed(l.ty, body) {
+                            bit_of(i)
                         } else {
                             0
                         },
@@ -310,7 +337,7 @@ impl Effects {
                     replaces = replaces || self.all[g].replaces;
                     let i = 0;
                     for a in args {
-                        if has(self.all[g].writes, i) {
+                        if does(self.all[g].writes, i, body, a) {
                             replaces = replaces || root(body, a) < -1;
                             writes = writes | self.own(f, body, a);
                         }
@@ -319,7 +346,7 @@ impl Effects {
                             touches = touches | self.named(f, body, a);
                         }
                         self.asked(asks, self.named(f, body, a), by);
-                        if has(self.all[g].keeps, i) {
+                        if does(self.all[g].keeps, i, body, a) {
                             keeps = keeps | self.of(f, body, a);
                         }
                         i += 1;
@@ -372,8 +399,8 @@ impl Effects {
             }
         }
         if let Option::Some(bits) = self.open.get(f) {
-            for i in 0..least(body.params, MOST) {
-                touches = touches | bits & self.names[f][i] & 1 << i;
+            for i in 0..body.params {
+                touches = touches | bits & self.names[f][i] & bit_of(i);
             }
         }
         if body.captures > 0 {
@@ -591,7 +618,8 @@ impl Effects {
             Kind::Call(g, _, args) => {
                 let i = 0;
                 for a in args {
-                    if has(self.all[g].gives, i) || wide && has(self.all[g].shows, i) {
+                    if does(self.all[g].gives, i, body, a) ||
+                       wide && does(self.all[g].shows, i, body, a) {
                         out = out | self.sources(f, body, a, wide);
                     }
                     i += 1;
@@ -615,11 +643,13 @@ fn touched(
     int i,
     Vec<int> by,
 ) -> bool {
-    if has(all[g].touches, i) {
+    if does(all[g].touches, i, body, args[i]) {
         return true;
     }
     for x in all[g].asks {
-        if x[0] == i && x[1] < args.len() && asked(all, bodies, names, body, args[x[1]], x[2], by) {
+        if does(1 << x[0], i, body, args[i]) &&
+           x[1] < args.len() &&
+           asked(all, bodies, names, body, args[x[1]], x[2], by) {
             return true;
         }
     }
@@ -658,7 +688,7 @@ fn asked(
                 Option::None => 0,
             };
             for x in all[h].asks {
-                if x[0] == i &&
+                if x[0] == place(i) &&
                    x[1] >= own &&
                    asked(all, bodies, names, body, held[x[1] - own], x[2], by) {
                     return true;
@@ -675,6 +705,9 @@ fn asked(
             }
             for p in 0..MOST {
                 if has(names[l], p) {
+                    if is_common(body, p) {
+                        return true;
+                    }
                     by.push(p);
                     by.push(i);
                 }
@@ -705,14 +738,11 @@ fn by_value(Body body, int to, Vec<int> args) -> Effect {
     let keeps = 0;
     let i = 0;
     for a in args {
-        if i >= MOST {
-            break;
-        }
         if may_write(body, to, a, i) {
-            writes = writes | 1 << i;
+            writes = writes | bit_of(i);
         }
         if has_changing(body.exprs[a].ty, body.classes, body.enums) {
-            keeps = keeps | 1 << i;
+            keeps = keeps | bit_of(i);
         }
         i += 1;
     }
@@ -721,8 +751,8 @@ fn by_value(Body body, int to, Vec<int> args) -> Effect {
 
 /// The bit of local `l`, 0 where it is no parameter.
 fn bit(Body body, int l) -> int {
-    return if l >= 0 && l < body.params && l < MOST {
-        1 << l
+    return if l >= 0 && l < body.params {
+        bit_of(l)
     } else {
         0
     };
@@ -802,7 +832,7 @@ fn is_within(Body body, Vec<int> args, int writes, int i) -> bool {
     let l = root(body, args[i]);
     let own = fields_to(body, args[i]).len();
     for j in 0..args.len() {
-        if j != i && has(writes, j) && root(body, args[j]) == l {
+        if j != i && does(writes, j, body, args[j]) && root(body, args[j]) == l {
             if l == IN_SHARED ||
                fields_to(body, args[j]).len() < own && !are_apart(body, args[i], args[j]) {
                 return true;
@@ -1277,8 +1307,8 @@ fn into_tuples(
             Kind::Call(f, name, args) => {
                 let i = 0;
                 for a in args {
-                    let opens = known.open.contains(f) && has(all[f].touches, i);
-                    if opens || has(all[f].writes, i) {
+                    let opens = known.open.contains(f) && does(all[f].touches, i, body, a);
+                    if opens || does(all[f].writes, i, body, a) {
                         into_tuple(
                             out,
                             body,
@@ -1370,11 +1400,6 @@ fn is_remade(Body body, int a) -> bool {
 
 /// Why the body has writes the compiler does not do; none if it has none.
 fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
-    for i in MOST..body.params + body.captures {
-        if is_followed(body.locals[i].ty, body) {
-            return Option::Some("too many parameters");
-        }
-    }
     let n = -1;
     for node in body.exprs {
         n += 1;
@@ -1420,11 +1445,6 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
         let called: Option<(Effect, Vec<int>)> = match node.kind {
             Kind::Call(f, _, args) => Option::Some((all[f], args)),
             Kind::CallValue(to, args) => {
-                for i in MOST..args.len() {
-                    if is_followed(body.exprs[args[i]].ty, body) {
-                        return Option::Some("too many parameters");
-                    }
-                }
                 Option::Some((by_value(body, to, args), args))
             },
             default => Option::None,
@@ -1439,7 +1459,7 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
                     if has(effect.touches, i) && is_remade(body, a) {
                         return Option::Some("a write to a value of a type that grows without end");
                     }
-                    if has(effect.writes, i) && l != -1 {
+                    if does(effect.writes, i, body, a) && l != -1 {
                         for x in to {
                             if x == l {
                                 return Option::Some("two arguments that are written of one object");
@@ -1505,7 +1525,7 @@ fn writes_to(Body body, Vec<Effect> all, int from, int to, int l) -> bool {
                 let i = 0;
                 let any = false;
                 for a in args {
-                    any = any || has(all[f].writes, i) && root(body, a) == l;
+                    any = any || does(all[f].writes, i, body, a) && root(body, a) == l;
                     i += 1;
                 }
                 any

@@ -1,4 +1,5 @@
 // A compiled program.
+use compiler::memory::Memory;
 use compiler::externs::Export;
 use compiler::externs::Externs;
 use compiler::hir::Body;
@@ -55,8 +56,8 @@ class Program {
     pub made: Vec<Static>,
     /// What its code may do while compiling.
     pub grants: Vec<Grant>,
-    /// Those of its memory, as `compiler::strategy::choose` gives them.
-    pub options: Vec<int>,
+    /// How its memory is managed (`compiler::strategy`).
+    pub memory: Memory,
     pub externs: Externs,
     pub exports: Vec<Export>,
     /// The functions with a contract that do no more than read and change what they are

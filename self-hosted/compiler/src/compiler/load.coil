@@ -1,5 +1,6 @@
 // The modules of a program: its file and every file those name with `use`.
 use collections::map::HashMap;
+use compiler::memory::Memory;
 use compiler::builtin::PRELUDE_TRAITS;
 use compiler::builtin::declarations;
 use compiler::builtin::home;
@@ -205,6 +206,8 @@ class Modules {
     /// What the program may do when it runs.
     pub may: Permits,
     pub packages: Packages,
+    /// How its memory is managed.
+    pub memory: Memory,
 }
 
 /// How far `find_cycles` is with a module.

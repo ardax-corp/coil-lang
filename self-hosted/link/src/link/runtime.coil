@@ -5,7 +5,7 @@ use compiler::grants::anything;
 use compiler::program::Program;
 use compiler::target::Target;
 use link::link::Piece;
-use link::memory::Memory;
+use compiler::memory::Memory;
 use string::slice_bytes;
 use text::{Joined, Searchable};
 

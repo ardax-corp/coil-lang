@@ -3,9 +3,8 @@
 use compiler::compile::compile_for;
 use compiler::grants::anything;
 use compiler::target::Target;
-use link::link::Piece;
-use link::link::link;
-use link::memory::Memory;
+use link::link::{Piece, link};
+use compiler::memory::Memory;
 use link::runtime::numbered;
 use mir::func::{NEVER, Section};
 use native::fast::FAST;

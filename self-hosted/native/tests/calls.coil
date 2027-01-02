@@ -15,7 +15,7 @@ use io::file::{read_text, write_bytes};
 use link::link::Linked;
 use link::link::Piece;
 use link::link::link;
-use link::memory::Memory;
+use compiler::memory::Memory;
 use mir::inst::{CField, CStruct, ExternSig};
 use native::calls::CTypes;
 use native::calls::CWord;

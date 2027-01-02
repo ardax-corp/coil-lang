@@ -892,9 +892,9 @@ impl Session {
     pub fn strategy() -> string {
         let m = self.linked.memory;
         let k: int = m.strategy;
-        let name = link::memory::TYPES[k];
+        let name = compiler::memory::TYPES[k];
         return if m.name == "mem::" + name {
-            name + " (--memory " + link::memory::FLAGS[k] + ")"
+            name + " (--memory " + compiler::memory::FLAGS[k] + ")"
         } else {
             m.name + " (policy " + name + ")"
         };
