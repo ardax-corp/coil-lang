@@ -1,0 +1,420 @@
+//! `coil debug --dap`: an editor's side of a session, in the messages of the Debug Adapter
+//! Protocol.
+use cli::bench::Folder;
+use conv::parse_int;
+use io::Stream;
+use io::close;
+use io::sync::read_exact;
+use io::sync::read_line;
+use io::sync::write_all;
+use native::json::{Json, read_json};
+use process::{Child, Stdio};
+use string::to_bytes;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+const FIB: string = "fn fib(int n) -> int {
+    if n <= 2 {
+        return 1;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    let got = fib(8);
+    if got != 21 {
+        panic \"fib\";
+    }
+}
+";
+
+/// An editor with a server of its own for the program `prog.coil`.
+shared class Editor {
+    pub folder: Folder,
+    server: Child,
+    to: Stream,
+    from: Stream,
+    /// The number of the last request.
+    seq: int,
+    /// What the server told while an answer was awaited.
+    told: Vec<Json>,
+}
+
+/// A record of these fields.
+fn of(Vec<(string, Json)> fields) -> Json {
+    return Json::Record(fields);
+}
+
+fn text(string x) -> Json {
+    return Json::Text(x);
+}
+
+fn thread(int n) -> Json {
+    return of([("threadId", Json::Number(n))]);
+}
+
+impl Editor {
+    /// Starts the server with `flags`, and says hello.
+    pub static fn new(string source, Vec<string> flags) -> Editor {
+        let f = Folder::new("dap");
+        f.holds("prog.coil", source);
+        let args: Vec<string> = ["debug", "--dap"];
+        for flag in flags {
+            args.push(flag);
+        }
+        let c = f.coil(args);
+        c.stdin(Stdio::Pipe);
+        c.stdout(Stdio::Pipe);
+        c.stop_with_parent(true);
+        let server = match c.spawn() {
+            Result::Ok(x) => x,
+            Result::Err(e) => panic "the server does not start: " + e.show(),
+        };
+        let to = server.stdin() ?? panic "no input";
+        let from = server.stdout() ?? panic "no output";
+        let e = new Editor(f, server, to, from, 0, []);
+        e.did("initialize", of([("clientID", text("test")), ("adapterID", text("coil"))]));
+        let _ = e.event("initialized");
+        return e;
+    }
+
+    /// One that has launched the program, with more `fields` for `launch`.
+    pub static fn launched(string source, Vec<(string, Json)> fields) -> Editor {
+        let e = Editor::new(source, []);
+        let answer = e.launch(fields);
+        if !answer.get("success").is_true() {
+            panic answer.write();
+        }
+        return e;
+    }
+
+    pub fn launch(Vec<(string, Json)> more) -> Json {
+        let fields: Vec<(string, Json)> = [
+            ("program", text(self.folder.at("prog.coil"))),
+            ("cwd", text(self.folder.path)),
+        ];
+        for field in more {
+            fields.push(field);
+        }
+        return self.ask("launch", of(fields));
+    }
+
+    /// The next message of the server.
+    fn message() -> Json {
+        let size = 0;
+        while true {
+            let line = match read_line(self.from) {
+                Result::Ok(Option::Some(x)) => x.trim(),
+                default => panic "the server hangs up",
+            };
+            if line == "" {
+                break;
+            }
+            if let Option::Some((name, value)) = line.split_once(":") {
+                if name == "Content-Length" {
+                    size = parse_int(value.trim()).unwrap_or(0);
+                }
+            }
+        }
+        let body: Vec<byte> = [];
+        for _ in 0..size {
+            body.push(0 as byte);
+        }
+        let _ = read_exact(self.from, body);
+        return match read_json(body) {
+            Result::Ok(x) => x,
+            Result::Err(why) => panic "not JSON: " + why,
+        };
+    }
+
+    /// The answer to a request.
+    pub fn ask(string command, Json given) -> Json {
+        self.seq += 1;
+        let body = to_bytes(
+            of(
+                [
+                    ("seq", Json::Number(self.seq)),
+                    ("type", text("request")),
+                    ("command", text(command)),
+                    ("arguments", given),
+                ],
+            )
+                .write(),
+        );
+        let _ = write_all(self.to, to_bytes("Content-Length: " + body.len().show() + "\r\n\r\n"));
+        let _ = write_all(self.to, body);
+        while true {
+            let m = self.message();
+            if m.get("request_seq").number() == Option::Some(self.seq) {
+                return m;
+            }
+            self.told.push(m);
+        }
+    }
+
+    /// The body of the answer to a request that has to go well.
+    pub fn did(string command, Json given) -> Json {
+        let answer = self.ask(command, given);
+        if !answer.get("success").is_true() {
+            panic command + ": " + answer.write();
+        }
+        return answer.get("body");
+    }
+
+    /// The body of the next event of this name.
+    pub fn event(string name) -> Json {
+        while true {
+            let m = self.told.remove(0) ?? self.message();
+            if m.get("event").text() == Option::Some(name) {
+                return m.get("body");
+            }
+        }
+    }
+
+    /// Why the program stopped next.
+    pub fn stopped() -> string {
+        return self.event("stopped").get("reason").text() ?? "";
+    }
+
+    /// Whether there is now a breakpoint for each of `lines`.
+    pub fn breaks_at(Vec<int> lines) -> string {
+        let asked: Vec<Json> = [];
+        for line in lines {
+            asked.push(of([("line", Json::Number(line))]));
+        }
+        let source = of([("path", text(self.folder.at("prog.coil")))]);
+        return verified(
+            self.did("setBreakpoints", of([("source", source), ("breakpoints", Json::List(asked))])),
+        );
+    }
+
+    /// Whether there is now a breakpoint in each of `functions`.
+    pub fn breaks_in(Vec<string> functions) -> string {
+        return verified(self.did("setFunctionBreakpoints", named(functions)));
+    }
+
+    /// The frames of thread `n`, the innermost first.
+    pub fn frames(int n) -> Vec<Json> {
+        return self.did("stackTrace", thread(n)).get("stackFrames").list();
+    }
+
+    /// The names of `frames`.
+    pub fn stack(int n) -> string {
+        let out: Vec<string> = [];
+        for frame in self.frames(n) {
+            out.push(frame.get("name").text() ?? "");
+        }
+        return out.join(", ");
+    }
+
+    /// The value of a local of the innermost frame, or none.
+    pub fn local(string name) -> Option<string> {
+        let frame = self.frames(1)[0].get("id");
+        let scope = self.did("scopes", of([("frameId", frame)])).get("scopes").list()[0];
+        let asked = of([("variablesReference", scope.get("variablesReference"))]);
+        for x in self.did("variables", asked).get("variables").list() {
+            if x.get("name").text() == Option::Some(name) {
+                return x.get("value").text();
+            }
+        }
+        return Option::None;
+    }
+
+    /// Lets the program run to its end, and ends the session.
+    pub fn ends() {
+        let _ = self.did("continue", thread(1));
+        let _ = self.event("terminated");
+        self.leaves();
+    }
+
+    pub fn leaves() {
+        let _ = self.did("disconnect", of([]));
+        let _ = close(self.to);
+        if self.server.wait() != Result::Ok(0) {
+            panic "the server ends badly";
+        }
+    }
+}
+
+/// What asks for a breakpoint in each of `functions`.
+fn named(Vec<string> functions) -> Json {
+    let asked: Vec<Json> = [];
+    for name in functions {
+        asked.push(of([("name", text(name))]));
+    }
+    return of([("breakpoints", Json::List(asked))]);
+}
+
+fn verified(Json body) -> string {
+    let out: Vec<string> = [];
+    for b in body.get("breakpoints").list() {
+        out.push(
+            if b.get("verified").is_true() {
+                "yes"
+            } else {
+                "no"
+            },
+        );
+    }
+    return out.join(" ");
+}
+
+test("a stop at the entry, steps, and the end") {
+    let e = Editor::launched(FIB, [("stopOnEntry", Json::Bool(true))]);
+    let _ = e.did("configurationDone", of([]));
+    assert!(e.stopped() == "entry");
+    assert!(e.frames(1).len() > 0);
+    for how in ["stepIn", "next"] {
+        let _ = e.did(how, thread(1));
+        assert!(e.stopped() == "step", how);
+    }
+    e.ends();
+}
+
+test("a breakpoint in a function, its frames and locals") {
+    let e = Editor::launched(FIB, []);
+    assert!(!e.ask("setFunctionBreakpoints", named(["fib", "nothing"])).get("success").is_true());
+    assert!(e.breaks_in(["fib"]) == "yes");
+    let _ = e.did("configurationDone", of([]));
+    assert!(e.stopped() == "breakpoint");
+    assert!(e.stack(1) == "fib, main");
+    assert!(e.local("n") == Option::Some("8"));
+    let _ = e.did("continue", thread(1));
+    assert!(e.stopped() == "breakpoint" && e.local("n") == Option::Some("7"));
+    let _ = e.did("stepOut", thread(1));
+    assert!(e.stopped() != "");
+    assert!(e.breaks_in([]) == "");
+    e.ends();
+}
+
+test("breakpoints on lines") {
+    let e = Editor::launched(FIB, []);
+    assert!(e.breaks_at([2, 99999]) == "yes no");
+    let _ = e.did("configurationDone", of([]));
+    assert!(e.stopped() == "breakpoint");
+    assert!(e.frames(1)[0].get("line").number() == Option::Some(2));
+    assert!(e.breaks_at([]) == "");
+    e.ends();
+}
+
+test("a program that does not compile or is not there") {
+    let e = Editor::new("fn main() { missing(); }\n", []);
+    let answer = e.launch([]);
+    assert!(!answer.get("success").is_true());
+    assert!((answer.get("message").text() ?? "").contains("compile"), answer.write());
+    e.leaves();
+    let other = Editor::new(FIB, []);
+    let answer = other.ask("launch", of([("program", text(other.folder.at("missing.coil")))]));
+    assert!(!answer.get("success").is_true(), answer.write());
+    other.leaves();
+}
+
+test("a grant comes from the command line or from the launch") {
+    let source = "use env::exit;\nfn main() { exit(0); }\n";
+    let stops: (string, Json) = ("stopOnEntry", Json::Bool(true));
+    let denied = Editor::new(source, []);
+    assert!(!denied.launch([stops]).get("success").is_true());
+    denied.leaves();
+    let granted = Editor::new(source, ["--allow-exit"]);
+    assert!(granted.launch([stops]).get("success").is_true());
+    granted.leaves();
+    let asked = Editor::new(source, []);
+    assert!(asked.launch([stops, ("allowExit", Json::Bool(true))]).get("success").is_true());
+    asked.leaves();
+}
+
+test("a panic stops the program, which then ends with exit code 1") {
+    let source = "fn inner(int n) -> int {
+    if n > 2 {
+        panic \"boom\";
+    }
+    return n;
+}
+
+fn main() {
+    let _ = inner(6);
+}
+";
+    let e = Editor::launched(source, []);
+    let _ = e.did("configurationDone", of([]));
+    assert!(e.stopped() == "exception");
+    assert!(e.stack(1) == "inner, main" && e.local("n") == Option::Some("6"));
+    let _ = e.did("continue", thread(1));
+    assert!(e.event("exited").get("exitCode").number() == Option::Some(1));
+    let _ = e.event("terminated");
+    e.leaves();
+}
+
+test("locals keep their values, also where nothing reads them again") {
+    let source = "fn work(int n) -> int {
+    let doubled = n * 2;
+    let label = \"x\";
+    let total = doubled + 1;
+    if label != \"x\" {
+        panic \"label\";
+    }
+    return total;
+}
+
+fn main() {
+    let _ = work(20);
+}
+";
+    let e = Editor::launched(source, []);
+    assert!(e.breaks_at([5]) == "yes");
+    let _ = e.did("configurationDone", of([]));
+    assert!(e.stopped() == "breakpoint");
+    for (name, value) in [("n", "20"), ("doubled", "40"), ("total", "41"), ("label", "\"x\"")] {
+        let found = e.local(name) ?? "none";
+        assert!(found == value, name + " is " + found);
+    }
+    e.ends();
+}
+
+test("tasks are threads") {
+    let source = "use task::{scope, Scope};
+
+fn napper() -> int {
+    task::sleep(50);
+    return 1;
+}
+
+fn worker() -> int {
+    let x = 7;
+    return x;
+}
+
+fn main() {
+    let _ = scope(fn (Scope s) {
+        s.spawn(fn () => napper());
+        s.spawn(fn () => worker());
+        0
+    });
+}
+";
+    let e = Editor::launched(source, []);
+    assert!(e.breaks_at([10]) == "yes");
+    let _ = e.did("configurationDone", of([]));
+    assert!(e.stopped() == "breakpoint");
+    let all = e.did("threads", of([])).get("threads").list();
+    let want = [
+        (1, "task 2 [running]"),
+        (1000, "main [blocked (end of scope)]"),
+        (1001, "task 1 [blocked (sleep)]"),
+    ];
+    assert!(all.len() == want.len());
+    for (id, name) in want {
+        let found = false;
+        for t in all {
+            found = found ||
+                    t.get("id").number() == Option::Some(id) &&
+                    t.get("name").text() == Option::Some(name);
+        }
+        assert!(found, name);
+    }
+    let running = e.stack(1);
+    assert!(running.starts_with("worker, ") && running.ends_with(", task::__task_body"), running);
+    assert!(e.stack(1000).contains("main") && e.stack(1001).contains("napper"));
+    assert!(e.breaks_at([]) == "");
+    e.ends();
+}

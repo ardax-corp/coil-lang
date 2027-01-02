@@ -1,0 +1,339 @@
+//! `coil debug FILE -x SCRIPT --batch`: a program stopped, looked at and resumed by a script.
+//! What the stops and the locals are is tested in `self-hosted/native/tests/watch.coil`.
+use cli::bench::{Folder, Ran};
+use io::fs::list_dir;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+const FIB: string = "fn fib(int n) -> int {
+    if n <= 2 {
+        return 1;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    let got = fib(8);
+    if got != 21 {
+        panic \"fib\";
+    }
+}
+";
+
+const PANICS: string = "fn inner(int n) -> int {
+    if n > 2 {
+        panic \"boom\";
+    }
+    return n;
+}
+
+fn outer(int n) -> int {
+    return inner(n + 1) + 1;
+}
+
+fn main() {
+    let r = outer(5);
+}
+";
+
+/// The program debugged by `script`, its commands divided by `;`.
+fn debugged(string source, string script) -> Ran {
+    return debugged_with([], source, script);
+}
+
+fn debugged_with(Vec<string> flags, string source, string script) -> Ran {
+    let f = Folder::new("debug");
+    f.holds("prog.coil", source);
+    f.holds("script.txt", script.replace_all("; ", "\n") + "\n");
+    let args: Vec<string> = ["debug"];
+    for flag in flags {
+        args.push(flag);
+    }
+    for arg in ["prog.coil", "-x", "script.txt", "--batch"] {
+        args.push(arg);
+    }
+    return f.ran(args);
+}
+
+/// The lines of a `bt`, the innermost first.
+fn frames(Ran r) -> Vec<string> {
+    let out: Vec<string> = [];
+    for line in r.out.split("\n") {
+        if line.starts_with("#") {
+            out.push(line);
+        }
+    }
+    return out;
+}
+
+/// Each value that was told for `name`, by `print` or `info locals`, with ` | ` between.
+fn values(Ran r, string name) -> string {
+    let out: Vec<string> = [];
+    for line in r.out.split("\n") {
+        if line.trim().starts_with(name + " ") {
+            let parts = line.split(" = ");
+            if parts.len() == 2 {
+                out.push(parts[1].trim());
+            }
+        }
+    }
+    return out.join(" | ");
+}
+
+test("a breakpoint on a line, the frames there, and the next line") {
+    let r = debugged(FIB, "break 3; run; bt; delete; next; continue; quit");
+    assert!(r.is_fine(), r.told());
+    assert!(r.out.contains("Breakpoint 1, fib at prog.coil:3"), r.told());
+    let all = frames(r);
+    assert!(all.len() == 8 && all[0].starts_with("#0  fib pc="), r.told());
+    assert!(all[0].contains("prog.coil:3") && all[1].contains("prog.coil:5"), r.told());
+    assert!(r.out.contains("Next, "), r.told());
+    assert!(r.out.contains("Program exited normally"), r.told());
+}
+
+test("each command of a session") {
+    let script: Vec<string> = [
+        "break fib",
+        "run",
+        "info registers",
+        "info locals",
+        "print n",
+        "print $0",
+        "bt",
+        "list",
+        "disas fib",
+        "info break",
+        "delete",
+        "stepi",
+        "step",
+        "finish",
+        "next",
+        "run",
+        "quit",
+    ];
+    let r = debugged(FIB, script.join("; "));
+    assert!(r.is_fine(), r.told());
+    let told = [
+        "Breakpoint 1, fib at prog.coil:2",
+        "ip=",
+        "Locals of fib:",
+        "n ($0) = 8",
+        "$0 = 8",
+        "#1  main pc=",
+        ">   2      if n <= 2 {",
+        ";; fn fib",
+        "Num  Pc    What",
+        "Deleted all breakpoints",
+        "Step, fib at prog.coil:2",
+        "Step, fib at prog.coil:5",
+        "Finish, main at prog.coil:",
+        "Program exited normally",
+    ];
+    for part in told {
+        assert!(r.out.contains(part), part + " is missing: " + r.told());
+    }
+}
+
+test("nothing is written beside the program") {
+    let f = Folder::new("debug-clean");
+    f.holds("prog.coil", FIB);
+    f.holds("script.txt", "run\nquit\n");
+    let r = f.ran(["debug", "prog.coil", "-x", "script.txt", "--batch"]);
+    assert!(r.is_fine(), r.told());
+    assert!((list_dir(f.path)?).len() == 2, r.told());
+}
+
+test("a command that fails is told, the script goes on, and the exit code says so") {
+    let r = debugged(PANICS, "bogus; break outer; run; bt; quit");
+    assert!(r.code != 0, r.told());
+    assert!(r.err.contains("unknown command `bogus`"), r.told());
+    assert!(r.out.contains("Breakpoint 1, outer"), r.told());
+    for (script, why) in [("continue", "not started"), ("break 99999", "99999")] {
+        let r = debugged(FIB, script);
+        assert!(r.code != 0 && r.err.contains(why), script + ": " + r.told());
+    }
+}
+
+test("the program needs its grants") {
+    let source = "use env::exit;\nfn main() { exit(0); }\n";
+    let denied = debugged(source, "break main; run; quit");
+    assert!(denied.code != 0 && denied.err.contains("E0407"), denied.told());
+    let r = debugged_with(["--allow-exit"], source, "break main; run; quit");
+    assert!(r.is_fine() && r.out.contains("Breakpoint 1, main"), r.told());
+}
+
+test("a panic stops with its frames, and the program can be run again") {
+    let r = debugged(PANICS, "run; bt; print n; run; bt; quit");
+    assert!(r.code != 0, r.told());
+    assert!(r.out.split("Program panicked").len() == 3, r.told());
+    let all = frames(r);
+    assert!(all.len() == 6, r.told());
+    for at in [0, 3] {
+        assert!(all[at].starts_with("#0  inner") && all[at].contains("prog.coil:3"), r.told());
+        assert!(all[at + 1].starts_with("#1  outer"), r.told());
+        assert!(all[at + 2].starts_with("#2  main"), r.told());
+    }
+    assert!(r.out.contains("n ($0) = 6"), r.told());
+}
+
+test("stops in a closure and in a generator") {
+    let source = "gen fn evens(int n) {
+    let i = 0;
+    while i < n {
+        yield i * 2;
+        i = i + 1;
+    }
+}
+
+fn apply(int k, int -> int f) -> int {
+    return f(k);
+}
+
+fn main() {
+    let extra = 10;
+    let add = fn (int v) use (extra) {
+        let r = v + extra;
+        return r;
+    };
+    let got = apply(5, add);
+    let total = 0;
+    for e in evens(3) {
+        total = total + e;
+    }
+    let done = got + total;
+}
+";
+    let r = debugged(
+        source,
+        "break 16; break 4; run; bt; print v; print r; continue; bt; print i; delete; break 24; " +
+        "continue; print total; quit",
+    );
+    assert!(r.is_fine(), r.told());
+    let all = frames(r);
+    assert!(all.len() == 5, r.told());
+    assert!(all[0].contains("lambda") && all[1].starts_with("#1  apply"), r.told());
+    assert!(all[2].starts_with("#2  main"), r.told());
+    assert!(all[3].starts_with("#0  evens") && all[4].starts_with("#1  main"), r.told());
+    assert!(values(r, "v") == "5" && values(r, "r") == "<not set>", r.told());
+    assert!(values(r, "i") == "0" && values(r, "total") == "6", r.told());
+}
+
+test("an array whose elements lie in it as rows") {
+    let source = "fn main() {
+    let xs: Vec<(int, float)> = [(1, 1.5), (2, 2.5)];
+    let n = 0;
+    for x in xs {
+        n = n + x[0];
+    }
+}
+";
+    let r = debugged(source, "break 3; run; print xs; print xs[1]; print xs[1][1]");
+    assert!(values(r, "xs") == "[(1, 1.5), (2, 2.5)]", r.told());
+    assert!(values(r, "xs[1]") == "(2, 2.5)", r.told());
+    assert!(values(r, "xs[1][1]") == "2.5", r.told());
+}
+
+test("a function with hundreds of locals") {
+    let lines: Vec<string> = [
+        "class Box {",
+        "    pub n: int,",
+        "}",
+        "",
+        "#[inline(never)]",
+        "fn make(int n) -> Box {",
+        "    return new Box(n);",
+        "}",
+        "",
+        "fn main() {",
+    ];
+    for i in 0..300 {
+        lines.push("    let a" + i.show() + " = make(" + i.show() + ");");
+    }
+    lines.push("    let total = 0;");
+    let sums: Vec<string> = [];
+    for i in 0..300 {
+        sums.push("total = total + a" + i.show() + ".n;");
+    }
+    lines.push("    " + sums.join(" "));
+    lines.push("    let done = total + a299.n;");
+    lines.push("}");
+    let r = debugged(
+        lines.join("\n") + "\n",
+        "break 313; run; print a299.n; print total; continue",
+    );
+    assert!(r.is_fine(), r.told());
+    assert!(values(r, "a299.n") == "299" && values(r, "total") == "44850", r.told());
+}
+
+test("a breakpoint with a condition") {
+    let r = debugged(PANICS, "break inner if n == 6; run; print n; quit");
+    assert!(r.out.contains("if n == 6") && r.out.contains("Breakpoint 1, inner"), r.told());
+    assert!(values(r, "n") == "6", r.told());
+    let never = debugged(PANICS, "break inner if n == 99; run; quit");
+    assert!(!never.out.contains("Breakpoint 1, inner"), never.told());
+    assert!(never.out.contains("Program panicked"), never.told());
+}
+
+test("locals have their values in each round of a loop") {
+    let source = "class Point {
+    pub x: int,
+    pub y: int,
+}
+
+fn sum3(int n) -> int {
+    let p = new Point(n, 4);
+    let xs = [1, 2, 3];
+    let total = 0;
+    for x in xs {
+        total = total + x + p.x;
+    }
+    return total + p.y;
+}
+
+fn main() {
+    let r = sum3(5);
+}
+";
+    let r = debugged(
+        source,
+        "break 11; run; info locals; print p; print xs[1]; continue; info locals; continue; info locals; quit",
+    );
+    assert!(values(r, "total") == "0 | 6 | 13", r.told());
+    assert!(values(r, "x") == "1 | 2 | 3", r.told());
+    let p = "Point { x: 5, y: 4 }";
+    assert!(values(r, "p") == p + " | " + p + " | " + p + " | " + p, r.told());
+    let xs = "[1, 2, 3]";
+    assert!(values(r, "xs") == xs + " | " + xs + " | " + xs, r.told());
+    assert!(values(r, "xs[1]") == "2", r.told());
+}
+
+test("locals that the arm of a match binds") {
+    let source = "enum Shape {
+    Circle(int),
+    Rect(int, int),
+}
+
+fn area(Shape s) -> int {
+    let k = 3;
+    match s {
+        Shape::Circle(r) => {
+            let a = r * r * k;
+            return a;
+        },
+        Shape::Rect(w, h) => {
+            let a = w * h;
+            return a;
+        },
+    }
+}
+
+fn main() {
+    let x = area(Shape::Rect(4, 5));
+}
+";
+    let r = debugged(source, "break 15; run; info locals; quit");
+    assert!(r.out.contains("Breakpoint 1"), r.told());
+    for (name, value) in [("k", "3"), ("w", "4"), ("h", "5")] {
+        assert!(values(r, name) == value, name + ": " + r.told());
+    }
+}
