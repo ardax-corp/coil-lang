@@ -1,0 +1,225 @@
+// Programs in C that call Coil: a library that is linked with them, or a compiled program that
+// they load. Each folder of `host` has one: `app.coil` and `host.c`.
+use cli::bench::{Folder, Ran, finished, with_library};
+use env::var;
+use io::file::read_text;
+use tests::assert;
+use text::{Joined, Searchable};
+
+/// The C compiler here.
+fn cc() -> string {
+    return var("CC").ok() ??
+           (if target::os() == "windows" {
+        "gcc"
+    } else {
+        "cc"
+    });
+}
+
+fn must(Ran r) {
+    if !r.is_fine() {
+        panic r.told();
+    }
+}
+
+/// A file of the program `name`.
+fn source(string name, string file) -> string {
+    return match read_text("tests/cli/host/" + name + "/" + file) {
+        Result::Ok(x) => x,
+        Result::Err(e) => panic name + "/" + file + ": " + e.show(),
+    };
+}
+
+/// Makes `host` in `f` from the program `name`, which is linked with its Coil. One that loads
+/// it is changed to do without.
+fn linked(Folder f, string name, Vec<string> flags) {
+    f.holds("app.coil", source(name, "app.coil"));
+    let c = source(name, "host.c")
+        .replace_all("coil_runtime_load(argv[1])", "coil_runtime_new()")
+        .replace_all(
+            "coil_runtime *coil_runtime_load(const char *path)",
+            "coil_runtime *coil_runtime_new(void)",
+        )
+        .replace_all(
+            "coil_runtime_lookup(coil_runtime *rt, const char *name)",
+            "coil_export_lookup(const char *name)",
+        )
+        .replace_all("coil_runtime_lookup(rt, ", "coil_export_lookup(");
+    f.holds("host.c", c);
+    let args: Vec<string> = ["package", "app.coil", "--emit", "lib", "-o", "libapp.a"];
+    for x in flags {
+        args.push(x);
+    }
+    let made = f.ran(with_library(args));
+    must(made);
+    // It says what the program in C has to be linked with.
+    let how = (made.out + made.err).split("link it with: ");
+    let more: Vec<string> = ["host.c", "-o", "host"];
+    for word in how[how.len() - 1].split("\n")[0].split(" ") {
+        if word.ends_with(".a") || word.starts_with("-l") || word.starts_with("-Wl,") {
+            more.push(word);
+        }
+    }
+    must(finished(f.starts(cc(), more)));
+}
+
+/// Makes `host` in `f` from the program `name`, and `app.ccoil` for it to load.
+fn loading(Folder f, string name) {
+    f.holds("app.coil", source(name, "app.coil"));
+    f.holds("host.c", source(name, "host.c"));
+    must(f.ran(with_library(["compile", "app.coil", "-o", "app.ccoil"])));
+    must(f.ran(["loader", "-o", "libcoil_load.a"]));
+    let args: Vec<string> = ["host.c", "libcoil_load.a", "-o", "host", "-lm"];
+    if target::os() == "linux" {
+        args.push("-ldl");
+        args.push("-lpthread");
+    }
+    must(finished(f.starts(cc(), args)));
+}
+
+/// What `host` of `f` prints with `args`. It ends well.
+fn says(Folder f, Vec<string> args) -> string {
+    let r = finished(f.starts(f.at("host"), args));
+    must(r);
+    return r.out.replace_all("\r\n", "\n");
+}
+
+/// What a program of `host` prints, linked with its Coil.
+fn linked_says(string name, Vec<string> flags) -> string {
+    let f = Folder::new("host");
+    linked(f, name, flags);
+    return says(f, ["app.ccoil"]);
+}
+
+/// The same, where it loads it.
+fn loading_says(string name) -> string {
+    let f = Folder::new("host");
+    loading(f, name);
+    return says(f, ["app.ccoil"]);
+}
+
+test("the host has the memory of bytes and of the heap") {
+    let bytes = linked_says("buffers", ["--allow-memory"]);
+    assert!(bytes == "1 1 1\n", bytes);
+    let heap = linked_says("chunks", ["--allow-memory"]);
+    assert!(heap == "2280000 20000 12280000 20000 1 1 1\n", heap);
+}
+
+test("what a call made is gone at its end") {
+    let said = linked_says("counted_rows", ["--memory", "rc", "-O2"]);
+    assert!(said == "0\n0\n0\n0\n", said);
+}
+
+test("the host holds objects and gives them back") {
+    let said = linked_says("handles", []);
+    assert!(
+        said == "hp 7\nana has 7 hp\nmix 18.0\nlookup 5 1\ndrop ana\nreleased 1\nstale 0 1 0\nq 1\ndrop bo\n",
+        said,
+    );
+}
+
+test("the first call of a platform's entry starts the runtime") {
+    let said = linked_says("entry", []);
+    assert!(said == "entry 2\nentry 2\ncalls 1 2\n", said);
+}
+
+test("a call on a thread without a runtime gives zero") {
+    let said = linked_says("detached", []);
+    assert!(said == "1 0 1 1\n", said);
+}
+
+test("C that Coil calls may call Coil") {
+    let f = Folder::new("host");
+    f.holds("engine.c", source("reenter", "engine.c"));
+    must(finished(f.starts(cc(), ["-c", "engine.c", "-o", "engine.o"])));
+    must(finished(f.starts("ar", ["rs", "libengine.a", "engine.o"])));
+    linked(
+        f,
+        "reenter",
+        [
+            "--link-static",
+            "engine=" + f.at("libengine.a"),
+            "--allow-dload",
+            "engine",
+            "--dload-trusted",
+            "engine",
+        ],
+    );
+    let said = says(f, []);
+    assert!(said == "90\n", said);
+}
+
+test("runtimes have their own statics, objects and heap") {
+    let said = linked_says("runtimes", []);
+    assert!(
+        said == "b 1\nother 1 1\nb1\na 5 a1\ndrop a1\nb still 1 b1\nhog 0 1\ndrop b1\nc 2\n",
+        said,
+    );
+}
+
+test("the host reads the numbers of a heap and collects") {
+    let want = "alloc 1\nlate 0\nheld 1 1000 1 limit 1 auto 1\ncollect 1\nafter 1 0 ran 1 maps 1\n";
+    for said in [linked_says("stats", []), loading_says("stats")] {
+        assert!(said == want, said);
+    }
+}
+
+test("the host starts the threads") {
+    let said = loading_says("starter");
+    assert!(said == "starter 1\nagain 0\nworkers 1\nlate 0\ntwice 42\nstarts 1\n", said);
+}
+
+test("without threads a job runs where it is waited for, or at the end") {
+    let want = "starter 1 workers 1\nvalue 7\nout_of_order 42\npanicked 1\njoined_twice 71\ndetached 1\nnested 42\nreceived 9\nstarts 0\n";
+    for said in [linked_says("no_workers", []), loading_says("no_workers")] {
+        assert!(said == want, said);
+    }
+    for said in [linked_says("left_thread", []), loading_says("left_thread")] {
+        assert!(said == "leave 1\nfreeing\nleft ran\nstarts 0\n", said);
+    }
+}
+
+test("the host, then the environment, then the machine says how many threads there are") {
+    let a = Folder::new("host");
+    linked(a, "worker_count", []);
+    let b = Folder::new("host");
+    loading(b, "worker_count");
+    for f in [a, b] {
+        for (asked, set, want) in [
+            ("-", "3", "late 0\ntwice 42\nworkers 3\n"),
+            ("-", "0", "late 0\ntwice 42\nworkers 1\n"),
+            ("3", "5", "set 1\nlate 0\ntwice 42\nworkers 3\n"),
+            ("1", "", "set 1\nlate 0\ntwice 42\nworkers 1\n"),
+            ("0", "5", "set 1\nlate 0\ntwice 42\nworkers 0\n"),
+        ] {
+            let c = f.starts(f.at("host"), ["app.ccoil", asked]);
+            c.env("COIL_MAX_WORKER_THREADS", set);
+            let r = finished(c);
+            assert!(r.is_fine() && r.out.replace_all("\r\n", "\n") == want, r.told());
+        }
+    }
+}
+
+test("the host passes on its signals") {
+    if target::os() != "windows" {
+        let want = "forward 1\nforward kill 0\nusr1 0\nusr2 3\nstatus -1\ndefer\nreturned 0\nstatus 7\nhost saw 1 delivered 1\n";
+        for said in [linked_says("signals", []), loading_says("signals")] {
+            assert!(said == want, said);
+        }
+    }
+}
+
+test("programs that are loaded side by side are apart, and what one took goes with it") {
+    let f = Folder::new("host");
+    loading(f, "apart");
+    f.holds("ten.coil", source("apart", "app.coil").replace_all("* 1", "* 10"));
+    f.holds("plain.coil", "fn main() {}\n");
+    for name in ["ten", "plain"] {
+        must(f.ran(["compile", name + ".coil", "-o", name + ".ccoil"]));
+    }
+    let said = says(f, ["app.ccoil", "ten.ccoil", "plain.ccoil"]);
+    assert!(
+        said == "plain 1 1\nadd 3 30 cells 4 40\npanicked 0 1 a Coil call panicked\nrelease 1 again 0 reload 1 stale 0\nafter 3\ngrows 0\na still 4\n",
+        said,
+    );
+}

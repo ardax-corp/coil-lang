@@ -1,0 +1,28 @@
+use gc::{weak, upgrade, collect};
+
+shared class Row {
+    pub key: int,
+    pub label: string,
+}
+
+#[inline(never)]
+fn build(int key) {
+    let rows: Vec<Row> = [];
+    for i in 0..8 {
+        rows.push(new Row(i, "record"));
+    }
+    return weak(rows[key]);
+}
+
+extern fn survivors() -> int {
+    let count = 0;
+    for i in 0..8 {
+        let w = build(i);
+        collect();
+        count += match upgrade(w) {
+            Option::Some(_) => 1,
+            Option::None => 0,
+        };
+    }
+    return count;
+}

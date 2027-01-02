@@ -1,0 +1,11 @@
+extern "engine" {
+    fn engine_step(int x) -> int;
+}
+
+extern fn twice(int x) -> int {
+    return x * 2;
+}
+
+extern fn run(int x) -> int {
+    return engine_step(x) * 10;
+}

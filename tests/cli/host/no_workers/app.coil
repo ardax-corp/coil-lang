@@ -1,0 +1,140 @@
+use thread::{channel, detach, join, recv, send, spawn, ThreadError};
+
+fn seven() -> int {
+    return 7;
+}
+
+fn double(int x) -> int {
+    return x * 2;
+}
+
+fn boom() -> int {
+    panic "zero boom";
+}
+
+fn spawn_and_join() -> int {
+    return match spawn(double, 21) {
+        Result::Ok(t) => match join(t) {
+            Result::Ok(v) => v,
+            Result::Err(_) => -2,
+        },
+        Result::Err(_) => -1,
+    };
+}
+
+fn produce(Sender tx) -> int {
+    let _ = send(tx, 9);
+    return 0;
+}
+
+extern fn value() -> int {
+    return match spawn(seven) {
+        Result::Ok(t) => match join(t) {
+            Result::Ok(v) => v,
+            Result::Err(_) => -2,
+        },
+        Result::Err(_) => -1,
+    };
+}
+
+extern fn out_of_order() -> int {
+    let a = match spawn(double, 1) {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            return -1;
+        },
+    };
+    let b = match spawn(double, 2) {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            return -1;
+        },
+    };
+    let vb = match join(b) {
+        Result::Ok(v) => v,
+        Result::Err(_) => -2,
+    };
+    let va = match join(a) {
+        Result::Ok(v) => v,
+        Result::Err(_) => -2,
+    };
+    return vb * 10 + va;
+}
+
+extern fn panicked() -> int {
+    return match spawn(boom) {
+        Result::Ok(t) => match join(t) {
+            Result::Err(ThreadError::Panicked(m)) => if m == "zero boom" {
+                1
+            } else {
+                -3
+            },
+            Result::Err(_) => -2,
+            Result::Ok(_) => 0,
+        },
+        Result::Err(_) => -1,
+    };
+}
+
+extern fn joined_twice() -> int {
+    let t = match spawn(seven) {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            return -1;
+        },
+    };
+    let first = match join(t) {
+        Result::Ok(v) => v,
+        Result::Err(_) => -2,
+    };
+    let second = match join(t) {
+        Result::Err(ThreadError::JoinFailed) => 1,
+        default => 0,
+    };
+    return first * 10 + second;
+}
+
+extern fn detached() -> int {
+    let t = match spawn(seven) {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            return -1;
+        },
+    };
+    let _ = detach(t);
+    return match join(t) {
+        Result::Err(ThreadError::JoinFailed) => 1,
+        default => 0,
+    };
+}
+
+extern fn nested() -> int {
+    return match spawn(spawn_and_join) {
+        Result::Ok(t) => match join(t) {
+            Result::Ok(v) => v,
+            Result::Err(_) => -2,
+        },
+        Result::Err(_) => -1,
+    };
+}
+
+extern fn received() -> int {
+    let ends = match channel() {
+        Result::Ok(e) => e,
+        Result::Err(_) => {
+            return -1;
+        },
+    };
+    let t = match spawn(produce, ends[0]) {
+        Result::Ok(t) => t,
+        Result::Err(_) => {
+            return -1;
+        },
+    };
+    let v = match recv(ends[1]) {
+        Result::Ok(v) => v,
+        Result::Err(_) => -3,
+    };
+    let _ = join(t);
+    return v;
+}

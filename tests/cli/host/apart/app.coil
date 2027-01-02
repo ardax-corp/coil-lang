@@ -1,0 +1,37 @@
+use thread::{join, spawn};
+
+class Cell {
+    pub at: int,
+}
+
+static let total: int = 0;
+
+fn work(int n) -> int {
+    return n * 1;
+}
+
+extern fn cell(int n) -> Cell {
+    return new Cell(n * 1);
+}
+
+extern fn value(Cell c) -> int {
+    return c.at;
+}
+
+extern fn add(int n) -> int {
+    total = total + (match spawn(work, n) {
+        Result::Ok(t) => match join(t) {
+            Result::Ok(v) => v,
+            Result::Err(_) => -1,
+        },
+        Result::Err(_) => -2,
+    });
+    return total;
+}
+
+extern fn fails(int n) -> int {
+    if n >= 0 {
+        panic "it fails";
+    }
+    return n;
+}
