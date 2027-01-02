@@ -1,0 +1,692 @@
+//! What a program leaves in its memory when it ends: with `COIL_RC_LEAKS=1` the heap names
+//! on stderr what the counts left in it. The programs here leave nothing.
+use cli::bench::{Folder, Ran, coil, finished, with_library};
+use io::file::read_text;
+use process::Command;
+use tests::assert;
+use text::{Searchable, Text};
+
+/// Runs `coil` with the report.
+fn reported(Folder f, Vec<string> args) -> Ran {
+    let c = Command::new(coil());
+    c.args(args);
+    c.cwd(f.path);
+    c.env("COIL_RC_LEAKS", "1");
+    return finished(c);
+}
+
+/// Checks that `main.coil` in `f` ends well and leaves nothing: as it is, without the calls
+/// that were run while it was compiled, and with no optimization.
+fn leaves_nothing(Folder f, string name) -> Result<unit, string> {
+    let ways: Vec<Vec<string>> = [[], ["--fold-calls", "off"], ["-O0"]];
+    for way in ways {
+        let args: Vec<string> = ["run", "-A", "--root", f.path];
+        for x in way {
+            args.push(x);
+        }
+        args.push("main.coil");
+        let r = reported(f, with_library(args));
+        if !r.is_fine() || r.err.contains("coil rc-leaks") {
+            raise name + ": " + r.told();
+        }
+    }
+    return Result::Ok(());
+}
+
+/// The same for programs of one file, by name.
+fn each_leaves_nothing(string folder, Vec<(string, string)> programs) -> Result<unit, string> {
+    let f = Folder::new(folder);
+    for (name, text) in programs {
+        f.holds("main.coil", text);
+        leaves_nothing(f, name)?;
+    }
+    return Result::Ok(());
+}
+
+/// The same for a file of tests, that all pass.
+fn tests_leave_nothing(Folder f, string name) -> Result<unit, string> {
+    let r = reported(f, with_library(["test", "-A", "--root", f.path, "main.coil"]));
+    if !r.is_fine() || r.err.contains("coil rc-leaks") {
+        raise name + ": " + r.told();
+    }
+    return Result::Ok(());
+}
+
+/// A root that nothing lets go.
+const LEFT: string = "use gc::root;
+
+class Box {
+    pub n: int,
+}
+
+fn main() {
+    let _ = root(new Box(1));
+}
+";
+
+test("what is left is reported") {
+    let f = Folder::new("leaks-left");
+    f.holds("main.coil", LEFT);
+    let r = reported(f, with_library(["run", "main.coil"]));
+    assert!(r.is_fine() && r.err.contains("coil rc-leaks"), r.told());
+}
+
+/// A value stored into a place of its own object is its old value: the store does not
+/// move the object into itself, which is a cycle that the counts never free.
+const OWN_OBJECT: string = "class Node {
+    pub v: int,
+    pub next: Option<Node>,
+}
+
+class Holder {
+    pub items: Vec<Holder>,
+    pub n: int,
+}
+
+fn field() {
+    let a = new Node(1, Option::None);
+    a.next = Option::Some(a);
+}
+
+fn branch() {
+    let a = new Node(1, Option::None);
+    a.next = if a.v > 0 { Option::Some(a) } else { Option::None };
+}
+
+fn element() {
+    let h = new Holder(Vec::new(), 1);
+    h.items.push(new Holder(Vec::new(), 2));
+    h.items[0] = h;
+}
+
+fn main() {
+    field();
+    branch();
+    element();
+}
+";
+
+/// A resource, strings and rings.
+const RESOURCES: string = "use gc::collect;
+
+static let closed: int = 0;
+
+class File {
+    pub fd: int,
+}
+
+impl File {
+    fn drop() {
+        closed = closed + 1;
+    }
+}
+
+class Holder {
+    pub file: File,
+}
+
+class Node {
+    pub next: Option<Node>,
+    pub n: int,
+}
+
+#[inline(never)]
+fn litter(int n) -> int {
+    let total = 0;
+    let i = 0;
+    while i < n {
+        let h = new Holder(new File(i));
+        let s = \"item \" + i.show();
+        let node = new Node(Option::Some(new Node(Option::None, i)), i);
+        total = total + h.file.fd + s.len() + node.n;
+        i += 1;
+    }
+    return total;
+}
+
+fn main() {
+    let t = litter(500);
+    collect();
+    let kept = [new Node(Option::None, t)];
+}
+";
+
+/// A root keeps its value until `unroot`. Its empty handle goes with the last owner.
+const UNROOTED: string = "use gc::{root, get, unroot};
+
+class Box {
+    pub n: int,
+}
+
+fn main() {
+    let r = root(new Box(1));
+    let _ = get(r);
+    let _ = unroot(r);
+}
+";
+
+/// What a static holds at the end is the program's for all of its life.
+const IN_A_STATIC: string = "static let items: Vec<string> = Vec::new();
+fn main() {
+    for i in 0..3 {
+        items.push(\"x\" + \"y\");
+    }
+}
+";
+
+/// What a literal replaces in a static.
+const REPLACED: string = "use string::format;
+
+enum State {
+    Idle,
+    Busy(string),
+}
+
+static let state: State = State::Idle;
+
+static let last: Result<int, string> = Ok(0);
+
+fn set(int i) {
+    state = State::Busy(format(\"b%i\", i));
+    last = Err(format(\"e%i\", i));
+}
+
+fn main() {
+    set(1);
+    state = State::Idle;
+    last = Ok(3);
+}
+";
+
+/// What an array drops with its elements.
+const ELEMENTS: string = "class Node {
+    pub v: int,
+}
+
+fn main() {
+    let xs: Vec<Node> = [];
+    let i = 0;
+    while i < 40 {
+        xs.push(new Node(i));
+        i += 1;
+    }
+    let _ = xs.pop();
+    let _ = xs.remove(3);
+    xs.clear();
+}
+";
+
+/// The objects beside a number in a result.
+const NUMBER_AND_OBJECTS: string = "enum Tree {
+    Leaf,
+    Node(int, Tree, Tree),
+}
+
+fn sum(Tree t) -> int {
+    return match t {
+        Tree::Leaf => 0,
+        Tree::Node(v, l, r) => v + sum(l) + sum(r),
+    };
+}
+
+fn tree(int k) -> Tree {
+    return Tree::Node(k, Tree::Node(k + 1, Tree::Leaf, Tree::Leaf), Tree::Node(k * 2, Tree::Leaf, Tree::Leaf));
+}
+
+fn main() {
+    if sum(tree(5)) != 21 {
+        panic(\"bad\");
+    }
+}
+";
+
+test("objects, arrays and statics go") {
+    each_leaves_nothing(
+        "leaks-objects",
+        [
+            ("own object", OWN_OBJECT),
+            ("resources", RESOURCES),
+            ("unrooted", UNROOTED),
+            ("in a static", IN_A_STATIC),
+            ("replaced", REPLACED),
+            ("elements", ELEMENTS),
+            ("number and objects", NUMBER_AND_OBJECTS),
+        ],
+    )?;
+}
+
+/// The `mut` borrow pins the object, so that a second name of it is a copy, which the
+/// function owns.
+const DEAD_NAMES: string = "fn main() {
+    let a: Vec<int> = [1, 2];
+    let b = mut a;
+    let c = a;
+    let d = b;
+}
+";
+
+/// One where only the borrow is read.
+const READ_BORROW: string = "fn main() {
+    let a: Vec<int> = [1, 2];
+    let b = mut a;
+    let c = a;
+    let n = b.len();
+}
+";
+
+/// One where the copy is read.
+const READ_COPY: string = "fn main() {
+    let a: Vec<int> = [1, 2];
+    let b = mut a;
+    let c = a;
+    let n = c.len();
+    b.push(3);
+}
+";
+
+/// One that is handed through a call.
+const THROUGH_CALL: string = "fn id(Vec<int> v) -> Vec<int> {
+    return v;
+}
+
+fn main() {
+    let a: Vec<int> = [1, 2];
+    let b = mut a;
+    let c = id(a);
+    let d = b;
+}
+";
+
+test("another name for a borrowed object is a copy that goes") {
+    each_leaves_nothing(
+        "leaks-borrowed",
+        [
+            ("dead names", DEAD_NAMES),
+            ("read borrow", READ_BORROW),
+            ("read copy", READ_COPY),
+            ("through call", THROUGH_CALL),
+        ],
+    )?;
+}
+
+/// A call through a function value whose result is two words, to a function that gives a
+/// box for them.
+const TWO_WORDS: string = "fn keep<T>(T x) -> T {
+    return x;
+}
+
+fn main() {
+    let k: fn((int, int)) -> (int, int) = keep;
+    let (a, b) = k((5, 6));
+}
+";
+
+/// A partial application of a partial one.
+const PARTIAL: string = "fn add3(int a, int b, int c) -> int {
+    return a + b + c;
+}
+
+fn main() {
+    let p = add3(1);
+    let q = p(2);
+    let x = q(3);
+}
+";
+
+/// A call with more arguments than declared calls the function that it gets for the rest.
+const CURRIED: string = "fn curried() -> int -> int -> int {
+    return fn (int a) => fn (int b) use (a) => a * 10 + b;
+}
+
+#[inline(never)]
+fn at2(int -> int -> int f) -> int {
+    return f(1, 2);
+}
+
+fn main() {
+    let x = at2(curried());
+}
+";
+
+test("function values go") {
+    each_leaves_nothing(
+        "leaks-functions",
+        [("two words", TWO_WORDS), ("partial", PARTIAL), ("curried", CURRIED)],
+    )?;
+}
+
+/// A generator owns its arguments, also one that it never reads.
+const UNREAD: string = "class Box {
+    pub n: int,
+}
+
+gen fn one(Box b) {
+    yield 1;
+}
+
+fn main() {
+    let t = 0;
+    for v in one(new Box(1)) {
+        t += v;
+    }
+}
+";
+
+/// The one that resumes owns what a generator yields and returns.
+const HANDED_OVER: string = "fn half(int n) -> Result<int, string> {
+    if n % 2 != 0 {
+        return Result::Err(\"odd\");
+    }
+    return Result::Ok(n / 2);
+}
+
+gen fn q(int n) -> coroutine<unit, unit, Result<int, string>> {
+    let h = half(n)?;
+    return h + 100;
+}
+
+gen fn words() {
+    yield \"a\" + \"b\";
+    yield \"c\" + \"d\";
+}
+
+fn main() {
+    let h = q(8);
+    let r = (resume h).expect_return();
+    let n = 0;
+    for w in words() {
+        n += w.len();
+    }
+}
+";
+
+/// The message of a panic that is caught.
+const CAUGHT: string = "use task::{scope, Scope};
+
+fn at(int i) -> int {
+    let xs: Vec<int> = [1, 2];
+    xs.insert(i, 3);
+    return xs[0];
+}
+
+fn main() {
+    let n = [1, 2].len();
+    let _ = scope(fn (Scope s) use (n) {
+        let _ = s.spawn(fn () use (n) => at(n + 3));
+        0
+    });
+}
+";
+
+test("generators and tasks let go of what they have") {
+    each_leaves_nothing(
+        "leaks-generators",
+        [("unread", UNREAD), ("handed over", HANDED_OVER), ("caught", CAUGHT)],
+    )?;
+}
+
+/// A call with constants that gives a string.
+const FOLDED: string = "fn label(int n) -> string {
+    let s = \"n\";
+    return s + \"!\";
+}
+#[inline(never)]
+fn check() -> bool {
+    return label(4) == \"n!\";
+}
+fn main() { let x = check(); }
+";
+
+/// One that panics, after it made something.
+const FOLDED_PANIC: string = "class P {
+    pub a: int,
+    pub v: Vec<int>,
+}
+
+trait Weigh<S> {
+    fn weight(S x) -> int;
+}
+
+impl Weigh for P {
+    pub fn weight(P p) -> int {
+        return p.a - 9223372036854775807;
+    }
+}
+
+fn wmax<T: Weigh>(T a, T b) -> T {
+    if a.weight() >= b.weight() {
+        return a;
+    }
+    return b;
+}
+
+fn f0() -> int {
+    let i = 0;
+    while i < 2 {
+        i += 1;
+        let _ = wmax(new P(-i, [0]), new P(0, [0]));
+    }
+    return 0;
+}
+
+fn f2(Vec<int> a0) -> int {
+    return f0();
+}
+
+fn main() {
+    for k in steps(0, 0) {
+        let v = f2([0]);
+    }
+}
+
+gen fn steps(int lo, int n) {
+    let i = 0;
+    while i < n {
+        yield lo + i;
+        i += 1;
+    }
+}
+";
+
+test("calls run while compiling leave nothing") {
+    each_leaves_nothing("leaks-folded", [("folded", FOLDED), ("folded panic", FOLDED_PANIC)])?;
+}
+
+/// A generic class of another module.
+const SLOTS: string = "class Slot<K, V> {
+    pub keys: Vec<K>,
+    pub vals: Vec<V>,
+}
+
+impl Slot<K: Eq, V> {
+    pub fn find(K k) -> int {
+        let i = 0;
+        while i < self.keys.len() {
+            if self.keys[i] == k {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    pub fn get_or(K k, V other) -> V {
+        let i = self.find(k);
+        if i >= 0 {
+            return self.vals[i];
+        }
+        return other;
+    }
+}
+";
+
+/// Gets a tuple from it in one word, and reads its two.
+const KEPT: string = "use slots::Slot;
+
+fn kept((int, float) x) -> (int, float) {
+    let s: Slot<string, (int, float)> = new Slot([], []);
+    s.keys.push(\"k\");
+    s.vals.push(x);
+    return s.get_or(\"k\", x);
+}
+
+fn main() {
+    let (a, _) = kept((1, 2.5));
+    if a != 1 {
+        panic(\"bad\");
+    }
+}
+";
+
+test("modules: a tuple from a generic call, and what a macro was given and made") {
+    let f = Folder::new("leaks-modules");
+    f.holds("slots.coil", SLOTS);
+    f.holds("main.coil", KEPT);
+    leaves_nothing(f, "generic tuple")?;
+    f.holds(
+        "mm.coil",
+        "use macro::{Code, Expr};
+macro m(Expr c) -> Code {
+    return quote expr { ${c} };
+}
+",
+    );
+    f.holds("main.coil", "use mm::m;\n\nfn main() {\n    let x = m!(3);\n}\n");
+    leaves_nothing(f, "macro")?;
+}
+
+/// What a test writes into a static stays as long as the program.
+const STATIC_OF_TESTS: string = "use tests::assert;
+
+class Node {
+    pub v: int,
+}
+
+static let nodes: Vec<Node> = Vec::new();
+
+test(\"push\") {
+    nodes.push(new Node(1));
+    assert!(nodes.len() == 1);
+}
+";
+
+/// A `defer use (mut s)` has a place for `s` where a panic finds it. That owns each word
+/// written to it until the next, and the last one until the function ends.
+const DEFERS: string = "use tests::assert;
+use task::{scope, Scope};
+
+fn nested() -> string {
+    let s = \"\";
+    {
+        defer use (mut s) {
+            s = s + \"inner,\";
+        }
+    }
+    return s;
+}
+
+fn unwinds() -> int {
+    let s = \"a\";
+    {
+        defer use (mut s) {
+            s = s + \"b\";
+        }
+        s = s + \"c\";
+        if s.len() > 0 {
+            panic \"unwinds\";
+        }
+    }
+    return s.len();
+}
+
+test(\"returns\") {
+    assert!(nested() == \"inner,\");
+}
+
+test(\"unwinds\") {
+    let r = scope(fn (Scope sc) {
+        let _ = sc.spawn(unwinds);
+        0
+    });
+    assert!(r.is_err());
+}
+";
+
+test("files of tests leave nothing, also where a worker panics") {
+    let f = Folder::new("leaks-tests");
+    f.holds("main.coil", STATIC_OF_TESTS);
+    tests_leave_nothing(f, "a static")?;
+    f.holds("main.coil", DEFERS);
+    tests_leave_nothing(f, "defers")?;
+    for name in [
+        "blocking_with_boxed_arg",
+        "thread_float_values",
+        "lock_callbacks_release",
+        "thread_worker_panic_runs_defer",
+    ] {
+        let text = match read_text("tests/tasks/" + name + ".coil") {
+            Result::Ok(x) => x,
+            Result::Err(_) => panic "no tests/tasks: run this in the root of the repository",
+        };
+        f.holds("main.coil", text);
+        tests_leave_nothing(f, name)?;
+    }
+}
+
+/// A task whose `main` panics while it waits: nothing unwinds it. What it and the function
+/// that it is in made is dropped before the program ends.
+const STOPPED: string = "use prelude::task::{task_scope_open, task_spawn, task_yield, task_cond_new, task_cond_wait, task_cond_notify};
+use io::sync::println;
+use gc::collect;
+
+class Token {
+    pub id: int,
+}
+
+impl Token {
+    fn drop() {
+        let _ = println(self.id.show());
+    }
+}
+
+#[inline(never)]
+fn leaf(int key) -> int {
+    let c = new Token(100);
+    let _ = task_cond_wait(key);
+    return c.id;
+}
+
+static let result: int = 0;
+
+gen fn child(int key) -> coroutine<unit, unit, int> {
+    let a = new Token(1);
+    let b = new Token(10);
+    let n = leaf(key);
+    result = n + b.id + a.id;
+    return 0;
+}
+
+fn main() {
+    let s = task_scope_open();
+    let key = task_cond_new();
+    let _ = task_spawn(s, child(key));
+    task_yield();
+    collect();
+    // and now
+    panic \"main stopped\";
+}
+";
+
+test("a task that waits when main panics drops what it has") {
+    let f = Folder::new("leaks-stopped");
+    for and_now in ["", "task_cond_notify(key); collect();"] {
+        f.holds("main.coil", STOPPED.replace_all("// and now", and_now));
+        let r = reported(f, with_library(["run", "main.coil"]));
+        assert!(r.code != 0 && r.err.contains("panic: main stopped"), r.told());
+        // In any order.
+        for id in ["1", "10", "100"] {
+            assert!(("\n" + r.out).contains("\n" + id + "\n"), r.told());
+        }
+        assert!(r.out.len() == 9, r.told());
+    }
+}

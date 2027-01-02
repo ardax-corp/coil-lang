@@ -1,0 +1,428 @@
+//! `--memory NAME`, and what `main` and the modules of a program say of its memory. The
+//! programs are mostly those in `examples`, so run this in the root of the repository.
+//! Which strategy a program gets is tested in `self-hosted/link/tests/memory.coil`.
+use cli::bench::{Folder, Ran, with_library};
+use io::file::read_text;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+/// Strings, a map, a list and resources.
+const PROGRAM: string = "use collections::map::HashMap;
+use io::sync::println;
+
+static let drops: int = 0;
+
+class Handle {
+    pub fd: int,
+}
+
+impl Handle {
+    fn drop() {
+        drops = drops + 1;
+        let _ = println(\"drop \" + self.fd.show());
+    }
+}
+
+class Node {
+    pub value: int,
+    pub next: Option<Node>,
+}
+
+fn scoped(int fd) {
+    let h = new Handle(fd);
+    let _ = println(\"open \" + h.fd.show());
+}
+
+fn tree(int depth) -> int {
+    if depth == 0 {
+        return 1;
+    }
+    return 1 + tree(depth - 1) + tree(depth - 1);
+}
+
+fn main() {
+    scoped(1);
+    scoped(2);
+    let _ = println(\"drops \" + drops.show());
+
+    let a: Vec<int> = [1, 2, 3];
+    let b = a;
+    b.push(4);
+    let _ = println(\"a \" + a.len().show() + \" b \" + b.len().show());
+
+    let counts: HashMap<string, int> = HashMap::new();
+    for w in [\"the\", \"cat\", \"and\", \"the\", \"hat\", \"and\", \"the\", \"bat\"] {
+        counts.insert(w, counts.get(w).unwrap_or(0) + 1);
+    }
+    let _ = println(\"the \" + counts.get(\"the\").unwrap_or(0).show());
+
+    let list: Option<Node> = Option::None;
+    for i in 0..1000 {
+        list = Option::Some(new Node(i, list));
+    }
+    let sum = 0;
+    while let Option::Some(n) = list {
+        sum += n.value;
+        list = n.next;
+    }
+    let _ = println(\"sum \" + sum.show());
+
+    let s = \"\";
+    for j in 0..100 {
+        s = s + j.show();
+    }
+    let _ = println(\"len \" + s.len().show());
+    let _ = println(\"tree \" + tree(12).show());
+}
+";
+
+const PRINTS: string = "open 1
+drop 1
+open 2
+drop 2
+drops 2
+a 3 b 4
+the 3
+sum 499500
+len 190
+tree 8191
+";
+
+fn example(string file) -> string {
+    return match read_text("examples/" + file) {
+        Result::Ok(x) => x,
+        Result::Err(_) => panic "no examples/" + file + ": run this in the root of the repository",
+    };
+}
+
+/// `text` with `to` for each `from`, which has to be there.
+fn swapped(string text, string from, string to) -> string {
+    if !text.contains(from) {
+        panic "`" + from + "` is not in the example";
+    }
+    return text.replace_all(from, to);
+}
+
+fn before(string text, string mark) -> string {
+    let (out, _) = text.split_once(mark) ?? panic "`" + mark + "` is not in the example";
+    return out;
+}
+
+/// Runs `main.coil` with `flags`.
+fn run(Folder f, Vec<string> flags) -> Ran {
+    let args: Vec<string> = ["run", "--root", f.path];
+    for flag in flags {
+        args.push(flag);
+    }
+    args.push("main.coil");
+    return f.ran(with_library(args));
+}
+
+/// Checks that the program prints `want`, also as the `.ccoil` made with these flags.
+fn prints(Folder f, Vec<string> flags, string want) -> Result<unit, string> {
+    let r = run(f, flags);
+    if !r.is_fine() || r.out != want {
+        raise flags.join(" ") + ": " + r.told();
+    }
+    let args: Vec<string> = ["compile", "--root", f.path];
+    for flag in flags {
+        args.push(flag);
+    }
+    for arg in ["main.coil", "-o", "main.ccoil"] {
+        args.push(arg);
+    }
+    let made = f.ran(with_library(args));
+    let r = f.ran(["run", "main.ccoil"]);
+    if !made.is_fine() || !r.is_fine() || r.out != want {
+        raise flags.join(" ") + ", compiled: " + made.told() + r.told();
+    }
+    return Result::Ok(());
+}
+
+/// Checks that the program is refused with `code`, for a reason that names `why`.
+fn refused(Folder f, Vec<string> flags, string code, string why) -> Result<unit, string> {
+    let r = run(f, flags);
+    if r.code != 1 || !r.err.contains(code) || !r.err.contains(why) {
+        raise why + ": " + r.told();
+    }
+    return Result::Ok(());
+}
+
+test("a program prints the same with each strategy") {
+    let f = Folder::new("memory");
+    f.holds("main.coil", PROGRAM);
+    prints(f, [], PRINTS)?;
+    for name in ["rc", "arena", "gc", "none"] {
+        prints(f, ["--memory", name], PRINTS)?;
+        prints(f, ["--memory", name, "-O0"], PRINTS)?;
+    }
+    for name in ["Counting", "Arena", "MarkSweep", "NoFree"] {
+        f.holds("main.coil", swapped(PROGRAM, "fn main()", "#[memory(" + name + ")]\nfn main()"));
+        prints(f, [], PRINTS)?;
+    }
+}
+
+test("main and the flag have to agree, on a strategy that there is") {
+    let f = Folder::new("memory-names");
+    f.holds("main.coil", "#[memory(NoFree)]\nfn main() {}\n");
+    prints(f, ["--memory", "none"], "")?;
+    refused(f, ["--memory", "rc"], "disagrees", "--memory rc")?;
+    f.holds("main.coil", "#[memory(Tracing)]\nfn main() {}\n");
+    refused(f, [], "E0416", "Tracing")?;
+    f.holds("main.coil", "fn main() {}\n");
+    refused(f, ["--memory", "marksweep"], "", "memory")?;
+}
+
+test("a region of another module needs the grant for it") {
+    let f = Folder::new("memory-region");
+    f.holds(
+        "pool.coil",
+        "fn fill(int n) -> int {
+    let total = 0;
+    #[memory(Counting)]
+    region {
+        let xs: Vec<int> = [n, n, n];
+        for x in xs {
+            total = total + x;
+        }
+    }
+    return total;
+}
+",
+    );
+    f.holds(
+        "main.coil",
+        "use io::sync::println;\nuse pool::fill;\n\nfn main() {\n    let _ = println(fill(2).show());\n}\n",
+    );
+    refused(f, [], "E0414", "--allow-memory=pool")?;
+    refused(f, ["--allow-memory=other"], "E0414", "--allow-memory=pool")?;
+    prints(f, ["--allow-memory=pool"], "6\n")?;
+    prints(f, ["--allow-memory"], "6\n")?;
+}
+
+test("the examples with a strategy of their own") {
+    let f = Folder::new("memory-examples");
+    for (file, want) in [("host_allocator.coil", "42\n"), ("memory_policy.coil", "two\n")] {
+        f.holds("main.coil", example(file));
+        refused(f, [], "E0414", "allow-memory")?;
+        prints(f, ["--allow-memory"], want)?;
+    }
+}
+
+const ALLOCATOR: string = "#[allocator(Batch, size = 2, arena_size = 1048576)]";
+
+test("what a strategy says has to be known while compiling") {
+    let f = Folder::new("memory-known");
+    let source = example("memory_policy.coil");
+    f.holds("main.coil", swapped(source, "return true;", "return 2 + 2 == 4;"));
+    prints(f, ["--allow-memory"], "two\n")?;
+    for (from, to, why) in [
+        ("return true;", "return Batch::traces();", "compile-time constant"),
+        ("static fn counts()", "static fn counts(int x)", "counts"),
+        ("fn traces", "fn other", "other"),
+        ("#[no_alloc]\n    pub static fn counts()", "pub static fn counts()", "#[no_alloc]"),
+    ] {
+        f.holds("main.coil", swapped(source, from, to));
+        refused(f, ["--allow-memory"], "[E0", why)?;
+    }
+}
+
+test("the settings of a strategy have types and names") {
+    let f = Folder::new("memory-settings");
+    let source = example("memory_policy.coil");
+    for (given, why) in [
+        ("size = true", "expects `int`"),
+        ("size = 1, size = 2", "duplicate"),
+        ("unknown = 2", "unknown allocator argument"),
+        ("capacity = 1, arena_size = 1", "duplicate"),
+        ("arena_size = 0", "integer >= 1"),
+        ("max_depth = 3", "unknown allocator argument"),
+        ("size = read()", "size"),
+        ("size = n", "size"),
+    ] {
+        f.holds("main.coil", swapped(source, "size = 2, arena_size = 1048576", given));
+        refused(f, ["--allow-memory"], "", why)?;
+    }
+    f.holds(
+        "main.coil",
+        "#[allocator(Counting, max_depth = 4, gc_threshold = 8192, growth_factor = 3)]\nfn main() {}\n",
+    );
+    prints(f, [], "")?;
+}
+
+test("a strategy of another module, by an alias, its name and its path") {
+    let f = Folder::new("memory-module");
+    let source = example("memory_policy.coil");
+    let (definition, main) = source.split_once(ALLOCATOR) ?? panic source;
+    let main = swapped(main, "Batch::size", "2");
+    f.holds("policy.coil", swapped(definition, "use io::sync::println;", ""));
+    f.holds(
+        "main.coil",
+        "use io::sync::println;\nuse policy::Batch as Local;\n#[allocator(Local)]" + main,
+    );
+    refused(f, ["--allow-memory=other"], "E0414", "policy")?;
+    prints(f, ["--allow-memory=policy"], "two\n")?;
+    f.holds("main.coil", "mod policy;\nuse io::sync::println;\n" + main);
+    for name in ["batch", "policy::Batch"] {
+        prints(f, ["--allow-memory=policy", "--memory", name], "two\n")?;
+    }
+}
+
+test("the name of a strategy is its own") {
+    let f = Folder::new("memory-own");
+    let source = example("memory_policy.coil");
+    let definition = before(source, ALLOCATOR);
+    let (_, class) = definition.split_once("#[memory_strategy(") ?? panic definition;
+    let second = "#[memory_strategy(" + swapped(class, "Batch", "Second");
+    for (text, name, why) in [
+        (source, "arena", "disagrees"),
+        (swapped(source, "memory_strategy(batch)", "memory_strategy(gc)"), "gc", "reserved"),
+        (source + "\n" + second, "batch", "duplicate allocator"),
+        (
+            swapped(source, "class Batch {", "class Other {}\nclass Batch {"),
+            "batch",
+            "needs an impl",
+        ),
+    ] {
+        f.holds("main.coil", text);
+        refused(f, ["--allow-memory", "--memory", name], "", why)?;
+    }
+}
+
+test("the fields of a strategy are for the program to set and read") {
+    let f = Folder::new("memory-fields");
+    let definition = before(example("memory_policy.coil"), ALLOCATOR);
+    f.holds(
+        "policy.coil",
+        swapped(
+            swapped(definition, "use io::sync::println;", ""),
+            "pub static size: int = 1,",
+            "pub static label: string = \"default\", pub static verbose: bool = false, " +
+            "pub static limit: int = 1, pub static load: float = 0.1,",
+        ),
+    );
+    f.holds(
+        "main.coil",
+        "use policy::Batch as Pool;
+use io::sync::println;
+
+#[allocator(Pool, label = \"configured\", verbose = true, limit = 9, load = 0.75)]
+fn main() {
+    if Pool::verbose && Pool::limit == 9 && Pool::load == 0.75 {
+        let _ = println(Pool::label);
+    }
+}
+",
+    );
+    prints(f, ["--allow-memory=policy"], "configured\n")?;
+}
+
+/// What a program prints whose collector is the one in `policy.coil`.
+fn collects(string policy, string main, string name, string want) -> Result<unit, string> {
+    let f = Folder::new("memory-cycles");
+    f.holds("policy.coil", policy);
+    f.holds("main.coil", main);
+    let flags: Vec<string> = ["--allow-memory=policy"];
+    if name != "" {
+        flags.push("--memory");
+        flags.push(name);
+    }
+    return prints(f, flags, want);
+}
+
+const KEEPS: string = "    #[no_alloc]
+    pub static fn cycle_keep(int owners, int incoming) -> bool {
+        return incoming >= 2;
+    }
+";
+
+test("a strategy keeps a ring that has one more edge") {
+    let policy = example("collector/policy.coil");
+    let main = example("collector/main.coil");
+    collects(policy, main, "fan_in", "2\n4\n")?;
+    // With a depth of 1 neither ring is seen whole.
+    collects(
+        policy,
+        swapped(main, "minimum = 2", "minimum = 2, max_depth = 1"),
+        "fan_in",
+        "0\n0\n",
+    )?;
+    // The name alone has the class's own minimum of three.
+    let plain = swapped(main, "#[allocator(FanIn, minimum = 2)]", "");
+    collects(policy, plain, "fan_in", "4\n4\n")?;
+    collects(policy, plain, "rc", "4\n4\n")?;
+    // Without the method the cycles are collected as ever.
+    collects(before(policy, "impl FanIn {"), plain, "fan_in", "4\n4\n")?;
+}
+
+test("a strategy walks the graph itself") {
+    let policy = example("graph_collector/policy.coil");
+    let main = example("graph_collector/main.coil");
+    collects(policy, main, "long_cycles", "2\ncut\n8\n10\n")?;
+    let plain = swapped(main, "#[allocator(LongCycles, minimum = 5)]", "");
+    for name in ["rc", "long_cycles"] {
+        collects(policy, plain, name, "8\ngone\n8\n10\n")?;
+    }
+    // One that goes into nothing finds no long cycle to keep.
+    collects(
+        swapped(policy, "return ENTER;", "return NEXT;"),
+        main,
+        "long_cycles",
+        "8\ngone\n8\n10\n",
+    )?;
+    // A walk that is hundreds of objects deep, beside a second reason to keep.
+    collects(
+        swapped(policy, "impl LongCycles {\n", "impl LongCycles {\n" + KEEPS),
+        swapped(main, "ring(6)", "ring(512)"),
+        "",
+        "2\ncut\n514\n516\n",
+    )?;
+}
+
+test("a walk that does not end as it has to lets nothing go") {
+    let policy = before(example("graph_collector/policy.coil"), "impl LongCycles {");
+    let main = swapped(example("graph_collector/main.coil"), "let _ = println(cut(handle));", "");
+    for command in ["ENTER", "NEXT"] {
+        let method = "impl LongCycles {
+    #[no_alloc]
+    pub static fn cycle_walk(int a, int b) -> int {
+        return " + command + ";
+    }
+}
+";
+        collects(policy + method, main, "", "0\n0\n0\n")?;
+    }
+}
+
+test("a walk is made of numbers, and has an end") {
+    let f = Folder::new("memory-walk");
+    let policy = before(example("graph_collector/policy.coil"), "impl LongCycles {");
+    for method in [
+        "fn cycle_walk(int a, int b) -> bool { return true; }",
+        "fn cycle_walk(int a, int b) -> int { if available() { return 1; } return 0; }",
+        "fn cycle_walk(int a, int b) -> int { while b > 0 { b = b >> 1; } return b; }",
+    ] {
+        f.holds(
+            "main.coil",
+            "use mem::host::available;\n" + policy + "\nimpl LongCycles { #[no_alloc] pub static " +
+            method + " }\n#[allocator(LongCycles)]\nfn main() {}\n",
+        );
+        refused(f, ["--allow-memory"], "", "cycle_walk")?;
+    }
+}
+
+test("a walk from the roots over what they own") {
+    let policy = example("closed_collector/policy.coil");
+    let main = example("closed_collector/main.coil");
+    collects(policy, main, "root_dfs", "8\ngone\n8\n10\n")?;
+    // One more start keeps its ring until the second edge goes.
+    let keeps = swapped(policy, "impl RootDfs {\n", "impl RootDfs {\n" + KEEPS);
+    let fan = swapped(example("collector/main.coil"), "FanIn, minimum = 2", "RootDfs");
+    let fan = swapped(fan, "use policy::FanIn;", "use policy::RootDfs;");
+    collects(keeps, fan, "root_dfs", "2\n4\n")?;
+    let shallow = swapped(fan, "allocator(RootDfs)", "allocator(RootDfs, max_depth = 1)");
+    collects(keeps, shallow, "root_dfs", "0\n0\n")?;
+    // Without the start that it has to make, neither ring goes.
+    let uncut = swapped(main, "let _ = println(cut(handle));", "");
+    collects(swapped(policy, "return ENTER;", "return 0;"), uncut, "root_dfs", "0\n0\n10\n")?;
+}
