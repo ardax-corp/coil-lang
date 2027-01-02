@@ -644,7 +644,7 @@ fn tried(Suite suite, Changed change, string at) -> Verdict {
                 return new Verdict(UNVIABLE, "");
             },
         };
-        let program = match suite.ready(l) {
+        let program = match suite.ready(l, at) {
             Result::Ok(program) => program,
             Result::Err(_) => {
                 return new Verdict(UNVIABLE, "");

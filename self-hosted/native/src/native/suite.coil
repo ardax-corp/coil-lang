@@ -60,6 +60,8 @@ use native::order::seed_in;
 use native::runtimes::Runtimes;
 use native::system::page_size;
 use native::system::scratch;
+use native::weblink::WebLinker;
+use native::weblink::web_program;
 use string::{format, from_bytes, slice_bytes, to_bytes};
 use target;
 use text::{Joined, Searchable, Text};
@@ -743,7 +745,8 @@ impl Suite {
         if let Option::Some(why) = old_spelling(source) {
             return as_a_whole(false, why, "");
         }
-        match has_needs(source, self.host.len() > 0) {
+        let hosted = self.host.len() > 0;
+        match has_needs(source, hosted, hosted && WebLinker::find(Vec::new()).is_ok()) {
             Result::Ok(here) => {
                 if !here {
                     return nothing_told();
@@ -794,10 +797,10 @@ impl Suite {
         return out;
     }
 
-    /// The program, ready to run.
-    pub fn ready(Linked l) -> Result<Ready, string> {
+    /// The program, ready to run. `at` is what the names of its files begin with.
+    pub fn ready(Linked l, string at) -> Result<Ready, string> {
         if self.host.len() > 0 {
-            let code = self.runtimes.object(l, self.make.faster)?;
+            let code = web_program(self.runtimes, l, self.make.faster, self.libraries, at)?;
             return Result::Ok(Ready::Module(Hosted::new(code, self.host)));
         }
         let image = self.runtimes.image(l, self.make.faster, page_size())?;
@@ -831,7 +834,7 @@ impl Suite {
         if used && l.titles.len() == 0 {
             return out;
         }
-        let program = match self.ready(l) {
+        let program = match self.ready(l, at) {
             Result::Ok(program) => program,
             Result::Err(why) => {
                 return as_a_whole(false, why, "");
@@ -974,7 +977,7 @@ impl Suite {
                 if l.main.is_none() {
                     return no("example has no `main` to run", "");
                 }
-                self.ready(l)
+                self.ready(l, at)
             },
             Result::Err(said) => {
                 return if e.mode == Mode::CompileFail {
@@ -1018,7 +1021,9 @@ impl Suite {
     /// Runs all and tells of each file.
     pub fn all() -> Result<Report, string> {
         let files = self.files()?;
-        open_libraries(self.libraries)?;
+        if self.host.len() == 0 {
+            open_libraries(self.libraries)?;
+        }
         self.make.prepare()?;
         let report = new Report(self, 0, 0, 0, 0, 0, [], Coverage::new(Project::here()));
         report.begin(files.len());

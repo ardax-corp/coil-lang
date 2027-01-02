@@ -31,12 +31,14 @@ test("what the header says") {
 }
 
 test("what a file needs, and the old spelling") {
-    assert!(has_needs("// @needs ffi sockets\n", false)?);
-    assert!(!has_needs("// @needs unix sockets\n", true)?);
-    assert!(has_needs("// @needs word64\n", true)?);
-    assert!(has_needs("// @needs unix\n", false)? == (target::os() != "windows"));
-    assert!(!has_needs("// @needs wasm\n", false)?);
-    assert!(has_needs("// @needs wings\n", false).is_err());
+    assert!(has_needs("// @needs unix sockets\n", false, false)?);
+    assert!(!has_needs("// @needs unix sockets\n", true, true)?);
+    assert!(has_needs("// @needs word64\n", true, false)?);
+    assert!(!has_needs("// @needs ffi\n", true, false)?);
+    assert!(has_needs("// @needs ffi\n", true, true)?);
+    assert!(has_needs("// @needs unix\n", false, false)? == (target::os() != "windows"));
+    assert!(!has_needs("// @needs wasm\n", false, false)?);
+    assert!(has_needs("// @needs wings\n", false, false).is_err());
     assert!(old_spelling("// Output: 3\n").is_some());
     assert!(old_spelling("// The output: 3\n").is_none());
 }

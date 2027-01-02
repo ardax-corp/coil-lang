@@ -5,12 +5,12 @@ use env::var;
 use io::file::read_bytes;
 use io::file::write_bytes;
 use io::fs::is_file;
-use io::fs::read_link;
 use io::fs::remove_file;
 use link::link::Linked;
 use native::calls::library_stem;
 use native::driver::folder_of;
 use native::runtimes::Runtimes;
+use native::system::own_path;
 use native::webc::CLibrary;
 use native::webc::called_c;
 use native::webc::wanted_of_c;
@@ -136,7 +136,7 @@ fn target_folders() -> Vec<string> {
     if named != "" {
         out.push(named);
     }
-    out.push(folder_of(read_link("/proc/self/exe").unwrap_or("")) + "/targets");
+    out.push(folder_of(own_path()) + "/targets");
     for (name, more) in [("COIL_HOME", "/targets"), ("HOME", "/.coil/targets")] {
         let at = var(name).unwrap_or("");
         if at != "" {
